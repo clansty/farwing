@@ -135,7 +135,7 @@ impl ScreenPlayback {
                 .values()
                 .cloned()
                 .collect::<Vec<_>>();
-            // Release hidden CPU decoders before resuming the selected one.
+            // Suspend hidden CPU decoders to avoid unnecessary background work.
             // Late RTP for a paused decoder is retired without decoding.
             for session in &sessions {
                 if session.is_software()
@@ -181,22 +181,14 @@ impl ScreenPlayback {
         &self,
         screen_id: i32,
         display: ViewerDisplayHandle,
-        replace: Option<i32>,
         cancelled_pending: Option<i32>,
         ready: impl FnOnce() + Send + 'static,
     ) -> (
         Option<tokio::task::AbortHandle>,
         tokio::sync::oneshot::Receiver<Result<Arc<NativeViewerSession>>>,
     ) {
-        let replace_software = replace.is_some_and(|id| {
-            super::mutex_lock(&self.decoders)
-                .values()
-                .any(|session| session.screen_id() == id && session.is_software())
-        });
         self.visible.send_modify(|visible| {
-            visible.retain(|id| {
-                Some(*id) != cancelled_pending && !(replace_software && Some(*id) == replace)
-            });
+            visible.retain(|id| Some(*id) != cancelled_pending);
             if !visible.contains(&screen_id) {
                 visible.push(screen_id);
             }
@@ -206,7 +198,7 @@ impl ScreenPlayback {
         let task = self
             .tasks
             .spawn_in(self.tasks.shutdown.clone(), async move {
-                let result = factory.open_screen(screen_id, display, replace).await;
+                let result = factory.open_screen(screen_id, display, None).await;
                 let _ = send.send(result);
                 ready();
             });

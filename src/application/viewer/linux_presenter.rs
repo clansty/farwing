@@ -618,10 +618,6 @@ impl ConnectingWindowsRunner {
         anyhow::ensure!(player.tabs.contains(&screen_id), "显示器不在这个窗口里");
         anyhow::ensure!(player.tabs.len() > 1, "这个窗口只剩一块显示器，不能再拖出");
         anyhow::ensure!(
-            !player.session.is_software(),
-            "软解仅允许一个播放窗口，请使用标签切换屏幕"
-        );
-        anyhow::ensure!(
             !self
                 .detached
                 .iter()
@@ -683,13 +679,8 @@ impl ConnectingWindowsRunner {
                 when: Instant::now(),
             }));
         };
-        let (task, result) = screens.open(
-            screen_id,
-            ViewerDisplayHandle::default(),
-            None,
-            None,
-            repaint,
-        );
+        let (task, result) =
+            screens.open(screen_id, ViewerDisplayHandle::default(), None, repaint);
         self.detached.push(DetachedWindow {
             stage: DetachedStage::Opening(Box::new(app)),
             pending: Some(DetachedPending {
@@ -1974,7 +1965,6 @@ impl Player {
         let (task, result) = self.screens.open(
             screen_id,
             ViewerDisplayHandle::default(),
-            Some(self.session.screen_id()),
             cancelled,
             repaint,
         );
@@ -2250,18 +2240,13 @@ impl Player {
         );
     }
 
-    /// 这个窗口现在要看哪几块屏：正在显示的那块，加上正在打开的那块。软解一次
-    /// 只跟得上一条流，换屏期间就不再要原来那块（与 Windows 侧同一条规则）。
+    /// 这个窗口现在要看哪几块屏：正在显示的那块，加上正在打开的那块。
     ///
     /// 多个窗口的这份列表由 runner 合并后交给 `ScreenPlayback`（`sync_visible`）：
     /// 每个窗口各调一次 `set_visible` 会互相覆盖。
     fn visible_screens(&self) -> Vec<i32> {
-        let switching = self.pending.as_ref().map(|pending| pending.id);
-        let mut visible = Vec::new();
-        if !(switching.is_some() && self.session.is_software()) {
-            visible.push(self.session.screen_id());
-        }
-        visible.extend(switching);
+        let mut visible = vec![self.session.screen_id()];
+        visible.extend(self.pending.as_ref().map(|pending| pending.id));
         visible
     }
 
@@ -3002,15 +2987,9 @@ impl Player {
         let snapshot = control.snapshot();
         let selected = self.session.screen_id();
         let pending = self.pending.as_ref().map(|pending| pending.id);
-        let software = self.session.is_software();
-        // 拖出成独立窗口：软解一次只跟得上一条流，和 Windows 一样禁止；
-        // 只剩一块屏时拖出去会让原窗口空掉，也不允许。
-        let detachable = !software && tab_ids.len() > 1;
-        let detach_hint = if software {
-            "软解仅允许一个播放窗口，请使用标签切换屏幕"
-        } else {
-            "这个窗口只剩一块显示器，不能再拖出"
-        };
+        // 只剩一块屏时拖出去会让原窗口空掉，不允许。
+        let detachable = tab_ids.len() > 1;
+        let detach_hint = "这个窗口只剩一块显示器，不能再拖出";
         let requests = self.requests.clone();
         let proxy = self.proxy.clone();
         let mut open = None;
@@ -3054,7 +3033,7 @@ impl Player {
                                     &name,
                                     selected == id,
                                     pending == Some(id) || control.display_change_pending(id),
-                                    !software,
+                                    true,
                                     closable,
                                 )
                             })
