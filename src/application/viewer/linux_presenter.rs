@@ -3903,14 +3903,24 @@ impl Player {
                     self.held_keys.retain(|held| *held != key);
                     return self.input().key(self.owner, key, false, None);
                 }
-                if consumed_by_ui || self.input().mode() == MouseMode::View {
-                    return false;
-                }
                 // 到这里一定是按下，且本机 UI 没接管：按住/记账。
-                if !self.held_keys.contains(&key) {
+                use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
+                let caps_lock = super::linux_keyboard::caps_lock_from_key(
+                    &event.logical_key,
+                    &event.key_without_modifiers(),
+                    self.modifiers,
+                );
+                let accepted = forward_key_with_caps_lock(
+                    self.input(),
+                    self.owner,
+                    key,
+                    caps_lock,
+                    consumed_by_ui,
+                );
+                if accepted && !self.held_keys.contains(&key) {
                     self.held_keys.push(key);
                 }
-                self.input().key(self.owner, key, true, None)
+                accepted
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_position = Some(*position);
@@ -4643,6 +4653,19 @@ fn acknowledge_presented_video(
     }
 }
 
+fn forward_key_with_caps_lock(
+    input: &crate::features::remote_input::RemoteInput,
+    owner: u64,
+    key: u16,
+    caps_lock: Option<bool>,
+    consumed_by_ui: bool,
+) -> bool {
+    if consumed_by_ui || input.mode() == MouseMode::View {
+        return false;
+    }
+    input.key_with_caps_lock(owner, key, caps_lock)
+}
+
 /// A nonzero key for a winit input device, for the per-device rate monitor.
 fn device_key(device: DeviceId) -> usize {
     use std::hash::{Hash, Hasher};
@@ -4878,5 +4901,22 @@ mod screen_tests {
         assert!(!screen_mapped(&[screen(0, 0, 0)], 1, track, binding));
         // 同一条轨道，但类型不一样了。
         assert!(!screen_mapped(&[screen(1, 1, 1)], 1, track, binding));
+    }
+
+    #[test]
+    fn local_ui_does_not_send_lock_sync_or_claim_a_letter() {
+        let input = crate::features::remote_input::RemoteInput::default();
+        input.set_keyboard_platform(1);
+        input.set_ready(true);
+        input.enable(MouseMode::Local, false).unwrap();
+        input.confirm_neutral(input.activation_generation());
+        assert!(!forward_key_with_caps_lock(
+            &input,
+            1,
+            65,
+            Some(true),
+            true
+        ));
+        assert!(!input.owner_holds_key(1, 65));
     }
 }
