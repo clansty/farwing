@@ -55,9 +55,12 @@ pub const VIEWER_FULLSCREEN_BUTTON_WIDTH: f32 = 44.0;
 /// 地方换来的，加减按钮时要跟着改，不然排在最左边（最后添加）的按钮会被裁掉。
 pub const VIEWER_ACTIONS_WIDTH: f32 = 248.0 + VIEWER_FULLSCREEN_BUTTON_WIDTH + 4.0;
 pub const VIEWER_FLOATING_WIDTH: f32 = 1100.0;
-pub const VIEWER_FULLSCREEN_HANDLE_HIT_SIZE: egui::Vec2 = egui::vec2(340.0, 14.0);
-pub const VIEWER_FULLSCREEN_HANDLE_SIZE: egui::Vec2 = egui::vec2(280.0, 4.0);
-pub const VIEWER_FULLSCREEN_HANDLE_CENTER_Y: f32 = 10.0;
+/// 收起后的全屏把手刻意做窄，改由点击展开，避免鼠标移过顶边时误抢输入。
+pub const VIEWER_FULLSCREEN_HANDLE_HIT_SIZE: egui::Vec2 = egui::vec2(96.0, 12.0);
+pub const VIEWER_FULLSCREEN_HANDLE_SIZE: egui::Vec2 = egui::vec2(64.0, 3.0);
+pub const VIEWER_FULLSCREEN_HANDLE_CENTER_Y: f32 = 8.0;
+/// 触屏手指很难点中 96x12 的窄条，收起状态下的触摸点击保留原本更宽的顶部热区。
+pub const VIEWER_FULLSCREEN_HANDLE_TOUCH_SIZE: egui::Vec2 = egui::vec2(340.0, 14.0);
 pub const SESSION_STATUS_WIDTH: f32 = 280.0;
 pub const INPUT_WARNING_WIDTH: f32 = 360.0;
 pub const INPUT_WARNING_MARGIN: f32 = 12.0;
