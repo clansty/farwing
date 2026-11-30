@@ -37,6 +37,14 @@ pub(super) async fn run_viewer_window(
     let background = hosted.as_ref().and_then(|h| h.background.clone());
     let takeover = hosted.as_mut().and_then(|h| h.takeover.take());
     let window_key = hosted.as_ref().map(|h| h.key.clone());
+    let window_mode = if options.audio_only {
+        crate::application::viewer::ViewerWindowMode::Separate
+    } else {
+        hosted.as_ref().map_or(
+            crate::application::viewer::ViewerWindowMode::Separate,
+            |h| h.window_mode,
+        )
+    };
     let (progress_sender, progress_receiver) = std::sync::mpsc::channel();
     let (viewer_sender, viewer_receiver) = std::sync::mpsc::channel();
     let reporter: ConnectionProgressReporter = Arc::new(move |progress| {
@@ -154,8 +162,13 @@ pub(super) async fn run_viewer_window(
 
     let window_result = if let Some(key) = window_key {
         crate::ui::window_manager::viewer(
-            key,
+            key.clone(),
             crate::application::viewer::presenter::ConnectingWindowsRunConfig {
+                connection_key: key.clone(),
+                connection_tabs:
+                    crate::application::viewer::connection_tabs::ConnectionTabs::default(),
+                window_mode,
+                cancel: cancel.clone(),
                 alias,
                 progress: progress_receiver,
                 session: viewer_receiver,
@@ -391,7 +404,7 @@ pub(super) async fn run_viewer_connection_owner(
                         if wanted == audio_only { continue; }
                         session_control.mouse().disable();
                         let (reconnect, display_rx) = window_reconnect(
-                            resolved.summary.alias.clone(), None, reporter, &mut retry);
+                            resolved.summary.alias.clone(), wanted, None, reporter, &mut retry);
                         reporter(ConnectionProgress::working(1, if wanted { "切换为仅音频" } else { "恢复画面" }, "正在切换媒体模式"));
                         viewer_sender.send(reconnect).map_err(|_| anyhow!("媒体窗口已关闭"))?;
                         let mode_display = cancellable(cancel, async { display_rx.await.context("媒体窗口未完成切换") }).await?;
@@ -441,7 +454,7 @@ pub(super) async fn run_viewer_connection_owner(
                             }
                         };
                         let (reconnect, display_rx) = window_reconnect(
-                            next.summary.alias.clone(), Some(request.window), reporter, &mut retry);
+                            next.summary.alias.clone(), audio_only, Some(request.window), reporter, &mut retry);
                         reporter(ConnectionProgress::working(1, "切换设备", format!("正在连接 {}", next.summary.alias)));
                         if let Some(background)=next.background.clone(){reporter(ConnectionProgress::background(background));}
                         // The UI releases input and joins every old screen/decoder,
@@ -497,7 +510,7 @@ pub(super) async fn run_viewer_connection_owner(
                     resolved.audio_preferences = Some(session_control.audio().settings());
                     retries += 1;
                     let (reconnect, display_rx) = window_reconnect(
-                        resolved.summary.alias.clone(), None, reporter, &mut retry);
+                        resolved.summary.alias.clone(), audio_only, None, reporter, &mut retry);
                     reporter(ConnectionProgress::working(4, "重建观看会话", format!("{error:#}；正在重新加入房间（{retries}/5）")));
                     if let Some(background)=resolved.background.clone(){reporter(ConnectionProgress::background(background));}
                     viewer_sender.send(reconnect)
@@ -555,6 +568,7 @@ pub(super) async fn run_viewer_connection_owner(
 /// 旧界面的那条重试通道随它一起作废（界面本来就没人看了）。
 fn window_reconnect(
     alias: String,
+    audio_only: bool,
     window: Option<winit::window::WindowId>,
     reporter: &mut ConnectionProgressReporter,
     retry: &mut tokio::sync::mpsc::UnboundedReceiver<RetryRequest>,
@@ -572,6 +586,7 @@ fn window_reconnect(
     (
         ViewerWindowEvent::Reconnect {
             alias,
+            audio_only,
             window,
             progress: progress_rx,
             display: display_tx,
@@ -601,7 +616,8 @@ async fn await_retry(
     if request != RetryRequest::Retry {
         return Ok(None);
     }
-    let (reconnect, display_rx) = window_reconnect(alias.to_owned(), None, reporter, retry);
+    let (reconnect, display_rx) =
+        window_reconnect(alias.to_owned(), false, None, reporter, retry);
     reporter(ConnectionProgress::working(
         1,
         "重新连接",
@@ -624,7 +640,7 @@ async fn update_reconnect_display(
     update_started: std::time::Instant,
 ) -> Result<ViewerDisplayHandle> {
     let (reconnect, display_rx) =
-        window_reconnect(resolved.summary.alias.clone(), None, reporter, retry);
+        window_reconnect(resolved.summary.alias.clone(), false, None, reporter, retry);
     reporter(ConnectionProgress::updating(update_started));
     if let Some(background) = resolved.background.clone() {
         reporter(ConnectionProgress::background(background));

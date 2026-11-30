@@ -9,9 +9,12 @@
 mod fullscreen;
 
 use fullscreen::FullscreenChrome;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use anyhow::{Context, Result, anyhow, bail};
 use winit::application::ApplicationHandler;
@@ -35,10 +38,14 @@ use crate::ui::controls::{ViewerCaptionIcon, viewer_caption_button as caption_bu
 use crate::ui::gfx::{UiPresenter, UiTimingAudit, split_output};
 use crate::ui::window_manager::{Event as UiEvent, Repaint as UiRepaintEvent};
 
+use super::connection_tabs::{
+    ConnectionSelection, ConnectionTabCommand, ConnectionTabState, ConnectionTabs,
+};
 use super::{
     ConnectionProgress, ConnectionProgressApp, DecodedVideoFrame, NativeViewerSession,
     PerformancePanelMode, StreamControlUi, ViewerDisplayHandle, ViewerWindowEvent,
-    configure_viewer_visuals, mutex_lock, show_stream_control_window, take_next_frame,
+    ViewerWindowMode, configure_viewer_visuals, mutex_lock, show_stream_control_window,
+    take_next_frame,
 };
 
 pub(super) use crate::application::viewer_shortcuts::Action as ViewerShortcut;
@@ -47,6 +54,10 @@ pub(super) use crate::application::viewer_shortcuts::Action as ViewerShortcut;
 const TITLE_CAPTION_WIDTH: f32 = 220.0;
 
 pub(crate) struct ConnectingWindowsRunConfig {
+    pub connection_key: String,
+    pub connection_tabs: ConnectionTabs,
+    pub window_mode: ViewerWindowMode,
+    pub cancel: CancellationToken,
     pub alias: String,
     pub progress: std_mpsc::Receiver<ConnectionProgress>,
     pub session: std_mpsc::Receiver<ViewerWindowEvent>,
@@ -66,6 +77,10 @@ pub(super) fn run(session: NativeViewerSession) -> Result<()> {
         .map_err(|_| anyhow!("queue existing viewer session"))?;
     run_player(
         ConnectingWindowsRunConfig {
+            connection_key: format!("standalone:{alias}"),
+            connection_tabs: ConnectionTabs::default(),
+            window_mode: ViewerWindowMode::Separate,
+            cancel: CancellationToken::new(),
             alias,
             progress: std_mpsc::channel().1,
             session: receiver,
@@ -85,8 +100,13 @@ fn run_player(config: ConnectingWindowsRunConfig, needs_display: bool) -> Result
         .build()
         .context("create player event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut runner =
-        ConnectingWindowsRunner::new(config, needs_display, event_loop.create_proxy(), false);
+    let mut runner = ConnectingWindowsRunner::new(
+        config,
+        needs_display,
+        event_loop.create_proxy(),
+        false,
+        None,
+    );
     event_loop
         .run_app(&mut runner)
         .map_err(|error| anyhow!("run connection/player event loop: {error}"))?;
@@ -105,15 +125,32 @@ fn ui_frame_interval(window: &Window) -> Duration {
     Duration::from_secs_f64(1000.0 / f64::from(millihertz))
 }
 
-pub(crate) struct ConnectingWindowsRunner {
-    embedded: bool,
+struct ViewerConnectionInput {
     alias: String,
-    attributes: WindowAttributes,
     progress: Option<std_mpsc::Receiver<ConnectionProgress>>,
-    /// 拿走连接界面的重试入口；每次换界面都交给新的那一个。
     retry: Option<super::RetrySender>,
     session: std_mpsc::Receiver<ViewerWindowEvent>,
-    display_sender: Option<tokio::sync::oneshot::Sender<ViewerDisplayHandle>>,
+    display: Option<oneshot::Sender<ViewerDisplayHandle>>,
+    cancel: CancellationToken,
+    done: Option<oneshot::Sender<Result<()>>>,
+}
+
+struct StoredConnection {
+    alias: String,
+    screens: super::screens::ScreenPlayback,
+    player: Box<Player>,
+}
+
+pub(crate) struct ConnectingWindowsRunner {
+    embedded: bool,
+    audio_only: bool,
+    alias: String,
+    connection_key: String,
+    connection_tabs: ConnectionTabs,
+    connections: HashMap<String, ViewerConnectionInput>,
+    stored: HashMap<String, StoredConnection>,
+    requested_connection: Option<String>,
+    attributes: WindowAttributes,
     window: Option<Arc<Window>>,
     shell: Option<Shell>,
     stage: Stage,
@@ -145,6 +182,7 @@ pub(crate) struct ConnectingWindowsRunner {
 
 enum Stage {
     Connecting(Box<ConnectionProgressApp>),
+    Waiting,
     Playing(Box<Player>),
     Finished,
 }
@@ -165,8 +203,25 @@ impl ConnectingWindowsRunner {
         needs_display: bool,
         proxy: EventLoopProxy<UiEvent>,
         embedded: bool,
+        done: Option<oneshot::Sender<Result<()>>>,
     ) -> Self {
         let (requests, request_rx) = std_mpsc::channel();
+        let primary_key = config.connection_key.clone();
+        let tabs = config.connection_tabs.clone();
+        tabs.add(primary_key.clone(), config.alias.clone());
+        let mut connections = HashMap::new();
+        connections.insert(
+            primary_key.clone(),
+            ViewerConnectionInput {
+                alias: config.alias.clone(),
+                progress: Some(config.progress),
+                retry: config.retry,
+                session: config.session,
+                display: needs_display.then_some(config.display_sender),
+                cancel: config.cancel,
+                done,
+            },
+        );
         Self {
             attributes: WindowAttributes::default()
                 .with_visible(false)
@@ -176,10 +231,12 @@ impl ConnectingWindowsRunner {
                 .with_inner_size(LogicalSize::new(1280.0, 760.0))
                 .with_min_inner_size(LogicalSize::new(760.0, 520.0)),
             alias: config.alias.clone(),
-            progress: Some(config.progress),
-            retry: config.retry,
-            session: config.session,
-            display_sender: needs_display.then_some(config.display_sender),
+            connection_key: primary_key,
+            connection_tabs: tabs,
+            connections,
+            stored: HashMap::new(),
+            requested_connection: None,
+            audio_only: false,
             window: None,
             shell: None,
             stage: Stage::Connecting(Box::new(ConnectionProgressApp::new(
@@ -206,6 +263,72 @@ impl ConnectingWindowsRunner {
 
     pub(crate) fn closed(&self) -> bool {
         self.close_requested
+    }
+
+    pub(crate) fn accepts_shared_connection(&self) -> bool {
+        !self.close_requested && !self.audio_only
+    }
+
+    pub(crate) fn contains_connection(&self, key: &str) -> bool {
+        self.connections.contains_key(key)
+    }
+
+    pub(crate) fn attach_connection(
+        &mut self,
+        config: ConnectingWindowsRunConfig,
+        done: oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        let key = config.connection_key.clone();
+        if self.connections.contains_key(&key) {
+            let _ = done.send(Err(anyhow!("观看连接标签已存在")));
+            return Ok(());
+        }
+        let alias = config.alias.clone();
+        let mut input = ViewerConnectionInput {
+            alias,
+            progress: Some(config.progress),
+            retry: config.retry,
+            session: config.session,
+            display: Some(config.display_sender),
+            cancel: config.cancel,
+            done: Some(done),
+        };
+        if input
+            .display
+            .take()
+            .expect("new tab display sender")
+            .send(ViewerDisplayHandle::default())
+            .is_err()
+        {
+            input.cancel.cancel();
+            if let Some(done) = input.done.take() {
+                let _ = done.send(Err(anyhow!("connection owner cancelled display setup")));
+            }
+            return Ok(());
+        }
+        self.connection_tabs.add(key.clone(), input.alias.clone());
+        self.connections.insert(key, input);
+        self.schedule(Instant::now());
+        Ok(())
+    }
+
+    fn complete_connection(&mut self, key: &str, result: Result<()>) {
+        if let Some(mut input) = self.connections.remove(key) {
+            input.cancel.cancel();
+            if let Some(done) = input.done.take() {
+                let _ = done.send(result);
+            }
+        }
+        if self.connections.len() == 1
+            && let Some((key, alias)) = self
+                .connections
+                .iter()
+                .next()
+                .map(|(key, input)| (key.clone(), input.alias.clone()))
+        {
+            self.connection_key = key;
+            self.alias = alias;
+        }
     }
 
     pub(crate) fn error(&self) -> Option<String> {
@@ -235,7 +358,25 @@ impl ConnectingWindowsRunner {
     fn exit(&mut self, event_loop: &ActiveEventLoop) {
         self.close_requested = true;
         self.stage = Stage::Finished;
+        self.screens = None;
         self.close_detached_all();
+        for stored in self.stored.drain().map(|(_, s)| s) {
+            drop(stored.player);
+            stored.screens.close_decoders();
+        }
+        let completion = self
+            .fatal_error
+            .clone()
+            .map_or(Ok(()), |error| Err(anyhow!(error)));
+        for key in self.connections.keys().cloned().collect::<Vec<_>>() {
+            self.complete_connection(
+                &key,
+                completion
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| anyhow!("{error:#}")),
+            );
+        }
         if !self.embedded {
             event_loop.exit();
         }
@@ -268,14 +409,16 @@ impl ConnectingWindowsRunner {
         self.shell = Some(shell);
         // Only the D3D11 path can hand a decoder its own surfaces; a Linux
         // session always decodes into CPU frames, so the handle stays empty.
-        if let Some(sender) = self.display_sender.take() {
-            let _ = sender.send(ViewerDisplayHandle::default());
-        }
-        if let Some(receiver) = self.progress.take() {
-            self.stage = Stage::Connecting(Box::new(
-                ConnectionProgressApp::new(self.alias.clone(), receiver)
-                    .with_retry(self.retry.take()),
-            ));
+        if let Some(input) = self.connections.get_mut(&self.connection_key) {
+            if let Some(sender) = input.display.take() {
+                let _ = sender.send(ViewerDisplayHandle::default());
+            }
+            if let Some(receiver) = input.progress.take() {
+                self.stage = Stage::Connecting(Box::new(
+                    ConnectionProgressApp::new(self.alias.clone(), receiver)
+                        .with_retry(input.retry.take()),
+                ));
+            }
         }
         self.window = Some(window);
         Ok(())
@@ -329,23 +472,209 @@ impl ConnectingWindowsRunner {
         ))
     }
 
+    fn activate_connection(&mut self, key: &str) -> Result<()> {
+        if self.connection_key == key {
+            return Ok(());
+        }
+        let target = self.stored.remove(key).context("连接已断开")?;
+        let window = self.window.clone().context("观看窗口已关闭")?;
+        self.close_detached_all();
+        if let Stage::Playing(mut player) =
+            std::mem::replace(&mut self.stage, Stage::Playing(target.player))
+        {
+            player.release_pointer(&window);
+            player.release_keys();
+            player.gamepad.pause();
+            if let Some(screens) = self.screens.take() {
+                screens.set_visible(Vec::new());
+                self.stored.insert(
+                    self.connection_key.clone(),
+                    StoredConnection {
+                        alias: self.alias.clone(),
+                        screens,
+                        player,
+                    },
+                );
+            }
+        }
+        self.screens = Some(target.screens);
+        self.connection_key = key.to_owned();
+        self.alias = target.alias.clone();
+        self.connection_tabs.select(key);
+        if let Some(shell) = self.shell.as_mut() {
+            shell.presenter.clear_video();
+        }
+        window.set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias));
+        if let Stage::Playing(player) = &mut self.stage {
+            player.focused = window.has_focus();
+            if let Some(shell) = &self.shell {
+                player.update_shortcuts(&shell.context, &window);
+            }
+            if player.focused {
+                player.screens.focus(player.session.screen_id());
+            }
+        }
+        self.sync_visible();
+        self.schedule(Instant::now());
+        Ok(())
+    }
+
+    fn remove_connection(&mut self, key: &str, event_loop: &ActiveEventLoop) {
+        let was_active = key == self.connection_key;
+        let next = self.connection_tabs.remove(key);
+        self.complete_connection(key, Ok(()));
+        if !was_active {
+            if let Some(stored) = self.stored.remove(key) {
+                drop(stored.player);
+                stored.screens.close_decoders();
+            }
+            return;
+        }
+        self.close_detached_all();
+        self.audio = None;
+        self.audio_restore_geometry = None;
+        self.stage = Stage::Finished;
+        if let Some(screens) = self.screens.take() {
+            screens.close_decoders();
+        }
+        if let Some(shell) = self.shell.as_mut() {
+            shell.presenter.clear_video();
+        }
+        let Some(next_key) = next else {
+            self.exit(event_loop);
+            return;
+        };
+        if self.stored.contains_key(&next_key) && self.activate_connection(&next_key).is_ok() {
+            return;
+        }
+        self.connection_key = next_key.clone();
+        if let Some(stored) = self.stored.remove(&next_key) {
+            drop(stored.player);
+            stored.screens.close_decoders();
+            self.connection_tabs
+                .set_failed(&next_key, "切换到该设备失败");
+        }
+        let alias = self
+            .connection_tabs
+            .snapshot()
+            .iter()
+            .find(|tab| tab.key == next_key)
+            .map_or("设备", |tab| tab.alias.as_str())
+            .to_owned();
+        self.alias = alias.clone();
+        if let Some(window) = &self.window {
+            window.set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias));
+            window.request_redraw();
+        }
+        if let Some(input) = self.connections.get_mut(&next_key)
+            && let Some(receiver) = input.progress.take()
+        {
+            self.stage = Stage::Connecting(Box::new(
+                ConnectionProgressApp::new(alias, receiver).with_retry(input.retry.take()),
+            ));
+        } else {
+            self.stage = Stage::Waiting;
+        }
+        self.schedule(Instant::now());
+    }
+
+    fn process_connection_tabs(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(command) = self.connection_tabs.take_command() else {
+            return;
+        };
+        match command {
+            ConnectionTabCommand::Select(key) => {
+                let stored = self.stored.contains_key(&key);
+                match self.connection_tabs.selection_action(&key, stored) {
+                    ConnectionSelection::Activate => {
+                        let previous = self.connection_key.clone();
+                        if let Err(error) = self.activate_connection(&key) {
+                            self.connection_tabs
+                                .set_failed(&key, format!("切换失败：{error:#}"));
+                            self.connection_tabs.select(&previous);
+                        }
+                    }
+                    ConnectionSelection::Defer => {
+                        self.requested_connection = Some(key);
+                    }
+                    ConnectionSelection::Ignore => {}
+                }
+            }
+            ConnectionTabCommand::Close(key) => {
+                self.remove_connection(&key, event_loop);
+            }
+        }
+    }
+
     /// Session hand-offs arrive on a channel: play, close, or reconnect.
     fn poll_session(&mut self, event_loop: &ActiveEventLoop) {
-        loop {
-            let event = match self.session.try_recv() {
-                Ok(event) => event,
-                Err(std_mpsc::TryRecvError::Empty) => return,
-                Err(std_mpsc::TryRecvError::Disconnected) => return,
-            };
+        let keys: Vec<String> = self.connections.keys().cloned().collect();
+        let mut queued = Vec::new();
+        let mut abandoned = Vec::new();
+        for key in &keys {
+            let active_owns_progress = key == &self.connection_key
+                && matches!(self.stage, Stage::Connecting(_));
+            if let Some(input) = self.connections.get_mut(key) {
+                if input.done.as_ref().is_some_and(|done| done.is_closed()) {
+                    abandoned.push(key.clone());
+                    continue;
+                }
+                while let Ok(event) = input.session.try_recv() {
+                    let reconnect = matches!(event, ViewerWindowEvent::Reconnect { .. });
+                    queued.push((key.clone(), event));
+                    if reconnect {
+                        break;
+                    }
+                }
+                if !active_owns_progress {
+                    while let Some(progress) = input
+                        .progress
+                        .as_ref()
+                        .and_then(|receiver| receiver.try_iter().last())
+                    {
+                        match progress.state {
+                            super::ConnectionProgressState::Ready => {
+                                self.connection_tabs.set_ready(key);
+                            }
+                            super::ConnectionProgressState::Failed => {
+                                self.connection_tabs.set_failed(key, progress.detail);
+                            }
+                            _ => {
+                                self.connection_tabs.set_progress(key, progress.detail);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for key in abandoned {
+            self.remove_connection(&key, event_loop);
+        }
+        for (key, event) in queued {
+            if self.close_requested {
+                continue;
+            }
             match event {
                 ViewerWindowEvent::Close => {
-                    self.exit(event_loop);
-                    return;
+                    self.remove_connection(&key, event_loop);
+                    if self.close_requested {
+                        return;
+                    }
                 }
                 ViewerWindowEvent::Listening(audio) => {
+                    if (key != self.connection_key && self.connections.len() > 1)
+                        || self.screens.is_some()
+                    {
+                        self.connection_tabs.set_failed(&key, "音频窗口交接未完成");
+                        self.remove_connection(&key, event_loop);
+                        continue;
+                    }
                     let Some(window) = self.window.clone() else {
                         return;
                     };
+                    self.audio_only = true;
+                    self.connection_tabs.set_alias(&key, self.alias.clone());
+                    self.connection_tabs.select(&key);
                     self.audio_restore_geometry.get_or_insert_with(|| {
                         (
                             window.inner_size(),
@@ -362,84 +691,218 @@ impl ConnectingWindowsRunner {
                     let Some(window) = self.window.clone() else {
                         return;
                     };
-                    self.audio = None;
-                    restore_video_window_constraints(&window);
-                    if let Some((size, maximized, fullscreen)) = self.audio_restore_geometry.take()
-                    {
-                        let _ = window.request_inner_size(size);
-                        window.set_maximized(maximized);
-                        set_fullscreen(&window, fullscreen);
-                    } else if window
-                        .inner_size()
-                        .to_logical::<f64>(window.scale_factor())
-                        .width
-                        < 760.0
-                    {
-                        let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
-                    }
+                    self.audio_only = false;
+                    let alias = self
+                        .connections
+                        .get(&key)
+                        .map(|input| input.alias.clone())
+                        .unwrap_or_else(|| self.alias.clone());
+                    self.connection_tabs.set_ready(&key);
                     let mut session = *session;
-                    let screens = match self.screens.clone() {
-                        Some(screens) => screens,
-                        None => match session.take_screen_playback() {
+                    if key == self.connection_key {
+                        self.audio = None;
+                        restore_video_window_constraints(&window);
+                        if let Some((size, maximized, fullscreen)) =
+                            self.audio_restore_geometry.take()
+                        {
+                            let _ = window.request_inner_size(size);
+                            window.set_maximized(maximized);
+                            set_fullscreen(&window, fullscreen);
+                        } else if window
+                            .inner_size()
+                            .to_logical::<f64>(window.scale_factor())
+                            .width
+                            < 760.0
+                        {
+                            let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                        }
+                        let screens = match self.screens.clone() {
                             Some(screens) => screens,
-                            None => {
-                                self.fail(
-                                    event_loop,
-                                    &anyhow!("screen playback owner unavailable"),
-                                );
+                            None => match session.take_screen_playback() {
+                                Some(screens) => screens,
+                                None => {
+                                    self.fail(
+                                        event_loop,
+                                        &anyhow!("screen playback owner unavailable"),
+                                    );
+                                    return;
+                                }
+                            },
+                        };
+                        self.screens = Some(screens.clone());
+                        let tabs = screens.screens().iter().map(|screen| screen.id).collect();
+                        match Player::new(
+                            Arc::new(session),
+                            screens,
+                            &window,
+                            self.proxy.clone(),
+                            PlayerWindow {
+                                alias,
+                                tabs,
+                                requests: self.requests.clone(),
+                                input_owns_connection: true,
+                                connection_tabs: Some(self.connection_tabs.clone()),
+                            },
+                        ) {
+                            Ok(player) => {
+                                window.set_visible(true);
+                                self.connection_tabs.select(&key);
+                                self.stage = Stage::Playing(Box::new(player));
+                                self.sync_visible();
+                            }
+                            Err(error) => {
+                                self.fail(event_loop, &error);
                                 return;
                             }
-                        },
-                    };
-                    self.screens = Some(screens.clone());
-                    let tabs = screens.screens().iter().map(|screen| screen.id).collect();
-                    match Player::new(
-                        Arc::new(session),
-                        screens,
-                        &window,
-                        self.proxy.clone(),
-                        PlayerWindow {
-                            alias: self.alias.clone(),
-                            tabs,
-                            requests: self.requests.clone(),
-                            input_owns_connection: true,
-                        },
-                    ) {
-                        Ok(player) => {
-                            window.set_visible(true);
-                            self.stage = Stage::Playing(Box::new(player));
                         }
-                        Err(error) => {
-                            self.fail(event_loop, &error);
-                            return;
+                    } else {
+                        let Some(screens) = session.take_screen_playback() else {
+                            self.connection_tabs.set_failed(&key, "screen playback owner unavailable");
+                            self.remove_connection(&key, event_loop);
+                            continue;
+                        };
+                        screens.set_visible(Vec::new());
+                        let tabs = screens.screens().iter().map(|screen| screen.id).collect();
+                        match Player::new(
+                            Arc::new(session),
+                            screens.clone(),
+                            &window,
+                            self.proxy.clone(),
+                            PlayerWindow {
+                                alias: alias.clone(),
+                                tabs,
+                                requests: self.requests.clone(),
+                                input_owns_connection: true,
+                                connection_tabs: Some(self.connection_tabs.clone()),
+                            },
+                        ) {
+                            Ok(mut player) => {
+                                player.focused = false;
+                                player.release_pointer(&window);
+                                self.stored.insert(
+                                    key.clone(),
+                                    StoredConnection {
+                                        alias,
+                                        screens,
+                                        player: Box::new(player),
+                                    },
+                                );
+                                if self.requested_connection.as_deref() == Some(key.as_str()) {
+                                    self.requested_connection = None;
+                                    let _ = self.activate_connection(&key);
+                                }
+                            }
+                            Err(error) => {
+                                screens.close_decoders();
+                                self.connection_tabs.set_failed(&key, format!("{error:#}"));
+                                self.remove_connection(&key, event_loop);
+                            }
                         }
                     }
                 }
                 ViewerWindowEvent::Reconnect {
                     alias,
+                    audio_only,
                     window: _,
                     progress,
                     display,
                     retry,
                 } => {
-                    self.close_detached_all();
-                    self.screens = None;
-                    self.alias = alias.clone();
-                    self.generation += 1;
-                    self.audio = None;
-                    if let Some(window) = &self.window
-                        && !window.is_resizable()
-                    {
-                        restore_video_window_constraints(window);
-                        let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                    if audio_only && self.connections.len() > 1 {
+                        let Some(mut input) = self.connections.remove(&key) else {
+                            continue;
+                        };
+                        let Some(done) = input.done.take() else {
+                            self.remove_connection(&key, event_loop);
+                            continue;
+                        };
+                        if let Some(stored) = self.stored.remove(&key) {
+                            drop(stored.player);
+                            stored.screens.close_decoders();
+                        }
+                        if key == self.connection_key {
+                            // 复用 remove_connection 的切页逻辑：先把当前连接挪出。
+                            self.connections.insert(key.clone(), ViewerConnectionInput {
+                                alias: alias.clone(),
+                                progress: None,
+                                retry: None,
+                                session: std_mpsc::channel().1,
+                                display: None,
+                                cancel: CancellationToken::new(),
+                                done: None,
+                            });
+                            self.remove_connection(&key, event_loop);
+                        } else {
+                            self.connection_tabs.remove(&key);
+                        }
+                        let cancel = input.cancel.clone();
+                        let result = crate::ui::window_manager::send(
+                            crate::ui::window_manager::Request::Viewer {
+                                key: key.clone(),
+                                config: ConnectingWindowsRunConfig {
+                                    connection_key: key,
+                                    connection_tabs: Default::default(),
+                                    window_mode: ViewerWindowMode::Separate,
+                                    cancel: input.cancel,
+                                    alias,
+                                    progress,
+                                    session: input.session,
+                                    display_sender: display,
+                                    retry,
+                                },
+                                done,
+                            },
+                        );
+                        if let Err(error) = result {
+                            cancel.cancel();
+                            tracing::warn!(%error, "open separate audio window failed");
+                        }
+                        continue;
                     }
-                    let _ = display.send(ViewerDisplayHandle::default());
-                    if let Some(shell) = self.shell.as_mut() {
-                        shell.presenter.clear_video();
+                    self.audio_only = audio_only;
+                    self.connection_tabs.set_alias(&key, alias.clone());
+                    self.connection_tabs.set_progress(&key, "正在重新连接");
+                    if let Some(input) = self.connections.get_mut(&key) {
+                        input.alias = alias.clone();
+                        input.progress = Some(progress);
+                        input.retry = retry;
                     }
-                    self.stage = Stage::Connecting(Box::new(
-                        ConnectionProgressApp::new(alias, progress).with_retry(retry),
-                    ));
+                    if self.connections.len() == 1 && self.connections.contains_key(&key) {
+                        self.connection_key = key.clone();
+                        self.close_detached_all();
+                        self.screens = None;
+                        self.alias = alias.clone();
+                        self.generation += 1;
+                        self.audio = None;
+                        if let Some(window) = &self.window
+                            && !window.is_resizable()
+                        {
+                            restore_video_window_constraints(window);
+                            let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                        }
+                        let _ = display.send(ViewerDisplayHandle::default());
+                        if let Some(shell) = self.shell.as_mut() {
+                            shell.presenter.clear_video();
+                        }
+                        let (progress, retry) = self
+                            .connections
+                            .get_mut(&key)
+                            .map(|input| (input.progress.take(), input.retry.take()))
+                            .unwrap_or((None, None));
+                        self.stage = Stage::Connecting(Box::new(
+                            ConnectionProgressApp::new(
+                                alias,
+                                progress.unwrap_or_else(|| std_mpsc::channel().1),
+                            )
+                            .with_retry(retry),
+                        ));
+                    } else {
+                        if let Some(stored) = self.stored.remove(&key) {
+                            drop(stored.player);
+                            stored.screens.close_decoders();
+                        }
+                        let _ = display.send(ViewerDisplayHandle::default());
+                    }
                 }
             }
         }
@@ -773,6 +1236,7 @@ impl ConnectingWindowsRunner {
                             tabs: vec![id],
                             requests: self.requests.clone(),
                             input_owns_connection: false,
+                            connection_tabs: None,
                         },
                     ) {
                         Ok(player) => {
@@ -1078,6 +1542,7 @@ impl ConnectingWindowsRunner {
         let input = shell.input.take_egui_input(&window);
         let stage = &mut self.stage;
         let audio = &mut self.audio;
+        let connection_tabs = &self.connection_tabs;
         let output = shell.context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             resize_regions(ui, &window, |response, direction| {
@@ -1126,12 +1591,39 @@ impl ConnectingWindowsRunner {
                         player.title_bar_controls(ui, bar, &window, true);
                     }
                 });
+                if !matches!(stage, Stage::Playing(_)) && connection_tabs.len() > 1 {
+                    title_bar_panel(ui, "waiting-connection-tabs", title_bar_height(), |ui| {
+                        connection_tabs.draw(ui, ui.available_rect_before_wrap());
+                    });
+                }
             }
             match stage {
                 Stage::Connecting(app) => match audio.as_mut() {
                     Some(audio) => close_requested |= audio.show(ui),
                     None => app.draw(ui),
                 },
+                Stage::Waiting => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(crate::ui::theme::BG).inner_margin(24))
+                        .show(ui, |ui| {
+                            if let Some(tab) = connection_tabs.snapshot().into_iter().find(|tab| {
+                                connection_tabs.active_key().as_deref() == Some(tab.key.as_str())
+                            }) {
+                                let failed = matches!(tab.state, ConnectionTabState::Failed { .. });
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(48.0);
+                                    crate::ui::controls::connection_indicator(ui, failed, false);
+                                    ui.heading(&tab.alias);
+                                    ui.add_space(12.0);
+                                    ui.label(match &tab.state {
+                                        ConnectionTabState::Connecting { detail }
+                                        | ConnectionTabState::Failed { detail } => detail.as_str(),
+                                        ConnectionTabState::Ready => "正在准备画面",
+                                    });
+                                });
+                            }
+                        });
+                }
                 Stage::Playing(player) => placement = player.draw(ui, &window),
                 Stage::Finished => {}
             }
@@ -1444,10 +1936,19 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             self.exit(event_loop);
             return;
         }
+        self.process_connection_tabs(event_loop);
+        if self.close_requested {
+            return;
+        }
         self.handle_requests(event_loop);
         if self.primary_close {
             self.primary_close = false;
-            self.close_primary(event_loop);
+            if self.connections.len() > 1 && self.detached.is_empty() {
+                let active = self.connection_key.clone();
+                self.remove_connection(&active, event_loop);
+            } else {
+                self.close_primary(event_loop);
+            }
             if self.close_requested {
                 return;
             }
@@ -1466,25 +1967,34 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                 redraw |= player.refresh_catalog(&window, &elsewhere);
             }
             if player.connection_ended() {
-                // 和 Windows 一样干净地退出：结束的原因由 controller 那边报。
-                self.exit(event_loop);
-                return;
-            }
-            // Nothing decoded: egui asks for the repaints it needs and the
-            // wake bridge covers the next frame, so the loop can sleep.
-            // Repainting the whole UI at the display rate instead would
-            // leave an arriving frame waiting for the pass in progress.
-            player.park_stranded();
-            let frame = player.poll();
-            if let Some(window) = self.window.as_ref() {
-                player.poll_gamepad(window);
-            }
-            // 解码器出错的弹窗也要画出来，哪怕之后再没有新帧。
-            redraw |= player.error.is_some();
-            if frame {
-                self.schedule_now();
-            } else if redraw {
-                self.schedule(Instant::now());
+                if self.connections.len() > 1 {
+                    let active = self.connection_key.clone();
+                    self.remove_connection(&active, event_loop);
+                    if self.close_requested {
+                        return;
+                    }
+                } else {
+                    // 和 Windows 一样干净地退出：结束的原因由 controller 那边报。
+                    self.exit(event_loop);
+                    return;
+                }
+            } else {
+                // Nothing decoded: egui asks for the repaints it needs and the
+                // wake bridge covers the next frame, so the loop can sleep.
+                // Repainting the whole UI at the display rate instead would
+                // leave an arriving frame waiting for the pass in progress.
+                player.park_stranded();
+                let frame = player.poll();
+                if let Some(window) = self.window.as_ref() {
+                    player.poll_gamepad(window);
+                }
+                // 解码器出错的弹窗也要画出来，哪怕之后再没有新帧。
+                redraw |= player.error.is_some();
+                if frame {
+                    self.schedule_now();
+                } else if redraw {
+                    self.schedule(Instant::now());
+                }
             }
         }
         if self.sync_tabs() {
@@ -1537,9 +2047,8 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.close_detached_all();
-        self.stage = Stage::Finished;
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.exit(event_loop);
         self.shell = None;
         self.window = None;
     }
@@ -1592,6 +2101,7 @@ struct PlayerWindow {
     requests: std_mpsc::Sender<WindowRequest>,
     /// 主窗口负责整个连接的键鼠控制与解码器池；独立窗口关闭时不能动它们。
     input_owns_connection: bool,
+    connection_tabs: Option<ConnectionTabs>,
 }
 
 /// 播放窗口向 runner 提的窗口级请求：把一块屏拖出成独立窗口。
@@ -1724,6 +2234,7 @@ struct Player {
     requests: std_mpsc::Sender<WindowRequest>,
     /// 主窗口在关闭时要关掉整个连接的键鼠控制与解码器池；独立窗口只放掉自己。
     input_owns_connection: bool,
+    connection_tabs: Option<ConnectionTabs>,
 }
 
 impl Player {
@@ -1737,6 +2248,7 @@ impl Player {
             tabs,
             requests,
             input_owns_connection,
+            connection_tabs,
         }: PlayerWindow,
     ) -> Result<Self> {
         session.ensure_running()?;
@@ -1820,6 +2332,7 @@ impl Player {
             tabs,
             requests,
             input_owns_connection,
+            connection_tabs,
         })
     }
 
@@ -2937,6 +3450,25 @@ impl Player {
             rect.min,
             egui::pos2((metrics_rect.min.x - 6.0).max(rect.min.x), rect.max.y),
         );
+        let connection_tabs_width = if self
+            .connection_tabs
+            .as_ref()
+            .is_some_and(|tabs| tabs.len() > 1)
+        {
+            (tabs_rect.width() * 0.52)
+                .clamp(105.0, 230.0)
+                .min(tabs_rect.width())
+        } else {
+            0.0
+        };
+        let connection_tabs_rect = egui::Rect::from_min_size(
+            tabs_rect.min,
+            egui::vec2(connection_tabs_width, tabs_rect.height()),
+        );
+        let display_tabs_rect = egui::Rect::from_min_max(
+            egui::pos2(connection_tabs_rect.max.x, tabs_rect.min.y),
+            tabs_rect.max,
+        );
         let stats = self.session.performance.snapshot();
         // 和 Windows 的 caption 同一套判断：解码器的字符串里带 264/265 时以它为准
         // （那才是实际在解的东西，比如 "H.265 (VAAPI)"），否则退回编解码器名。
@@ -2981,6 +3513,14 @@ impl Player {
         if tabs_rect.width() < 40.0 {
             return;
         }
+        if connection_tabs_width > 0.0
+            && let Some(connection_tabs) = &self.connection_tabs
+        {
+            connection_tabs.draw(ui, connection_tabs_rect);
+        }
+        if display_tabs_rect.width() < 40.0 {
+            return;
+        }
         let catalog = self.catalog.clone();
         let tab_ids = self.tabs.clone();
         let control = self.session.stream_control.clone();
@@ -2996,10 +3536,10 @@ impl Player {
         let mut message = None;
         let mut tabs = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(tabs_rect)
+                .max_rect(display_tabs_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        tabs.set_clip_rect(tabs_rect);
+        tabs.set_clip_rect(display_tabs_rect);
         egui::ScrollArea::horizontal()
             .id_salt("player-screen-tabs")
             .auto_shrink([false, false])
