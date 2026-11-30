@@ -1,5 +1,9 @@
 //! Desktop media preparation within an already authorized controlled connection.
-use super::{VideoConfig, capture, encoder, format};
+#[cfg(not(windows))]
+use super::encoder;
+#[cfg(windows)]
+use super::encoder::ProbeCache;
+use super::{VideoConfig, capture, format};
 use crate::features::stream_control::publisher;
 use crate::protocol::capability::DeviceCapability;
 use anyhow::{Context, Result, ensure};
@@ -12,11 +16,69 @@ pub(crate) struct Capabilities {
     pub adapters: Vec<capture::EncodingAdapter>,
 }
 
+/// Windows 按显卡实例（AdapterLuid）缓存已验证的编码能力，超级屏重建与失败项重试
+/// 都走这套逻辑；Linux 需要先拿桌面帧来测 NVENC/软编，继续按屏分槽缓存。
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct Cache(Arc<tokio::sync::Mutex<CacheState>>);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct CacheState {
+    encoders: ProbeCache,
+    snapshot: Option<Arc<Capabilities>>,
+}
+
+#[cfg(windows)]
+impl Cache {
+    pub fn snapshot(&self) -> Option<Arc<Capabilities>> {
+        self.0.try_lock().ok()?.snapshot.clone()
+    }
+    pub async fn prepare(
+        &self,
+        screen: capture::Screen,
+        gpu_compatibility: bool,
+        active: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Arc<Capabilities>> {
+        let mut cache = self.0.clone().lock_owned().await;
+        crate::lifecycle::blocking(move |cancel| {
+            let active = || active() && !cancel.is_cancelled();
+            ensure!(active(), "媒体准备已取消");
+            let adapters = capture::encoding_adapters()?;
+            let codecs = cache.encoders.prepare(
+                screen.adapter,
+                screen.render_adapter.unwrap_or(screen.adapter),
+                &adapters,
+                gpu_compatibility,
+                active,
+            )?;
+            ensure!(active(), "媒体准备已取消");
+            let snapshot = Arc::new(Capabilities {
+                screen,
+                codecs,
+                adapters,
+            });
+            cache.snapshot = Some(snapshot.clone());
+            Ok(snapshot)
+        })
+        .await
+        .context("被控能力检查任务中断")?
+    }
+    pub async fn replace(&self, value: Option<Capabilities>) {
+        self.0.lock().await.snapshot = value.map(Arc::new);
+    }
+    pub async fn invalidate(&self) {
+        *self.0.lock().await = CacheState::default();
+    }
+}
+
+#[cfg(not(windows))]
 #[derive(Default)]
 pub(super) struct Cache(tokio::sync::Mutex<Slots>);
 
 /// 一次探测的适用条件：同一块屏、同样的尺寸与 HDR 状态、同一组显卡，探出来的能力
 /// 就一样。摆放位置、标签、协议 ID、DPI 与刷新率都不进这个键——它们不影响编码能力。
+#[cfg(not(windows))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ProbeKey {
     identity: Option<String>,
@@ -30,6 +92,7 @@ struct ProbeKey {
     adapters: Vec<(Option<crate::media::selection::GpuId>, u64, u32, String)>,
 }
 
+#[cfg(not(windows))]
 impl ProbeKey {
     fn new(screen: &capture::Screen, adapters: &[capture::EncodingAdapter]) -> Self {
         Self {
@@ -51,8 +114,10 @@ impl ProbeKey {
 /// 一块屏一条。以前只有一格，客户端在两块屏之间来回切就每次都得重探（后一次把前一次
 /// 顶掉）；探测本身不碰 GPU 了，但抓第一帧之类的代价还在，没必要白花。
 /// 条数按「屏 × HDR 状态」算，正常机器个位数；真超了整体清空，不值得为它写 LRU。
+#[cfg(not(windows))]
 const MAX_ENTRIES: usize = 8;
 
+#[cfg(not(windows))]
 #[derive(Default)]
 struct Slots {
     entries: std::collections::HashMap<ProbeKey, Arc<Capabilities>>,
@@ -60,6 +125,7 @@ struct Slots {
     latest: Option<Arc<Capabilities>>,
 }
 
+#[cfg(not(windows))]
 impl Slots {
     fn remember(&mut self, key: ProbeKey, capabilities: Arc<Capabilities>) {
         if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
@@ -70,6 +136,7 @@ impl Slots {
     }
 }
 
+#[cfg(not(windows))]
 impl Cache {
     pub fn snapshot(&self) -> Option<Arc<Capabilities>> {
         self.0.try_lock().ok()?.latest.clone()
@@ -116,6 +183,7 @@ impl Cache {
     }
 }
 
+#[cfg(not(windows))]
 async fn probe(
     screen: capture::Screen,
     adapters: Vec<capture::EncodingAdapter>,
@@ -197,7 +265,7 @@ impl Prepared {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
     use crate::media::encoding::{Backend, Capability, Codec, Format};

@@ -439,6 +439,8 @@ impl Peer {
         );
         audio.enable_quality_control(audio_control, audio_only);
         audio.set_media_allowed(!data_only);
+        let started = std::time::Instant::now();
+        tracing::debug!("preparing host video tracks and screen inventory");
         let screen_pool = screens::Screens::new(
             connection.clone(),
             handle.clone(),
@@ -461,6 +463,10 @@ impl Peer {
             entitlements,
         )
         .await?;
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "host video tracks and screen inventory ready"
+        );
         let sender = screen_pool.slots[0].sender.clone();
         let reports = screen_pool.reports.clone();
         let input_reports = reports.clone();
