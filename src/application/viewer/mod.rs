@@ -28,6 +28,7 @@ mod stream_menu;
 mod annotation;
 pub(crate) mod connection_tabs;
 mod display_transition;
+mod fullscreen_chrome;
 mod input_gate;
 mod polling_warning;
 mod touch;

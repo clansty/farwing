@@ -6,9 +6,7 @@
 //! wgpu shell draws them under the egui chrome, and input comes from the winit
 //! events the compositor delivers to the focused window.
 
-mod fullscreen;
-
-use fullscreen::FullscreenChrome;
+use super::fullscreen_chrome::FullscreenChrome;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
@@ -1406,6 +1404,16 @@ impl ConnectingWindowsRunner {
         };
         let window = slot.window.clone();
         let shell = &mut slot.shell;
+        if let DetachedStage::Playing(player) = &mut slot.stage
+            && player
+                .fullscreen_chrome
+                .intercept_touch(&shell.context, &event)
+        {
+            player.update_input_gate(&shell.context, &window);
+            player.update_shortcuts(&shell.context, &window);
+            slot.next_repaint = Some(Instant::now());
+            return;
+        }
         // 画面上的触点算远端输入，其余留给本地界面。
         if let WindowEvent::Touch(touch) = &event
             && let DetachedStage::Playing(player) = &mut slot.stage
@@ -1736,6 +1744,16 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
         let (Some(window), Some(shell)) = (self.window.clone(), self.shell.as_mut()) else {
             return;
         };
+        if let Stage::Playing(player) = &mut self.stage
+            && player
+                .fullscreen_chrome
+                .intercept_touch(&shell.context, &event)
+        {
+            player.update_input_gate(&shell.context, &window);
+            player.update_shortcuts(&shell.context, &window);
+            self.schedule(Instant::now());
+            return;
+        }
         // 画面上的触点算远端输入，其余留给本地界面。
         if let WindowEvent::Touch(touch) = &event
             && let Stage::Playing(player) = &mut self.stage
@@ -2815,12 +2833,15 @@ impl Player {
     /// 全屏时标题栏整条隐藏，操作栏改为浮在画面顶部的一条：内容与标题栏同一套，
     /// 只是不占画面位置。行为（自动收起、进入提示）与 Windows 的浮条一致。
     fn show_fullscreen_chrome(&mut self, context: &egui::Context, window: &Arc<Window>) {
+        if self.fullscreen_chrome.dismisses_menu(context) {
+            self.stream_control_ui.open = false;
+        }
         let relative = self.input().relative_mode();
-        let menu_open = self.stream_control_ui.open || context.any_popup_open();
-        let busy = menu_open || self.pending.is_some() || context.input(|i| i.pointer.any_down());
+        let menu_open = self.stream_control_ui.open;
+        let pending = self.pending.is_some();
         // 绘制闭包要用整个 `self`，先把浮条状态挪出来，画完再放回去。
         let mut chrome = std::mem::take(&mut self.fullscreen_chrome);
-        chrome.show(context, relative, busy, menu_open, |ui| {
+        chrome.show(context, relative, menu_open, pending, |ui| {
             self.fullscreen_bar(ui, window);
         });
         self.fullscreen_chrome = chrome;

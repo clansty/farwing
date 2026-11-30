@@ -1393,6 +1393,14 @@ impl DeviceCenterApp {
             section(ui, "本机作为主控");
             form_row(
                 ui,
+                "全屏悬浮球",
+                "触屏全屏时点右侧圆球展开操作栏",
+                |ui| {
+                    crate::ui::controls::switch(ui, &mut self.media.fullscreen_floating_ball);
+                },
+            );
+            form_row(
+                ui,
                 "设备窗口模式",
                 "仅影响新连接；现有观看窗口保持不变",
                 |ui| {

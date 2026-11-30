@@ -44,7 +44,7 @@ pub(in crate::application::viewer) fn viewer_shortcut(
 }
 
 pub(in crate::application::viewer) struct ThreadedWindowsApp {
-    fullscreen_chrome: super::fullscreen::FullscreenChrome,
+    fullscreen_chrome: crate::application::viewer::fullscreen_chrome::FullscreenChrome,
     drag: Option<crate::application::viewer::windows_drag::WindowDrag>,
     _shortcuts: crate::application::viewer_shortcuts::Watcher,
     pub(in crate::application::viewer) annotation:
@@ -172,7 +172,7 @@ impl ThreadedWindowsApp {
             Arc::clone(&cpu_device),
         )?;
         Ok(Self {
-            fullscreen_chrome: super::fullscreen::FullscreenChrome::default(),
+            fullscreen_chrome: crate::application::viewer::fullscreen_chrome::FullscreenChrome::default(),
             drag: Some(crate::application::viewer::windows_drag::WindowDrag::new(
                 window,
                 &stream_control,
@@ -274,6 +274,15 @@ impl ThreadedWindowsApp {
                     self.refresh_mouse(window, event_loop);
                 }
             }
+            return Ok(());
+        }
+        // 落在全屏悬浮球或顶部激活条上的触摸手势归本机控制栏，整段手势不再落入 egui 或远端画面。
+        if self
+            .fullscreen_chrome
+            .intercept_touch(&self.egui_context, event)
+        {
+            window.request_redraw();
+            self.refresh_mouse(window, event_loop);
             return Ok(());
         }
         // 原生触摸透传排在这之后：控制期间的画面触点算远端输入，其余留给本地界面。
@@ -602,18 +611,33 @@ impl ThreadedWindowsApp {
                 return;
             }
             if floating {
+                if self.fullscreen_chrome.dismisses_menu(&ctx) {
+                    self.stream_control_ui.open = false;
+                    self.plugin_menu_open = false;
+                }
+                let relative = self.stream_control.mouse().relative_mode();
+                let menu_open = self.stream_control_ui.open || self.plugin_menu_open;
+                let pending = self.screen_tabs.is_pending();
                 chrome_action = self.fullscreen_chrome.show(
                     &ctx,
-                    PlayerTitleBar {
-                        screens: &mut self.screen_tabs,
-                        connections: &self.connection_tabs,
-                        window,
-                        title: &self.title,
-                        performance: &self.performance,
-                        stream_control: &self.stream_control,
-                        stream_control_ui: &mut self.stream_control_ui,
-                        plugin_menu_open: &mut self.plugin_menu_open,
-                        move_state: None,
+                    relative,
+                    menu_open,
+                    pending,
+                    |ui| {
+                        player_title_bar(
+                            ui,
+                            PlayerTitleBar {
+                                screens: &mut self.screen_tabs,
+                                connections: &self.connection_tabs,
+                                window,
+                                title: &self.title,
+                                performance: &self.performance,
+                                stream_control: &self.stream_control,
+                                stream_control_ui: &mut self.stream_control_ui,
+                                plugin_menu_open: &mut self.plugin_menu_open,
+                                move_state: None,
+                            },
+                        )
                     },
                 );
             } else if !fullscreen {
