@@ -1178,6 +1178,7 @@ impl ConnectingWindowsRunner {
                 // 队列取帧，否则两个窗口会互相抢帧，两边都停住。
                 player.frame_paused = true;
                 player.current = None;
+                player.unpresented_video = None;
                 player.video_size = None;
                 player.video_rect = None;
                 if let Some(next) = player.tabs.first().copied()
@@ -1355,38 +1356,7 @@ impl ConnectingWindowsRunner {
         });
         let drawing = window.is_minimized() != Some(true);
         if let DetachedStage::Playing(player) = stage {
-            if let Some(mut frame) = player.take_frame() {
-                let upload = Instant::now();
-                if drawing {
-                    match &mut frame.surface {
-                        RenderSurface::DmaBuf {
-                            frame: dmabuf,
-                            color,
-                        } => {
-                            let dmabuf = dmabuf.take().context("零拷贝帧已经被取走")?;
-                            shell
-                                .presenter
-                                .upload_video_dmabuf(dmabuf, color.transform(8))?
-                        }
-                        RenderSurface::CpuNv12 { data, color } => {
-                            shell.presenter.upload_video_nv12(
-                                frame.width,
-                                frame.height,
-                                data,
-                                color.transform(8),
-                            )?
-                        }
-                        RenderSurface::CpuRgba8(pixels) => shell.presenter.upload_video(
-                            frame.width,
-                            frame.height,
-                            bytemuck::cast_slice(pixels),
-                        )?,
-                        RenderSurface::D3D11(surface) => match *surface {},
-                    }
-                }
-                player.publish(&frame, upload.elapsed());
-                player.current = Some(frame);
-            }
+            upload_player_frame(&mut shell.presenter, player, drawing)?;
             player.publish_error(&shell.context);
         }
         let placement = placement.filter(|_| shell.presenter.has_video());
@@ -1413,6 +1383,9 @@ impl ConnectingWindowsRunner {
                 .presented();
             if presented && window.is_visible() == Some(false) {
                 window.set_visible(true);
+            }
+            if presented && let DetachedStage::Playing(player) = stage {
+                acknowledge_presented_video(&shell.context, player, placement);
             }
         }
         if close_requested {
@@ -1642,39 +1615,10 @@ impl ConnectingWindowsRunner {
             configure_audio_window(&window, compact);
         }
         let drawing = window.is_minimized() != Some(true);
-        if let Stage::Playing(player) = &mut self.stage
-            && let Some(mut frame) = player.take_frame()
-        {
-            let upload = Instant::now();
-            if drawing {
-                match &mut frame.surface {
-                    // 零拷贝：整个 dma-buf（连同解码 surface 的租约）交给视频层持有，
-                    // 直到这一帧被下一帧换掉。
-                    RenderSurface::DmaBuf { frame: dmabuf, color } => {
-                        let dmabuf = dmabuf.take().context("零拷贝帧已经被取走")?;
-                        shell.presenter.upload_video_dmabuf(dmabuf, color.transform(8))?
-                    }
-                    RenderSurface::CpuNv12 { data, color } => shell.presenter.upload_video_nv12(
-                        frame.width,
-                        frame.height,
-                        data,
-                        color.transform(8),
-                    )?,
-                    RenderSurface::CpuRgba8(pixels) => shell.presenter.upload_video(
-                        frame.width,
-                        frame.height,
-                        bytemuck::cast_slice(pixels),
-                    )?,
-                    // The D3D11 surface type is uninhabited off Windows.
-                    RenderSurface::D3D11(surface) => match *surface {},
-                }
-            }
-            player.publish(&frame, upload.elapsed());
-            player.current = Some(frame);
-        }
         // 这一帧画完之后再发错误弹窗：`notice` 自己会要求下一帧把它显示出来，
         // 而写在标题栏里会把屏标签挤没（Windows 对同样的错误也是弹窗）。
         if let Stage::Playing(player) = &mut self.stage {
+            upload_player_frame(&mut shell.presenter, player, drawing)?;
             player.publish_error(&shell.context);
         }
         let placement = placement.filter(|_| shell.presenter.has_video());
@@ -1703,6 +1647,9 @@ impl ConnectingWindowsRunner {
                 .presented();
             if presented && window.is_visible() == Some(false) {
                 window.set_visible(true);
+            }
+            if presented && let Stage::Playing(player) = &mut self.stage {
+                acknowledge_presented_video(&shell.context, player, placement);
             }
         }
         if let Some(audit) = UiTimingAudit::active(&mut shell.timing_audit, started) {
@@ -2174,6 +2121,8 @@ struct Player {
     intercept_shortcuts: bool,
     fullscreen_toolbar: bool,
     current: Option<DecodedVideoFrame>,
+    /// 已上传等待真正呈递到窗口的视频帧 `(screen_id, received_at)`，用于结束拓扑等待。
+    unpresented_video: Option<(i32, Instant)>,
     video_size: Option<(u32, u32, u16)>,
     /// Content area of the last frame, used to map pointer positions.
     video_rect: Option<egui::Rect>,
@@ -2305,6 +2254,7 @@ impl Player {
             intercept_shortcuts: true,
             fullscreen_toolbar: true,
             current: None,
+            unpresented_video: None,
             video_size: None,
             video_rect: None,
             pointer_in_video: false,
@@ -2507,6 +2457,7 @@ impl Player {
         self.frame_paused = false;
         self.pending = None;
         self.current = None;
+        self.unpresented_video = None;
         self.video_size = None;
         self.video_rect = None;
         self.cursor = None;
@@ -4632,6 +4583,64 @@ fn restore_video_window_constraints(window: &Window) {
     window.set_resizable(true);
     window.set_enabled_buttons(winit::window::WindowButtons::all());
     window.set_min_inner_size(Some(LogicalSize::new(760.0, 520.0)));
+}
+
+/// 把解码出的最新一帧上传给视频层，并在真正画到屏幕上之前记下它以确认拓扑恢复。
+fn upload_player_frame(
+    presenter: &mut crate::platform::linux::graphics::UiPresenter,
+    player: &mut Player,
+    drawing: bool,
+) -> Result<()> {
+    let screen_id = player.session.screen_id();
+    let Some(mut frame) = player.take_frame() else {
+        return Ok(());
+    };
+    let upload = Instant::now();
+    if drawing {
+        match &mut frame.surface {
+            // 零拷贝：整个 dma-buf（连同解码 surface 的租约）交给视频层持有，
+            // 直到这一帧被下一帧换掉。
+            RenderSurface::DmaBuf {
+                frame: dmabuf,
+                color,
+            } => {
+                let dmabuf = dmabuf.take().context("零拷贝帧已经被取走")?;
+                presenter.upload_video_dmabuf(dmabuf, color.transform(8))?;
+            }
+            RenderSurface::CpuNv12 { data, color } => {
+                presenter.upload_video_nv12(frame.width, frame.height, data, color.transform(8))?;
+            }
+            RenderSurface::CpuRgba8(pixels) => {
+                presenter.upload_video(frame.width, frame.height, bytemuck::cast_slice(pixels))?;
+            }
+            // The D3D11 surface type is uninhabited off Windows.
+            RenderSurface::D3D11(surface) => match *surface {},
+        }
+        player.unpresented_video = Some((screen_id, frame.received_at));
+    }
+    player.publish(&frame, upload.elapsed());
+    player.current = Some(frame);
+    Ok(())
+}
+
+fn acknowledge_presented_video(
+    context: &egui::Context,
+    player: &mut Player,
+    placement: Option<VideoPlacement>,
+) {
+    if placement.is_some()
+        && let Some((screen_id, received_at)) = player.unpresented_video.take()
+    {
+        if player
+            .control()
+            .topology_frame_presented(screen_id, received_at)
+        {
+            context.request_repaint();
+        }
+    } else if player.unpresented_video.is_some() {
+        // 首帧上传时本次布局可能尚未拿到画面区域，等下一帧真正呈递后再确认拓扑切换。
+        context.request_repaint();
+    }
 }
 
 /// A nonzero key for a winit input device, for the per-device rate monitor.
