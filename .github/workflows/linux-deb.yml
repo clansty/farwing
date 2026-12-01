@@ -12,35 +12,58 @@ permissions:
 
 jobs:
   deb:
-    # 24.04 而不是更老的 22.04：这台机器上编出来的包 glibc 下限就是 runner 的 glibc，
-    # 但 22.04 的 FFmpeg 是 4.4（libavcodec 58），本工程的 ffmpeg 代码用到了
-    # `AV_FRAME_FLAG_KEY`（6.1 才有）和改类型后的 `av_buffer_create`，在 4.4 上头文件里
-    # 根本不存在，直接编不过。实测 24.04（FFmpeg 6.1 / libavcodec 60）可以完整编出并装上。
-    # 代价是产物的 libc6 依赖变成 >= 2.39，只装得上 24.04 及更新（22.04 用户得自己编译）。
-    runs-on: ubuntu-24.04
+    # 每个发行版各编一遍，不能只编一份：deb 的运行依赖是 cargo-deb 的 `$auto`
+    # 在构建机上用 dpkg-shlibdeps 现算的，钉的是 FFmpeg 的 soname，而每代 FFmpeg
+    # 换一次 soname，各发行版对不上（Debian 12 是 libavutil57/libavcodec59/
+    # libavfilter8，Ubuntu 24.04 是 58/60/9，Debian 13 是 59/61/10，Ubuntu 26.04
+    # 是 60/62/11）；libc6 下限也等于构建机的 glibc，所以只能各编各的。
+    # 选这几档是因为它们各自代表一代 FFmpeg，别的发行版要么装不上要么没包。
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:12
+            suffix: debian12
+          - image: ubuntu:24.04
+            suffix: ubuntu2404
+          - image: debian:13
+            suffix: debian13
+          - image: ubuntu:26.04
+            suffix: ubuntu2604
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v7
-
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          # libav*-dev 是必须的：Linux 上的硬件编码走系统 FFmpeg（ffmpeg-sys-next 用
-          # pkg-config 找 libavutil/libavcodec/libavfilter 等），缺了会在 build.rs 里
-          # 直接 "error: FFmpeg not found." 退出。它默认开了 avcodec/avformat/avfilter/
-          # avdevice/swscale/swresample 六个特性，所以七个子库的 -dev 都要装。
+          apt-get update
+          # libav*-dev 是必须的：Linux 上的硬件编解码走系统 FFmpeg
+          # （ffmpeg-sys-next 用 pkg-config 找 libavutil/libavcodec/libavfilter 等），
+          # 缺了会在 build.rs 里直接 "error: FFmpeg not found." 退出。它默认开了
+          # avcodec/avformat/avfilter/avdevice/swscale/swresample 六个特性，所以七个子
+          # 库的 -dev 都要装。
           # 顺带一提：cargo-deb 的 `$auto` 依赖也是在这一步定的——没有对应的 -dev 包，
           # dpkg-shlibdeps 认不出 soname，打出来的包会缺 libavcodec 之类的运行依赖。
-          sudo apt-get install -y --no-install-recommends \
+          # curl/ca-certificates 给 rustup，git 给 checkout。
+          apt-get install -y --no-install-recommends \
             build-essential cmake clang nasm pkg-config dpkg-dev libva-dev \
             libasound2-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev \
             libxcursor-dev libgl1-mesa-dev libvulkan-dev libudev-dev libssl-dev \
             libavcodec-dev libavutil-dev libavformat-dev libavfilter-dev \
-            libavdevice-dev libswscale-dev libswresample-dev
+            libavdevice-dev libswscale-dev libswresample-dev \
+            curl ca-certificates git
+
+      # 放在装依赖之后：容器里没有 git 时 checkout 会退回 REST API 下载源码包，
+      # 虽然也能用，但没必要绕这一圈。
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # build script 会把本机 FFmpeg 的版本与绑定写进 target/，四个发行版的
+          # 缓存必须各存各的，混用会让某一边拿到另一边的绑定。
+          key: ${{ matrix.suffix }}
 
       - uses: taiki-e/install-action@v2
         with:
@@ -54,17 +77,23 @@ jobs:
           (cd crates/vkms && CARGO_TARGET_DIR=../../target cargo build --release --locked)
 
       - name: Package
-        run: cargo deb --no-build
+        run: |
+          cargo deb --no-build
+          # 四个发行版的包同名同版本，文件名上加后缀区分。改名不影响包内的
+          # 包名与版本，跨发行版升级仍然是同一个包。
+          for f in target/debian/*.deb; do
+            mv "$f" "${f%.deb}-${{ matrix.suffix }}.deb"
+          done
 
       - name: Check the package installs
         run: |
-          sudo apt-get install -y ./target/debian/*.deb
+          apt-get install -y ./target/debian/*.deb
           OpenUUYC --version
           dpkg-deb --info target/debian/*.deb
 
       - uses: actions/upload-artifact@v7
         with:
-          name: openuuyc-deb
+          name: openuuyc-deb-${{ matrix.suffix }}
           path: target/debian/*.deb
           if-no-files-found: error
 
@@ -77,7 +106,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: openuuyc-deb
+          pattern: openuuyc-deb-*
+          merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
           files: "*.deb"

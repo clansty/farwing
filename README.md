@@ -112,13 +112,16 @@ cargo dist
 
 ### Linux
 
-需要 Rust stable（edition 2024）与 C/C++ 工具链。Ubuntu 22.04 及以上：
+需要 Rust stable（edition 2024）、C/C++ 工具链与 FFmpeg 5.1 及以上的开发包（Debian 12、Debian 13、Ubuntu 24.04、Ubuntu 26.04 都可以）：
 
 ```bash
 sudo apt install build-essential cmake clang nasm pkg-config libva-dev \
     libasound2-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev \
     libwayland-dev libx11-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev \
-    libgl1-mesa-dev libvulkan-dev libudev-dev libssl-dev fonts-noto-cjk fuse3
+    libgl1-mesa-dev libvulkan-dev libudev-dev libssl-dev \
+    libavcodec-dev libavutil-dev libavformat-dev libavfilter-dev \
+    libavdevice-dev libswscale-dev libswresample-dev \
+    fonts-noto-cjk fuse3
 git clone https://github.com/djkcyl/openuuyc.git
 cd openuuyc
 cargo build --release
@@ -127,7 +130,7 @@ cargo build --release
 
 `cargo dist` 只用于 Windows 打包，Linux 直接用 `cargo build`。
 
-打包为 deb（GitHub Actions 的 “Linux deb” 工作流在 Ubuntu 22.04 上构建同样的包，产物见运行页面的 Artifacts，打 `v*` 标签时附到 Release）：
+打包为 deb（GitHub Actions 的 “Linux deb” 工作流按 Debian 12 / Ubuntu 24.04 / Debian 13 / Ubuntu 26.04 各出一份，文件名带发行版后缀，选与你系统同代 FFmpeg 的那份；产物见运行页面的 Artifacts，打 `v*` 标签时附到 Release）。deb 的运行依赖钉的是构建机上的 FFmpeg soname 与 glibc，别的发行版装不上，所以不能一份通吃：
 
 ```bash
 cargo install cargo-deb
