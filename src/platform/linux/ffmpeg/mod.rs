@@ -19,6 +19,9 @@ use std::ffi::CString;
 use std::ptr;
 use std::time::{Duration, Instant};
 
+/// `AV_FRAME_FLAG_KEY`：这个宏 FFmpeg 6.1 才有，Debian 12 的 5.1 头文件里没有，
+/// 绑定跟着缺。值一直是 `1 << 1`，老版本不认识这一位，写上也无害。
+const AV_FRAME_FLAG_KEY: i32 = 1 << 1;
 /// `AVERROR(EAGAIN)`：这一次没有数据可取，下一帧再试。
 const EAGAIN: i32 = -ff::EAGAIN;
 /// `AVERROR_EOF`：`FFERRTAG('E','O','F',' ')`，绑定里没生成这个宏。
@@ -346,7 +349,7 @@ impl Encoder {
             if keyframe {
                 (*self.hardware).pict_type = ff::AVPictureType::AV_PICTURE_TYPE_I;
             }
-            (*self.hardware).flags |= ff::AV_FRAME_FLAG_KEY as i32;
+            (*self.hardware).flags |= AV_FRAME_FLAG_KEY;
             check(ff::avcodec_send_frame(self.context, self.hardware), "提交帧")?;
             ff::av_frame_unref(self.hardware);
             (*self.hardware).hw_frames_ctx = ff::av_buffer_ref(self.frames);

@@ -264,7 +264,9 @@ impl Scaler {
             (*self.frame).data[0] = descriptor.cast();
             (*self.frame).buf[0] = ff::av_buffer_create(
                 descriptor.cast(),
-                size_of::<ff::AVDRMFrameDescriptor>(),
+                // FFmpeg 6.1 起这个参数从 `int` 改成了 `size_t`，写死成哪个类型都会在
+                // 另一侧编不过，交给推断跟着绑定走。
+                size_of::<ff::AVDRMFrameDescriptor>() as _,
                 Some(free_descriptor),
                 ptr::null_mut(),
                 0,

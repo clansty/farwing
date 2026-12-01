@@ -62,7 +62,7 @@ fn get_va_version(va_h_path: &str) -> (u32, u32) {
 fn main() {
     // 这些 cfg 由本脚本按构建机头文件版本发出，但消费者在别处按名引用，
     // 得先声明，否则新版工具链报 unexpected_cfgs。
-    for version in [16, 19, 20, 21] {
+    for version in [16, 19, 20, 23] {
         println!("cargo::rustc-check-cfg=cfg(libva_1_{version}_or_higher)");
     }
     // Do not require dependencies when generating docs.
@@ -104,8 +104,11 @@ fn main() {
         major > desired_major || (major == desired_major && minor >= desired_minor)
     };
 
-    if va_check_version(1, 21) {
-        println!("cargo::rustc-cfg=libva_1_21_or_higher");
+    // VP9 的 `seg_id_block_size` / `va_reserved8` 是 libva 2.23（VA 1.23）才加的，
+    // 按 1.21 判会误开：Debian 13 的 1.22 头文件里并没有这两个字段，直接在
+    // vp9.rs 里初始化就编不过。上游 2.20~2.22 都没有，2.23 起才有。
+    if va_check_version(1, 23) {
+        println!("cargo::rustc-cfg=libva_1_23_or_higher");
     }
     if va_check_version(1, 20) {
         println!("cargo::rustc-cfg=libva_1_20_or_higher")
