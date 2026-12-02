@@ -770,5 +770,27 @@ fn mutex_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+pub(super) fn normal_window_logical_size(
+    window: &winit::window::Window,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> Option<(u32, u32)> {
+    if size.width == 0
+        || size.height == 0
+        || window.is_maximized()
+        || window.fullscreen().is_some()
+        || window.is_minimized() == Some(true)
+    {
+        return None;
+    }
+    let logical = size.to_logical::<f64>(window.scale_factor());
+    if !logical.width.is_finite() || !logical.height.is_finite() {
+        return None;
+    }
+    crate::features::viewing_settings::sanitize_window_size(
+        logical.width.round().max(0.0) as u32,
+        logical.height.round().max(0.0) as u32,
+    )
+}
+
 mod decode_pipeline;
 mod hud;

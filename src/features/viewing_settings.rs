@@ -26,6 +26,23 @@ impl PerformancePanelMode {
     }
 }
 
+pub(crate) const MIN_VIEWER_WINDOW_WIDTH: u32 = 760;
+pub(crate) const MIN_VIEWER_WINDOW_HEIGHT: u32 = 520;
+pub(crate) const MAX_VIEWER_WINDOW_SIDE: u32 = 16384;
+
+pub(crate) fn sanitize_window_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    ((MIN_VIEWER_WINDOW_WIDTH..=MAX_VIEWER_WINDOW_SIDE).contains(&width)
+        && (MIN_VIEWER_WINDOW_HEIGHT..=MAX_VIEWER_WINDOW_SIDE).contains(&height))
+    .then_some((width, height))
+}
+
+pub(crate) fn clamp_window_size((width, height): (u32, u32)) -> (u32, u32) {
+    (
+        width.clamp(MIN_VIEWER_WINDOW_WIDTH, MAX_VIEWER_WINDOW_SIDE),
+        height.clamp(MIN_VIEWER_WINDOW_HEIGHT, MAX_VIEWER_WINDOW_SIDE),
+    )
+}
+
 /// Explicit user choices. Runtime readiness, held input and clipboard contents
 /// must never be serialized here or written back by session cleanup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +67,9 @@ pub(crate) struct DevicePreferences {
     /// 全屏时是否浮出操作栏；关掉之后全屏只剩画面，进出全屏只靠快捷键。
     #[serde(skip_serializing_if = "is_true")]
     pub fullscreen_toolbar: bool,
+    /// 每台设备上次使用的普通观看窗口逻辑尺寸（宽、高，单位逻辑像素）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<(u32, u32)>,
 }
 fn is_true(value: &bool) -> bool {
     *value
@@ -70,6 +90,7 @@ impl Default for DevicePreferences {
             performance_mode: PerformancePanelMode::Compact,
             performance_always_visible: true,
             fullscreen_toolbar: true,
+            window_size: None,
         }
     }
 }
@@ -82,6 +103,13 @@ impl DevicePreferences {
         anyhow::ensure!(
             self.mouse_mode != crate::features::remote_input::MouseMode::View,
             "已保存的鼠标模式无效"
+        );
+        anyhow::ensure!(
+            self.window_size.is_none_or(|(width, height)| {
+                (1..=MAX_VIEWER_WINDOW_SIDE).contains(&width)
+                    && (1..=MAX_VIEWER_WINDOW_SIDE).contains(&height)
+            }),
+            "已保存的窗口大小无效"
         );
         Ok(self)
     }
@@ -488,5 +516,59 @@ impl PreferenceWriter {
 impl Drop for PreferenceWriter {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_preferences_without_window_size_defaults_to_none() {
+        let json = r#"{"schema":1,"preferences":{"clipboard_sync":true}}"#;
+        let record: DeviceRecord = serde_json::from_str(json).expect("decode legacy record");
+        assert!(record.preferences.clipboard_sync);
+        assert_eq!(record.preferences.window_size, None);
+        record.preferences.validate().expect("validate legacy");
+    }
+
+    #[test]
+    fn device_preferences_window_size_round_trips_and_validates() {
+        let prefs = DevicePreferences {
+            window_size: Some((1440, 900)),
+            ..Default::default()
+        };
+        let record = DeviceRecord {
+            schema: 1,
+            preferences: prefs,
+        };
+        let bytes = serde_json::to_vec(&record).expect("serialize");
+        let decoded: DeviceRecord = serde_json::from_slice(&bytes).expect("deserialize");
+        assert_eq!(decoded.preferences.window_size, Some((1440, 900)));
+        decoded.preferences.validate().expect("valid window size");
+
+        let invalid = DevicePreferences {
+            window_size: Some((0, 900)),
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+
+        let too_large = DevicePreferences {
+            window_size: Some((MAX_VIEWER_WINDOW_SIDE + 1, 900)),
+            ..Default::default()
+        };
+        assert!(too_large.validate().is_err());
+    }
+
+    #[test]
+    fn sanitize_and_clamp_window_size_enforce_bounds() {
+        assert_eq!(sanitize_window_size(0, 0), None);
+        assert_eq!(sanitize_window_size(400, 300), None);
+        assert_eq!(sanitize_window_size(760, 519), None);
+        assert_eq!(sanitize_window_size(760, 520), Some((760, 520)));
+        assert_eq!(sanitize_window_size(16385, 900), None);
+        assert_eq!(clamp_window_size((300, 200)), (760, 520));
+        assert_eq!(clamp_window_size((20000, 18000)), (16384, 16384));
+        assert_eq!(clamp_window_size((1600, 1000)), (1600, 1000));
     }
 }

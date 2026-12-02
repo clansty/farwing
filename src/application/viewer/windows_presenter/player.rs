@@ -73,6 +73,8 @@ pub(in crate::application::viewer) struct ThreadedWindowsApp {
     pub(in crate::application::viewer) connection_tabs: ConnectionTabs,
     waiting_connection: bool,
     pub(in crate::application::viewer) last_window_size: PhysicalSize<u32>,
+    pub(in crate::application::viewer) last_saved_window_size: Option<(u32, u32)>,
+    pub(in crate::application::viewer) saves_window_size: bool,
     pub(in crate::application::viewer) pending_aspect_size: Option<PhysicalSize<u32>>,
     pub(in crate::application::viewer) last_aspect_video_size: Option<(u32, u32)>,
     display_aspect: Option<(u32, u32)>,
@@ -146,6 +148,8 @@ impl ThreadedWindowsApp {
         self._session = session;
         self.waiting_connection = false;
         self.last_aspect_video_size = None;
+        self.last_saved_window_size =
+            crate::application::viewer::normal_window_logical_size(window, window.inner_size());
         Ok(())
     }
 
@@ -209,6 +213,11 @@ impl ThreadedWindowsApp {
             connection_tabs,
             waiting_connection: false,
             last_window_size: window.inner_size(),
+            last_saved_window_size: crate::application::viewer::normal_window_logical_size(
+                window,
+                window.inner_size(),
+            ),
+            saves_window_size: true,
             pending_aspect_size: None,
             last_aspect_video_size: None,
             display_aspect: None,
@@ -329,6 +338,16 @@ impl ThreadedWindowsApp {
             WindowEvent::Resized(size) => {
                 self.enforce_aspect_after_resize(window, *size);
                 self.resize_targets(window, *size)?;
+                if self.saves_window_size
+                    && !self.waiting_connection
+                    && self.pending_aspect_size.is_none()
+                    && let Some(logical) =
+                        crate::application::viewer::normal_window_logical_size(window, *size)
+                    && self.last_saved_window_size != Some(logical)
+                {
+                    self.last_saved_window_size = Some(logical);
+                    self.stream_control.set_window_size(logical);
+                }
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => self.draw_ui(window)?,
@@ -939,6 +958,10 @@ impl ThreadedWindowsApp {
     pub(in crate::application::viewer) fn fit_window_to_current_aspect(&mut self, window: &Window) {
         if let Some(video_size) = self.current_presentation_size() {
             fit_window_to_aspect(window, video_size, &mut self.pending_aspect_size);
+            if let Some(desired) = self.pending_aspect_size {
+                self.last_saved_window_size =
+                    crate::application::viewer::normal_window_logical_size(window, desired);
+            }
         }
     }
 

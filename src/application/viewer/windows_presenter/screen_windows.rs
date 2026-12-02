@@ -236,6 +236,15 @@ pub(super) struct StoredConnectionScreens {
     active_screen: Option<i32>,
 }
 
+impl StoredConnectionScreens {
+    pub fn saved_window_size(&self) -> Option<(u32, u32)> {
+        self.sessions
+            .values()
+            .next()
+            .and_then(|session| session.stream_control.device_preferences().window_size)
+    }
+}
+
 pub(super) struct ScreenWindows {
     windows: HashMap<WindowId, ScreenWindow>,
     sessions: HashMap<i32, Arc<NativeViewerSession>>,
@@ -703,7 +712,40 @@ impl ScreenWindows {
         {
             let root = self.windows.get_mut(&root_id).context("观看窗口已关闭")?;
             let app = root.app.as_mut().context("观看窗口播放器不可用")?;
+            let saved_size = active_session
+                .stream_control
+                .device_preferences()
+                .window_size;
             app.replace_session(&root.window, active_session)?;
+            if let Some(saved) = saved_size
+                && !root.window.is_maximized()
+                && root.window.fullscreen().is_none()
+            {
+                let target = crate::features::viewing_settings::clamp_window_size(saved);
+                if crate::application::viewer::normal_window_logical_size(
+                    &root.window,
+                    root.window.inner_size(),
+                ) != Some(target)
+                {
+                    let _ = root.window.request_inner_size(LogicalSize::new(
+                        f64::from(target.0),
+                        f64::from(target.1),
+                    ));
+                }
+                super::chrome::fit_window_in_work_area(&root.window, false);
+                app.last_saved_window_size =
+                    crate::application::viewer::normal_window_logical_size(
+                        &root.window,
+                        root.window.inner_size(),
+                    )
+                    .or(Some(target));
+            } else {
+                app.last_saved_window_size =
+                    crate::application::viewer::normal_window_logical_size(
+                        &root.window,
+                        root.window.inner_size(),
+                    );
+            }
             root.pending.take();
             root.tabs = target_tabs;
             root.selected = Some(screen_id);
@@ -1177,8 +1219,10 @@ impl ScreenWindows {
     }
 
     fn sync_bars(&mut self) {
+        let single_window = self.windows.len() == 1;
         for slot in self.windows.values_mut() {
             if let Some(app) = slot.app.as_mut() {
+                app.saves_window_size = single_window;
                 app.screen_tabs.device_switch = self.factory.device_switch.clone();
                 app.screen_tabs.tabs = slot
                     .tabs

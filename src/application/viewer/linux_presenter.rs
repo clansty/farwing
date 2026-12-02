@@ -157,6 +157,7 @@ pub(crate) struct ConnectingWindowsRunner {
     fatal_error: Option<String>,
     next_repaint: Option<Instant>,
     last_frame: Option<Instant>,
+    last_window_size: Option<(u32, u32)>,
     ui_frame_interval: Duration,
     proxy: EventLoopProxy<UiEvent>,
     generation: u64,
@@ -263,6 +264,7 @@ impl ConnectingWindowsRunner {
             fatal_error: None,
             next_repaint: Some(Instant::now()),
             last_frame: None,
+            last_window_size: None,
             ui_frame_interval: Duration::from_secs_f64(1.0 / 60.0),
             proxy,
             embedded,
@@ -547,6 +549,23 @@ impl ConnectingWindowsRunner {
         }
         window.set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias));
         if let Stage::Playing(player) = &mut self.stage {
+            if let Some(saved) = player.session.stream_control.device_preferences().window_size
+                && !window.is_maximized()
+                && window.fullscreen().is_none()
+            {
+                let target = crate::features::viewing_settings::clamp_window_size(saved);
+                if super::normal_window_logical_size(&window, window.inner_size()) != Some(target) {
+                    let _ = window.request_inner_size(LogicalSize::new(
+                        f64::from(target.0),
+                        f64::from(target.1),
+                    ));
+                }
+                self.last_window_size = Some(target);
+            } else {
+                // 目标设备尚无已保存尺寸时沿当前尺寸，避免把原设备尺寸写给新设备。
+                self.last_window_size =
+                    super::normal_window_logical_size(&window, window.inner_size());
+            }
             player.focused = window.has_focus();
             if let Some(shell) = self.shell.as_mut() {
                 player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
@@ -638,28 +657,45 @@ impl ConnectingWindowsRunner {
         anyhow::ensure!(self.connections.len() > 1, "这个窗口只剩一台设备，不能再拖出");
         anyhow::ensure!(self.connections.contains_key(key), "连接已断开");
         let is_active = key == self.connection_key;
-        let alias = if is_active {
+        let (alias, saved_size) = if is_active {
             anyhow::ensure!(
                 matches!(self.stage, Stage::Playing(_)) && self.screens.is_some(),
                 "目标设备尚未就绪"
             );
-            if let Stage::Playing(player) = &self.stage {
+            let saved_size = if let Stage::Playing(player) = &self.stage {
                 player.session.ensure_running()?;
-            }
-            self.alias.clone()
+                player.session.stream_control.device_preferences().window_size
+            } else {
+                None
+            };
+            (self.alias.clone(), saved_size)
         } else {
             let stored = self.stored.get(key).context("目标设备尚未就绪")?;
             stored.player.session.ensure_running()?;
-            stored.alias.clone()
+            (
+                stored.alias.clone(),
+                stored
+                    .player
+                    .session
+                    .stream_control
+                    .device_preferences()
+                    .window_size,
+            )
         };
         let source_window = self.window.clone().context("观看窗口已关闭")?;
-        let attributes = WindowAttributes::default()
+        let target_saved = saved_size.map(crate::features::viewing_settings::clamp_window_size);
+        let mut attributes = WindowAttributes::default()
             .with_visible(false)
             .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias))
             .with_window_icon(Some(crate::ui::branding::window_icon()))
             .with_decorations(false)
-            .with_inner_size(source_window.inner_size())
             .with_min_inner_size(LogicalSize::new(760.0, 520.0));
+        if let Some((width, height)) = target_saved {
+            attributes =
+                attributes.with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
+        } else {
+            attributes = attributes.with_inner_size(source_window.inner_size());
+        }
         let new_window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -804,6 +840,8 @@ impl ConnectingWindowsRunner {
             fatal_error: None,
             next_repaint: Some(Instant::now()),
             last_frame: None,
+            last_window_size: target_saved
+                .or_else(|| super::normal_window_logical_size(&new_window, new_window.inner_size())),
             ui_frame_interval: interval,
             proxy: self.proxy.clone(),
             generation: 1,
@@ -967,13 +1005,33 @@ impl ConnectingWindowsRunner {
                             let _ = window.request_inner_size(size);
                             window.set_maximized(maximized);
                             set_fullscreen(&window, fullscreen);
-                        } else if window
-                            .inner_size()
-                            .to_logical::<f64>(window.scale_factor())
-                            .width
-                            < 760.0
+                            self.last_window_size =
+                                super::normal_window_logical_size(&window, size);
+                        } else if let Some(saved) =
+                            session.stream_control.device_preferences().window_size
+                            && !window.is_maximized()
+                            && window.fullscreen().is_none()
                         {
-                            let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                            let target =
+                                crate::features::viewing_settings::clamp_window_size(saved);
+                            let _ = window.request_inner_size(LogicalSize::new(
+                                f64::from(target.0),
+                                f64::from(target.1),
+                            ));
+                            self.last_window_size = Some(target);
+                        } else {
+                            if window
+                                .inner_size()
+                                .to_logical::<f64>(window.scale_factor())
+                                .width
+                                < 760.0
+                            {
+                                let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                                self.last_window_size = Some((1280, 760));
+                            } else {
+                                self.last_window_size =
+                                    super::normal_window_logical_size(&window, window.inner_size());
+                            }
                         }
                         let screens = match self.screens.clone() {
                             Some(screens) => screens,
@@ -1255,9 +1313,10 @@ impl ConnectingWindowsRunner {
         let old_shell = self.shell.take();
         drop(old_stage);
         drop(old_shell);
-        self.window = Some(window);
+        self.window = Some(window.clone());
         self.shell = Some(shell);
         self.last_frame = last_frame;
+        self.last_window_size = super::normal_window_logical_size(&window, window.inner_size());
         self.ui_frame_interval = interval;
         self.next_repaint = earliest(self.next_repaint, next_repaint);
         // 音频视图属于被关掉的那个窗口，多窗口时本来也不会在。
@@ -2109,6 +2168,14 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                 if let Err(error) = shell.presenter.resize(size) {
                     self.fail(event_loop, &error);
                     return;
+                }
+                if !self.audio_only
+                    && let Stage::Playing(player) = &self.stage
+                    && let Some(logical) = super::normal_window_logical_size(&window, size)
+                    && self.last_window_size != Some(logical)
+                {
+                    self.last_window_size = Some(logical);
+                    player.session.stream_control.set_window_size(logical);
                 }
                 self.schedule(Instant::now());
             }

@@ -619,6 +619,7 @@ impl ConnectingWindowsRunner {
         }
 
         let alias = input.alias.clone();
+        let saved_size = stored.saved_window_size();
         let mut attributes = WindowAttributes::default()
             .with_drag_and_drop(false)
             .with_visible(false)
@@ -626,7 +627,11 @@ impl ConnectingWindowsRunner {
             .with_window_icon(Some(crate::ui::branding::window_icon()))
             .with_decorations(false)
             .with_min_inner_size(LogicalSize::new(760.0, 520.0));
-        if let Some(size) = size {
+        if let Some(saved) = saved_size {
+            let target = crate::features::viewing_settings::clamp_window_size(saved);
+            attributes = attributes
+                .with_inner_size(LogicalSize::new(f64::from(target.0), f64::from(target.1)));
+        } else if let Some(size) = size {
             attributes = attributes.with_inner_size(size);
         } else {
             attributes = attributes.with_inner_size(LogicalSize::new(1280.0, 760.0));
@@ -985,6 +990,15 @@ impl ConnectingWindowsRunner {
             let _ = window.request_inner_size(size);
             window.set_maximized(maximized);
             crate::ui::chrome::set_fullscreen(&window, fullscreen);
+        } else if let Some(saved) = session.stream_control.device_preferences().window_size
+            && !window.is_maximized()
+            && window.fullscreen().is_none()
+        {
+            let target = crate::features::viewing_settings::clamp_window_size(saved);
+            let _ = window.request_inner_size(LogicalSize::new(
+                f64::from(target.0),
+                f64::from(target.1),
+            ));
         } else if window
             .inner_size()
             .to_logical::<f64>(window.scale_factor())
