@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use winit::dpi::PhysicalPosition;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectionTabState {
@@ -24,6 +25,10 @@ pub(crate) enum ConnectionSelection {
 pub(crate) enum ConnectionTabCommand {
     Select(String),
     Close(String),
+    Detach {
+        key: String,
+        position: Option<PhysicalPosition<i32>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,23 +228,49 @@ impl ConnectionTabs {
         self.lock().command = Some(ConnectionTabCommand::Select(key.into()));
     }
 
+    pub fn request_detach(
+        &self,
+        key: impl Into<String>,
+        position: Option<PhysicalPosition<i32>>,
+    ) {
+        self.lock().command = Some(ConnectionTabCommand::Detach {
+            key: key.into(),
+            position,
+        });
+    }
+
     /// 在给定区域内横向排布设备标签，Windows 与 Linux 观看端共用同一套交互与提示。
-    pub(crate) fn draw(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+    pub(crate) fn draw(
+        &self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        window: &winit::window::Window,
+        bar: egui::Rect,
+    ) {
         let mut tabs_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         tabs_ui.set_clip_rect(rect);
+        let tabs = self.snapshot();
+        let can_detach_any = tabs.len() > 1;
         egui::ScrollArea::horizontal()
             .id_salt("connection-tabs")
             .auto_shrink([false, false])
             .max_width(tabs_ui.available_width())
+            // 禁止拖动滚动区域本身，免得水平拖出标签页的手势被 ScrollArea 截走。
+            .scroll_source(
+                egui::scroll_area::ScrollSource::SCROLL_BAR
+                    | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+            )
             .show(&mut tabs_ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    for tab in self.snapshot() {
+                    for tab in tabs {
                         let selected = self.active_key().as_deref() == Some(tab.key.as_str());
                         let pending = matches!(tab.state, ConnectionTabState::Connecting { .. });
+                        let detachable =
+                            can_detach_any && matches!(tab.state, ConnectionTabState::Ready);
                         let label = match &tab.state {
                             ConnectionTabState::Connecting { .. } => format!("{} · …", tab.alias),
                             ConnectionTabState::Ready => tab.alias.clone(),
@@ -248,7 +279,7 @@ impl ConnectionTabs {
                         let (response, close_clicked) = ui
                             .push_id(("connection-tab", tab.key.as_str()), |ui| {
                                 crate::ui::controls::screen_tab(
-                                    ui, &label, selected, pending, false, true,
+                                    ui, &label, selected, pending, detachable, true,
                                 )
                             })
                             .inner;
@@ -273,6 +304,8 @@ impl ConnectionTabs {
                             } else {
                                 self.request_select(tab.key.clone());
                             }
+                        } else if detachable {
+                            self.handle_tab_drag(ui, &response, &tab.key, window, bar);
                         }
                         response.on_hover_text(match &tab.state {
                             ConnectionTabState::Connecting { detail } => detail.as_str(),
@@ -284,7 +317,149 @@ impl ConnectionTabs {
             });
     }
 
+    #[cfg(target_os = "linux")]
+    fn handle_tab_drag(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        key: &str,
+        window: &winit::window::Window,
+        bar: egui::Rect,
+    ) {
+        if response.drag_stopped()
+            && released_off_bar(ui.ctx().input(|input| input.pointer.latest_pos()), bar)
+        {
+            self.request_detach(key, global_pointer(window, ui.ctx()));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn handle_tab_drag(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        key: &str,
+        window: &winit::window::Window,
+        _bar: egui::Rect,
+    ) {
+        use windows::Win32::Foundation::{HWND, POINT};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        if response.drag_started()
+            && let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            unsafe {
+                SetCapture(HWND(handle.hwnd.get() as _));
+            }
+        }
+        if response.drag_stopped() {
+            let mut point = POINT::default();
+            if unsafe { GetCursorPos(&mut point) }.is_ok()
+                && released_off_windows_bar(window, point.x, point.y)
+            {
+                self.request_detach(key, Some(PhysicalPosition::new(point.x, point.y)));
+                ui.ctx().request_repaint();
+            }
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    fn handle_tab_drag(
+        &self,
+        _ui: &egui::Ui,
+        _response: &egui::Response,
+        _key: &str,
+        _window: &winit::window::Window,
+        _bar: egui::Rect,
+    ) {
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, ConnectionTabsState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn released_off_bar(release: Option<egui::Pos2>, bar: egui::Rect) -> bool {
+    release.is_none_or(|point| !bar.contains(point))
+}
+
+#[cfg(target_os = "linux")]
+fn global_pointer(
+    window: &winit::window::Window,
+    context: &egui::Context,
+) -> Option<PhysicalPosition<i32>> {
+    let local = context.input(|input| input.pointer.latest_pos())?;
+    let origin = window.outer_position().ok()?;
+    let scale = window.scale_factor();
+    Some(PhysicalPosition::new(
+        origin.x + (f64::from(local.x) * scale) as i32,
+        origin.y + (f64::from(local.y) * scale) as i32,
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn released_off_windows_bar(window: &winit::window::Window, x: i32, y: i32) -> bool {
+    let Ok(origin) = window.inner_position() else {
+        return true;
+    };
+    let in_bar = x >= origin.x
+        && x < origin.x + window.inner_size().width as i32
+        && y >= origin.y
+        && y < origin.y + crate::ui::chrome::title_bar_height_pixels(window) as i32;
+    !in_bar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_detach_round_trips_through_take_command() {
+        let tabs = ConnectionTabs::default();
+        let position = Some(PhysicalPosition::new(320, 180));
+        tabs.request_detach("viewer:a", position);
+        assert_eq!(
+            tabs.take_command(),
+            Some(ConnectionTabCommand::Detach {
+                key: "viewer:a".to_owned(),
+                position,
+            })
+        );
+        assert_eq!(tabs.take_command(), None);
+    }
+
+    #[test]
+    fn single_tab_is_not_detachable_until_second_ready_tab_exists() {
+        let tabs = ConnectionTabs::default();
+        tabs.add("viewer:a", "设备 A");
+        tabs.set_ready("viewer:a");
+        let single = tabs.snapshot();
+        assert_eq!(single.len(), 1);
+        assert!(!(single.len() > 1 && matches!(single[0].state, ConnectionTabState::Ready)));
+
+        tabs.add("viewer:b", "设备 B");
+        let two_connecting = tabs.snapshot();
+        assert!(
+            two_connecting.len() > 1
+                && matches!(two_connecting[0].state, ConnectionTabState::Ready)
+        );
+        assert!(
+            !(two_connecting.len() > 1
+                && matches!(two_connecting[1].state, ConnectionTabState::Ready))
+        );
+    }
+
+    #[test]
+    fn released_off_bar_rejects_points_inside_bar_and_accepts_outside_or_none() {
+        let bar = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1280.0, 40.0));
+        assert!(!released_off_bar(Some(egui::pos2(200.0, 20.0)), bar));
+        assert!(released_off_bar(Some(egui::pos2(200.0, 60.0)), bar));
+        assert!(released_off_bar(None, bar));
     }
 }

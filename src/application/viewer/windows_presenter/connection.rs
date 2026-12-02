@@ -148,6 +148,7 @@ pub(crate) struct ConnectingWindowsRunner {
     pub(in crate::application::viewer) ui_frame_interval: Duration,
     pub(in crate::application::viewer) repaint_proxy: EventLoopProxy<UiEvent>,
     pub(in crate::application::viewer) ui_generation: u64,
+    detached_runners: Vec<ConnectingWindowsRunner>,
 }
 
 impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
@@ -350,6 +351,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                 self.exit(event_loop);
             }
             self.finish_closed_connections();
+            self.finish_detached_connections(event_loop);
             return;
         }
         if let Some(app) = self.playing.as_mut() {
@@ -454,6 +456,7 @@ impl ConnectingWindowsRunner {
             ui_generation: 1,
             close_requested: false,
             screens: None,
+            detached_runners: Vec::new(),
         }
     }
     pub(in crate::application::viewer) fn exit(&mut self, event_loop: &ActiveEventLoop) {
@@ -464,6 +467,9 @@ impl ConnectingWindowsRunner {
     }
     pub(crate) fn closed(&self) -> bool {
         self.close_requested
+    }
+    pub(crate) fn take_detached_viewers(&mut self) -> Vec<ConnectingWindowsRunner> {
+        std::mem::take(&mut self.detached_runners)
     }
     pub(crate) fn accepts_shared_connection(&self) -> bool {
         !self.close_requested && !self.audio_only
@@ -567,6 +573,164 @@ impl ConnectingWindowsRunner {
         if self.connections.is_empty() {
             self.close_requested = true;
         }
+    }
+
+    fn finish_detached_connections(&mut self, event_loop: &ActiveEventLoop) {
+        let requests = self
+            .screens
+            .as_mut()
+            .map(|screens| screens.take_detach_requests())
+            .unwrap_or_default();
+        for (key, position) in requests {
+            if !self.embedded || self.connections.len() <= 1 || !self.connections.contains_key(&key)
+            {
+                continue;
+            }
+            if let Err(error) = self.detach_connection(&key, position, event_loop) {
+                tracing::warn!(%key, %error, "无法把设备标签拖出成独立窗口");
+            }
+        }
+    }
+
+    fn detach_connection(
+        &mut self,
+        key: &str,
+        position: Option<winit::dpi::PhysicalPosition<i32>>,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<()> {
+        let (stored, size) = self
+            .screens
+            .as_mut()
+            .context("观看窗口尚未就绪")?
+            .take_detached_connection(key)?;
+        let Some(mut input) = self.connections.remove(key) else {
+            ScreenWindows::close_stored(stored);
+            anyhow::bail!("连接已断开");
+        };
+        if self.connections.len() == 1
+            && let Some((remaining_key, remaining_alias)) = self
+                .connections
+                .iter()
+                .next()
+                .map(|(k, v)| (k.clone(), v.alias.clone()))
+        {
+            self.connection_key = remaining_key;
+            self.alias = remaining_alias;
+        }
+
+        let alias = input.alias.clone();
+        let mut attributes = WindowAttributes::default()
+            .with_drag_and_drop(false)
+            .with_visible(false)
+            .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias))
+            .with_window_icon(Some(crate::ui::branding::window_icon()))
+            .with_decorations(false)
+            .with_min_inner_size(LogicalSize::new(760.0, 520.0));
+        if let Some(size) = size {
+            attributes = attributes.with_inner_size(size);
+        } else {
+            attributes = attributes.with_inner_size(LogicalSize::new(1280.0, 760.0));
+        }
+        if let Some(pos) = position {
+            let constrained = crate::ui::chrome::constrain_drag_position(
+                winit::dpi::PhysicalPosition::new(pos.x - 100, pos.y - 18),
+                windows::Win32::Foundation::POINT { x: pos.x, y: pos.y },
+            );
+            attributes = attributes.with_position(constrained);
+        }
+
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => window,
+            Err(error) => {
+                ScreenWindows::close_stored(stored);
+                input.cancel.cancel();
+                if let Some(done) = input.done.take() {
+                    let _ = done.send(Err(anyhow!("create detached viewer window: {error:#}")));
+                }
+                return Err(error.into());
+            }
+        };
+        crate::ui::branding::set_taskbar_icon(&window);
+        configure_dwm_window(&window);
+        super::chrome::fit_window_in_work_area(&window, false);
+
+        let new_tabs = crate::application::viewer::connection_tabs::ConnectionTabs::default();
+        new_tabs.add(key.to_owned(), alias.clone());
+        new_tabs.set_ready(key);
+        new_tabs.select(key);
+
+        let (connecting, _unused_display) = match WindowsConnectionApp::new(
+            &window,
+            alias.clone(),
+            std_mpsc::channel().1,
+            self.repaint_proxy.clone(),
+            1,
+            None,
+        ) {
+            Ok(created) => created,
+            Err(error) => {
+                ScreenWindows::close_stored(stored);
+                input.cancel.cancel();
+                if let Some(done) = input.done.take() {
+                    let _ = done.send(Err(anyhow!("{error:#}")));
+                }
+                return Err(error);
+            }
+        };
+        let screens = match ScreenWindows::from_stored(
+            window,
+            stored,
+            connecting,
+            self.repaint_proxy.clone(),
+            1,
+            key.to_owned(),
+            new_tabs.clone(),
+        ) {
+            Ok(screens) => screens,
+            Err(error) => {
+                input.cancel.cancel();
+                if let Some(done) = input.done.take() {
+                    let _ = done.send(Err(anyhow!("{error:#}")));
+                }
+                return Err(error);
+            }
+        };
+        screens.focus();
+
+        let mut new_connections = HashMap::new();
+        new_connections.insert(key.to_owned(), input);
+        let new_runner = ConnectingWindowsRunner {
+            audio_only: false,
+            audio_restore_geometry: None,
+            embedded: true,
+            screens: Some(screens),
+            close_requested: false,
+            attributes: WindowAttributes::default()
+                .with_drag_and_drop(false)
+                .with_visible(false)
+                .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias))
+                .with_window_icon(Some(crate::ui::branding::window_icon()))
+                .with_decorations(false)
+                .with_inner_size(LogicalSize::new(1280.0, 760.0))
+                .with_min_inner_size(LogicalSize::new(760.0, 520.0)),
+            alias,
+            connection_key: key.to_owned(),
+            connection_tabs: new_tabs,
+            connections: new_connections,
+            window: None,
+            connecting: None,
+            playing: None,
+            fatal_error: None,
+            next_ui_update: Instant::now(),
+            next_repaint: Some(Instant::now()),
+            last_ui_frame: None,
+            ui_frame_interval: Duration::from_secs_f64(1.0 / 60.0),
+            repaint_proxy: self.repaint_proxy.clone(),
+            ui_generation: 1,
+            detached_runners: Vec::new(),
+        };
+        self.detached_runners.push(new_runner);
+        Ok(())
     }
 
     pub(in crate::application::viewer) fn receive_session_events(&mut self) -> Result<()> {

@@ -580,8 +580,8 @@ impl ThreadedWindowsApp {
                     "waiting-connection-tabs",
                     crate::ui::chrome::title_bar_height(),
                     |ui| {
-                        self.connection_tabs
-                            .draw(ui, ui.available_rect_before_wrap());
+                        let bar = ui.available_rect_before_wrap();
+                        self.connection_tabs.draw(ui, bar, window, bar);
                     },
                 );
                 egui::CentralPanel::default()

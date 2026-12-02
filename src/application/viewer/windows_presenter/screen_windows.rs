@@ -228,7 +228,7 @@ struct ScreenWindow {
     window: Window,
 }
 
-struct StoredConnectionScreens {
+pub(super) struct StoredConnectionScreens {
     factory: ScreenPlayback,
     sessions: HashMap<i32, Arc<NativeViewerSession>>,
     shutdown: Arc<AtomicBool>,
@@ -254,6 +254,7 @@ pub(super) struct ScreenWindows {
     connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
     requested_connection: Option<String>,
     closed_connections: Vec<String>,
+    detach_requests: Vec<(String, Option<PhysicalPosition<i32>>)>,
 }
 
 impl ScreenWindows {
@@ -320,9 +321,182 @@ impl ScreenWindows {
             connection_tabs,
             requested_connection: None,
             closed_connections: Vec::new(),
+            detach_requests: Vec::new(),
         };
         group.sync_bars();
         Ok(group)
+    }
+
+    pub fn from_stored(
+        window: Window,
+        stored: StoredConnectionScreens,
+        connecting: WindowsConnectionApp,
+        proxy: EventLoopProxy<UiEvent>,
+        generation: u64,
+        connection_key: String,
+        connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
+    ) -> Result<Self> {
+        let screen_id = stored
+            .active_screen
+            .filter(|id| stored.catalog.iter().any(|screen| screen.id == *id))
+            .or_else(|| stored.catalog.first().map(|screen| screen.id))
+            .context("目标设备没有可用显示器")?;
+        let active_session = stored
+            .catalog
+            .iter()
+            .find(|screen| screen.id == screen_id)
+            .and_then(|screen| stored.sessions.get(&screen.video_track_index))
+            .cloned()
+            .or_else(|| stored.sessions.values().next().cloned())
+            .context("目标设备的视频解码器不可用")?;
+        let tabs: Vec<_> = stored.catalog.iter().map(|screen| screen.id).collect();
+        let app = ThreadedWindowsApp::from_session(
+            &window,
+            Arc::clone(&active_session),
+            connecting,
+            connection_tabs.clone(),
+        )?;
+        stored.factory.set_visible(vec![screen_id]);
+        stored.factory.focus(screen_id);
+        let slot = ScreenWindow {
+            app: Some(app),
+            pending: None,
+            tabs,
+            selected: Some(screen_id),
+            failed_screen: None,
+            close: false,
+            last_frame: None,
+            repaint: Some(Instant::now()),
+            interval: ui_frame_interval(&window),
+            window,
+        };
+        let mut group = Self {
+            windows: HashMap::from([(slot.window.id(), slot)]),
+            sessions: stored.sessions,
+            factory: stored.factory,
+            shutdown: stored.shutdown,
+            proxy,
+            generation,
+            next_refresh: Instant::now(),
+            catalog: stored.catalog,
+            topology_sequence: None,
+            topology_owner: None,
+            topology_focused: None,
+            active_screen: Some(screen_id),
+            active_connection: connection_key,
+            connections: HashMap::new(),
+            connection_tabs,
+            requested_connection: None,
+            closed_connections: Vec::new(),
+            detach_requests: Vec::new(),
+        };
+        group.sync_bars();
+        Ok(group)
+    }
+
+    pub fn close_stored(stored: StoredConnectionScreens) {
+        for session in stored.sessions.values() {
+            session.close_handle().close();
+        }
+        stored.factory.close_decoders();
+    }
+
+    pub fn take_detach_requests(&mut self) -> Vec<(String, Option<PhysicalPosition<i32>>)> {
+        std::mem::take(&mut self.detach_requests)
+    }
+
+    pub fn take_detached_connection(
+        &mut self,
+        key: &str,
+    ) -> Result<(StoredConnectionScreens, Option<winit::dpi::PhysicalSize<u32>>)> {
+        let size = self.windows.values().next().map(|slot| slot.window.inner_size());
+        if key != self.active_connection {
+            let stored = self.connections.remove(key).context("目标设备尚未就绪")?;
+            self.connection_tabs.remove(key);
+            if self.requested_connection.as_deref() == Some(key) {
+                self.requested_connection = None;
+            }
+            self.sync_bars();
+            return Ok((stored, size));
+        }
+
+        let next = self.connection_tabs.remove(key);
+        if let Some(next_key) = next.as_deref()
+            && self.connection_tabs.snapshot().iter().any(|tab| {
+                tab.key == next_key
+                    && matches!(
+                        tab.state,
+                        crate::application::viewer::connection_tabs::ConnectionTabState::Ready
+                    )
+            })
+            && self.connections.contains_key(next_key)
+        {
+            self.activate_connection(next_key)?;
+            let stored = self.connections.remove(key).context("目标设备尚未就绪")?;
+            self.sync_bars();
+            return Ok((stored, size));
+        }
+
+        let Some(next_key) = next else {
+            anyhow::bail!("这个窗口只剩一台设备，不能再拖出");
+        };
+        let alias = self
+            .connection_tabs
+            .snapshot()
+            .iter()
+            .find(|tab| tab.key == next_key)
+            .map_or("设备", |tab| tab.alias.as_str())
+            .to_owned();
+        let root_id = self
+            .windows
+            .iter()
+            .find(|(_, slot)| slot.window.has_focus())
+            .map(|(id, _)| *id)
+            .or_else(|| self.windows.keys().next().copied())
+            .context("观看窗口已关闭")?;
+        let detached: Vec<_> = self
+            .windows
+            .keys()
+            .copied()
+            .filter(|id| *id != root_id)
+            .collect();
+        for id in detached {
+            if let Some(mut slot) = self.windows.remove(&id) {
+                slot.window.set_visible(false);
+                slot.pending.take();
+                if let Some(app) = slot.app.as_mut() {
+                    app.mouse.release(&slot.window);
+                }
+                slot.app.take();
+            }
+        }
+        if let Some(slot) = self.windows.get_mut(&root_id) {
+            slot.tabs.clear();
+            slot.selected = None;
+            slot.pending.take();
+            if let Some(app) = slot.app.as_mut() {
+                app.wait_for_connection(&slot.window);
+            }
+            slot.window
+                .set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias));
+            slot.window.request_redraw();
+        }
+        self.factory.set_visible(Vec::new());
+        let stored = StoredConnectionScreens {
+            factory: self.factory.clone(),
+            sessions: std::mem::take(&mut self.sessions),
+            shutdown: Arc::clone(&self.shutdown),
+            catalog: std::mem::take(&mut self.catalog),
+            active_screen: self.active_screen,
+        };
+        self.active_connection = next_key;
+        self.active_screen = None;
+        self.topology_sequence = None;
+        self.topology_owner = Some(root_id);
+        self.topology_focused = None;
+        self.shutdown = Arc::new(AtomicBool::new(false));
+        self.sync_bars();
+        Ok((stored, size))
     }
 
     fn connection_state(mut session: NativeViewerSession) -> Result<StoredConnectionScreens> {
@@ -1249,6 +1423,12 @@ impl ScreenWindows {
                     if self.remove_connection(&key) {
                         return false;
                     }
+                }
+                crate::application::viewer::connection_tabs::ConnectionTabCommand::Detach {
+                    key,
+                    position,
+                } => {
+                    self.detach_requests.push((key, position));
                 }
             }
         }

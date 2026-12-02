@@ -152,7 +152,7 @@ impl ScreenPlayback {
                 {
                     if let Some(peer) = factory.peer.upgrade() {
                         match factory.capture_track(&peer, session.screen_id()).await {
-                            Ok(track) => {
+                            Ok((track, _)) => {
                                 let _ = peer.request_keyframe(track.metadata.ssrc).await;
                             }
                             Err(error) => {
@@ -226,7 +226,7 @@ impl ScreenPlayback {
         &self,
         peer: &NativePeer,
         screen_id: i32,
-    ) -> Result<Arc<VideoTrackSource>> {
+    ) -> Result<(Arc<VideoTrackSource>, bool)> {
         let generation = {
             let mut stopped = self.capture_lock.lock().await;
             anyhow::ensure!(!self.tasks.shutdown.is_cancelled(), "观看窗口已关闭");
@@ -265,10 +265,11 @@ impl ScreenPlayback {
         })
         .await
         .map_err(|_| anyhow!("显示器未返回视频，请重试"))??;
-        if generation.is_some() {
+        let restarted = generation.is_some();
+        if restarted {
             self.capture_lock.lock().await.remove(&screen_id);
         }
-        Ok(track)
+        Ok((track, restarted))
     }
 
     async fn open_screen(
@@ -296,7 +297,7 @@ impl ScreenPlayback {
                 session.pause_software().await?;
             }
         }
-        let track = self.capture_track(&peer, screen_id).await?;
+        let (track, restarted) = self.capture_track(&peer, screen_id).await?;
         let screen = self
             .screens()
             .into_iter()
@@ -310,7 +311,8 @@ impl ScreenPlayback {
         let existing = { super::mutex_lock(&self.decoders).get(&track.index).cloned() };
         if let Some(session) = existing {
             let rebound = session.bind_screen(&screen);
-            if session.resume_decode() || rebound {
+            // 后台停采后再复用同一硬解器时，必须主动要一次关键帧，否则只能等周期性超时。
+            if restarted || session.resume_decode() || rebound {
                 peer.request_keyframe(track.metadata.ssrc).await?;
             }
             tracing::debug!(

@@ -174,7 +174,8 @@ pub(in crate::application::viewer) fn player_title_bar(
     );
 
     if connection_tabs_width > 0.0 {
-        bar.connections.draw(ui, connection_tabs_rect);
+        bar.connections
+            .draw(ui, connection_tabs_rect, bar.window, rect);
     }
     if !bar.screens.tabs.is_empty() {
         let mut tabs = ui.new_child(

@@ -70,6 +70,14 @@ impl Shortcuts {
             Self::X11(grab) => grab.set_active(intercepts && gate.holds(context)),
         }
     }
+
+    /// 窗口离开播放态或关闭前主动交还快捷键，避免切回非播放界面后仍挡着桌面快捷键。
+    pub(super) fn release(&mut self) {
+        match self {
+            Self::Wayland(inhibitor) => inhibitor.set_active(false),
+            Self::X11(grab) => grab.set_active(false),
+        }
+    }
 }
 
 pub(super) struct Inhibitor {

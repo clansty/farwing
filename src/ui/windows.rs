@@ -1104,6 +1104,24 @@ struct Windows {
     main: Runner,
 }
 impl Windows {
+    fn adopt_detached_viewers(&mut self) -> bool {
+        let mut detached = Vec::new();
+        for viewer in self.viewers.values_mut() {
+            detached.extend(viewer.runner.take_detached_viewers());
+        }
+        let adopted = !detached.is_empty();
+        for runner in detached {
+            self.viewers.insert(
+                format!("detached:{}", uuid::Uuid::new_v4()),
+                ManagedViewer {
+                    runner,
+                    mode: crate::application::viewer::ViewerWindowMode::Separate,
+                    done: None,
+                },
+            );
+        }
+        adopted
+    }
     fn retire(&mut self, event_loop: &ActiveEventLoop) {
         self.windows.retain(|_, window| !window.closed);
         self.viewers.retain(|_, viewer| {
@@ -1155,6 +1173,7 @@ impl ApplicationHandler<Event> for Windows {
         } else if let Some(viewer) = self.viewers.values_mut().find(|v| v.runner.owns(id)) {
             viewer.runner.window_event(event_loop, id, event);
         }
+        self.adopt_detached_viewers();
         self.retire(event_loop);
     }
     #[cfg(target_os = "linux")]
@@ -1299,6 +1318,7 @@ impl ApplicationHandler<Event> for Windows {
                     .insert(format!("{key}:{}", uuid::Uuid::new_v4()), viewer);
             }
         }
+        self.adopt_detached_viewers();
         self.retire(event_loop);
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1320,6 +1340,9 @@ impl ApplicationHandler<Event> for Windows {
             if let ControlFlow::WaitUntil(at) = event_loop.control_flow() {
                 wake = Some(wake.map_or(at, |old| old.min(at)));
             }
+        }
+        if self.adopt_detached_viewers() {
+            wake = Some(Instant::now());
         }
         self.retire(event_loop);
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));

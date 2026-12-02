@@ -149,8 +149,9 @@ pub(crate) struct ConnectingWindowsRunner {
     stored: HashMap<String, StoredConnection>,
     requested_connection: Option<String>,
     attributes: WindowAttributes,
-    window: Option<Arc<Window>>,
+    // Drop 时先释放快捷键抑制器等表面资源，再释放窗口本身。
     shell: Option<Shell>,
+    window: Option<Arc<Window>>,
     stage: Stage,
     close_requested: bool,
     fatal_error: Option<String>,
@@ -174,6 +175,8 @@ pub(crate) struct ConnectingWindowsRunner {
     request_rx: std_mpsc::Receiver<WindowRequest>,
     /// 把屏拖出得到的独立窗口。窗口创建与销毁都留在事件循环线程上。
     detached: Vec<DetachedWindow>,
+    /// 从设备标签拖出的独立设备观看窗口，交由顶层 `Windows` 托管。
+    detached_runners: Vec<ConnectingWindowsRunner>,
     /// 主窗口要求关闭。还有屏窗口在播时它只是关掉自己，由其中一个接替。
     primary_close: bool,
 }
@@ -185,11 +188,26 @@ enum Stage {
     Finished,
 }
 
+/// 窗口在第二条 Wayland 拖放通道上的表面登记，由 `Shell` 持有以确保切标签时不误注销。
+struct LinkedWatch {
+    linked: Arc<crate::platform::linux::drag_drop::linked::Linked>,
+    owner: u64,
+}
+
+impl Drop for LinkedWatch {
+    fn drop(&mut self) {
+        self.linked.unwatch(self.owner);
+    }
+}
+
 /// egui plus the wgpu surface for the one player window.
 struct Shell {
     context: egui::Context,
     input: egui_winit::State,
     presenter: UiPresenter,
+    shortcuts: Option<super::linux_shortcuts::Shortcuts>,
+    #[allow(dead_code, reason = "Owned for its surface watch registration and Drop.")]
+    linked: Option<LinkedWatch>,
     move_state: WindowMoveState,
     resize_state: WindowResizeState,
     timing_audit: Option<UiTimingAudit>,
@@ -255,12 +273,17 @@ impl ConnectingWindowsRunner {
             requests,
             request_rx,
             detached: Vec::new(),
+            detached_runners: Vec::new(),
             primary_close: false,
         }
     }
 
     pub(crate) fn closed(&self) -> bool {
         self.close_requested
+    }
+
+    pub(crate) fn take_detached_viewers(&mut self) -> Vec<ConnectingWindowsRunner> {
+        std::mem::take(&mut self.detached_runners)
     }
 
     pub(crate) fn accepts_shared_connection(&self) -> bool {
@@ -354,6 +377,11 @@ impl ConnectingWindowsRunner {
     }
 
     fn exit(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(shell) = self.shell.as_mut()
+            && let Some(shortcuts) = shell.shortcuts.as_mut()
+        {
+            shortcuts.release();
+        }
         self.close_requested = true;
         self.stage = Stage::Finished;
         self.screens = None;
@@ -457,11 +485,26 @@ impl ConnectingWindowsRunner {
         );
         let graphics = crate::ui::gfx::create_device(event_loop, window)?;
         let presenter = UiPresenter::new(window.clone(), &graphics)?;
+        let linked = match crate::platform::linux::drag_drop::linked::Linked::attach(window) {
+            Ok(linked) => match linked.watch(window) {
+                Ok(owner) => Some(LinkedWatch { linked, owner }),
+                Err(error) => {
+                    tracing::debug!(%error, "无法登记观看窗口的拖放通道");
+                    None
+                }
+            },
+            Err(error) => {
+                tracing::debug!(%error, "没有可用的 Wayland 拖放通道");
+                None
+            }
+        };
         Ok((
             Shell {
                 context,
                 input,
                 presenter,
+                shortcuts: super::linux_shortcuts::Shortcuts::new(window),
+                linked,
                 move_state: WindowMoveState::default(),
                 resize_state: WindowResizeState::default(),
                 timing_audit: None,
@@ -505,8 +548,8 @@ impl ConnectingWindowsRunner {
         window.set_title(&format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias));
         if let Stage::Playing(player) = &mut self.stage {
             player.focused = window.has_focus();
-            if let Some(shell) = &self.shell {
-                player.update_shortcuts(&shell.context, &window);
+            if let Some(shell) = self.shell.as_mut() {
+                player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
             }
             if player.focused {
                 player.screens.focus(player.session.screen_id());
@@ -531,6 +574,11 @@ impl ConnectingWindowsRunner {
         self.close_detached_all();
         self.audio = None;
         self.audio_restore_geometry = None;
+        if let Some(shell) = self.shell.as_mut()
+            && let Some(shortcuts) = shell.shortcuts.as_mut()
+        {
+            shortcuts.release();
+        }
         self.stage = Stage::Finished;
         if let Some(screens) = self.screens.take() {
             screens.close_decoders();
@@ -542,6 +590,10 @@ impl ConnectingWindowsRunner {
             self.exit(event_loop);
             return;
         };
+        self.switch_after_active_left(next_key);
+    }
+
+    fn switch_after_active_left(&mut self, next_key: String) {
         if self.stored.contains_key(&next_key) && self.activate_connection(&next_key).is_ok() {
             return;
         }
@@ -576,6 +628,202 @@ impl ConnectingWindowsRunner {
         self.schedule(Instant::now());
     }
 
+    fn detach_connection(
+        &mut self,
+        key: &str,
+        position: Option<PhysicalPosition<i32>>,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<()> {
+        anyhow::ensure!(self.embedded, "当前模式不支持分离设备窗口");
+        anyhow::ensure!(self.connections.len() > 1, "这个窗口只剩一台设备，不能再拖出");
+        anyhow::ensure!(self.connections.contains_key(key), "连接已断开");
+        let is_active = key == self.connection_key;
+        let alias = if is_active {
+            anyhow::ensure!(
+                matches!(self.stage, Stage::Playing(_)) && self.screens.is_some(),
+                "目标设备尚未就绪"
+            );
+            if let Stage::Playing(player) = &self.stage {
+                player.session.ensure_running()?;
+            }
+            self.alias.clone()
+        } else {
+            let stored = self.stored.get(key).context("目标设备尚未就绪")?;
+            stored.player.session.ensure_running()?;
+            stored.alias.clone()
+        };
+        let source_window = self.window.clone().context("观看窗口已关闭")?;
+        let attributes = WindowAttributes::default()
+            .with_visible(false)
+            .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias))
+            .with_window_icon(Some(crate::ui::branding::window_icon()))
+            .with_decorations(false)
+            .with_inner_size(source_window.inner_size())
+            .with_min_inner_size(LogicalSize::new(760.0, 520.0));
+        let new_window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .context("创建独立设备窗口")?,
+        );
+        crate::ui::branding::set_taskbar_icon(&new_window);
+        configure_dwm_window(&new_window);
+        if let Some(position) = position {
+            let monitors: Vec<_> = event_loop
+                .available_monitors()
+                .map(|monitor| (monitor.position(), monitor.size()))
+                .collect();
+            new_window.set_outer_position(constrain_to_monitor(
+                PhysicalPosition::new(position.x - 100, position.y - 18),
+                position,
+                new_window.outer_size(),
+                crate::ui::chrome::title_bar_height_pixels(&new_window),
+                &monitors,
+            ));
+        }
+        let (mut new_shell, interval) =
+            Self::build_shell(event_loop, &new_window, &self.proxy, 1)?;
+
+        let (mut old_player, screens, mut input, next_after_active) = if is_active {
+            self.close_detached_all();
+            if let Some(shell) = self.shell.as_mut() {
+                if let Some(shortcuts) = shell.shortcuts.as_mut() {
+                    shortcuts.release();
+                }
+                shell.presenter.clear_video();
+            }
+            let Stage::Playing(mut old_player) = std::mem::replace(&mut self.stage, Stage::Finished)
+            else {
+                unreachable!("validated active stage is Playing");
+            };
+            old_player.release_pointer(&source_window);
+            old_player.release_keys();
+            old_player.gamepad.pause();
+            let screens = self.screens.take().context("屏幕目录尚未就绪")?;
+            let input = self.connections.remove(key).context("连接已断开")?;
+            let next = self.connection_tabs.remove(key);
+            self.audio = None;
+            self.audio_restore_geometry = None;
+            (old_player, screens, input, next)
+        } else {
+            let stored = self.stored.remove(key).context("连接已断开")?;
+            let input = self.connections.remove(key).context("连接已断开")?;
+            self.connection_tabs.remove(key);
+            if self.requested_connection.as_deref() == Some(key) {
+                self.requested_connection = None;
+            }
+            (stored.player, stored.screens, input, None)
+        };
+
+        let session = Arc::clone(&old_player.session);
+        let initial = Arc::clone(&old_player.initial);
+        let mut tabs = std::mem::take(&mut old_player.tabs);
+        if tabs.is_empty() {
+            tabs = screens.screens().into_iter().map(|screen| screen.id).collect();
+        }
+        // 必须先注销旧播放器持有的 FrameWakeBridge 与拖放注册，再为新窗口安装新的，
+        // 否则旧 Player Drop 时会把新注册的唤醒回调擦掉。
+        old_player.input_owns_connection = false;
+        drop(old_player);
+
+        if is_active {
+            if let Some(next_key) = next_after_active {
+                self.switch_after_active_left(next_key);
+            } else {
+                self.stage = Stage::Waiting;
+                self.schedule(Instant::now());
+            }
+        } else {
+            if self.connections.len() == 1
+                && let Some((remaining_key, remaining_alias)) = self
+                    .connections
+                    .iter()
+                    .next()
+                    .map(|(k, v)| (k.clone(), v.alias.clone()))
+            {
+                self.connection_key = remaining_key;
+                self.alias = remaining_alias;
+            }
+            self.schedule(Instant::now());
+        }
+
+        let new_tabs = ConnectionTabs::default();
+        new_tabs.add(key.to_owned(), alias.clone());
+        new_tabs.set_ready(key);
+        new_tabs.select(key);
+        let (requests, request_rx) = std_mpsc::channel();
+        let mut new_player = match Player::new(
+            Arc::clone(&session),
+            screens.clone(),
+            &new_window,
+            self.proxy.clone(),
+            PlayerWindow {
+                alias: alias.clone(),
+                tabs,
+                requests: requests.clone(),
+                input_owns_connection: true,
+                connection_tabs: Some(new_tabs.clone()),
+            },
+        ) {
+            Ok(player) => player,
+            Err(error) => {
+                input.cancel.cancel();
+                screens.close_decoders();
+                if let Some(done) = input.done.take() {
+                    let _ = done.send(Err(anyhow!("{error:#}")));
+                }
+                return Err(error);
+            }
+        };
+        new_player.initial = initial;
+        new_player.focused = new_window.has_focus();
+        new_player.update_shortcuts(new_shell.shortcuts.as_mut(), &new_shell.context, &new_window);
+        if new_player.focused {
+            screens.focus(session.screen_id());
+        }
+        let mut new_connections = HashMap::new();
+        new_connections.insert(key.to_owned(), input);
+        let mut new_runner = ConnectingWindowsRunner {
+            embedded: true,
+            audio_only: false,
+            alias,
+            connection_key: key.to_owned(),
+            connection_tabs: new_tabs,
+            connections: new_connections,
+            stored: HashMap::new(),
+            requested_connection: None,
+            attributes: WindowAttributes::default()
+                .with_visible(false)
+                .with_window_icon(Some(crate::ui::branding::window_icon()))
+                .with_decorations(false)
+                .with_inner_size(new_window.inner_size())
+                .with_min_inner_size(LogicalSize::new(760.0, 520.0)),
+            shell: Some(new_shell),
+            window: Some(new_window.clone()),
+            stage: Stage::Playing(Box::new(new_player)),
+            close_requested: false,
+            fatal_error: None,
+            next_repaint: Some(Instant::now()),
+            last_frame: None,
+            ui_frame_interval: interval,
+            proxy: self.proxy.clone(),
+            generation: 1,
+            audio: None,
+            audio_restore_geometry: None,
+            screens: Some(screens),
+            requests,
+            request_rx,
+            detached: Vec::new(),
+            detached_runners: Vec::new(),
+            primary_close: false,
+        };
+        new_window.set_visible(true);
+        new_window.focus_window();
+        new_runner.sync_visible();
+        new_runner.schedule(Instant::now());
+        self.detached_runners.push(new_runner);
+        Ok(())
+    }
+
     fn process_connection_tabs(&mut self, event_loop: &ActiveEventLoop) {
         let Some(command) = self.connection_tabs.take_command() else {
             return;
@@ -600,6 +848,14 @@ impl ConnectingWindowsRunner {
             }
             ConnectionTabCommand::Close(key) => {
                 self.remove_connection(&key, event_loop);
+            }
+            ConnectionTabCommand::Detach { key, position } => {
+                if let Err(error) = self.detach_connection(&key, position, event_loop) {
+                    tracing::warn!(%key, %error, "无法把设备标签拖出成独立窗口");
+                    if let Stage::Playing(player) = &mut self.stage {
+                        player.report("分离设备窗口失败", format!("{error:#}"));
+                    }
+                }
             }
         }
     }
@@ -671,6 +927,11 @@ impl ConnectingWindowsRunner {
                         return;
                     };
                     self.audio_only = true;
+                    if let Some(shell) = self.shell.as_mut()
+                        && let Some(shortcuts) = shell.shortcuts.as_mut()
+                    {
+                        shortcuts.release();
+                    }
                     self.connection_tabs.set_alias(&key, self.alias.clone());
                     self.connection_tabs.select(&key);
                     self.audio_restore_geometry.get_or_insert_with(|| {
@@ -880,6 +1141,9 @@ impl ConnectingWindowsRunner {
                         }
                         let _ = display.send(ViewerDisplayHandle::default());
                         if let Some(shell) = self.shell.as_mut() {
+                            if let Some(shortcuts) = shell.shortcuts.as_mut() {
+                                shortcuts.release();
+                            }
                             shell.presenter.clear_video();
                         }
                         let (progress, retry) = self
@@ -1356,6 +1620,9 @@ impl ConnectingWindowsRunner {
         if let DetachedStage::Playing(player) = stage {
             upload_player_frame(&mut shell.presenter, player, drawing)?;
             player.publish_error(&shell.context);
+            player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
+        } else if let Some(shortcuts) = shell.shortcuts.as_mut() {
+            shortcuts.release();
         }
         let placement = placement.filter(|_| shell.presenter.has_video());
         shell.presenter.set_video_placement(placement);
@@ -1410,7 +1677,7 @@ impl ConnectingWindowsRunner {
                 .intercept_touch(&shell.context, &event)
         {
             player.update_input_gate(&shell.context, &window);
-            player.update_shortcuts(&shell.context, &window);
+            player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
             slot.next_repaint = Some(Instant::now());
             return;
         }
@@ -1456,7 +1723,7 @@ impl ConnectingWindowsRunner {
                 event,
                 WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
             ) {
-                player.update_shortcuts(&shell.context, &window);
+                player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
             }
         }
         let mut close = false;
@@ -1469,7 +1736,7 @@ impl ConnectingWindowsRunner {
                 }
                 if let DetachedStage::Playing(player) = &mut slot.stage {
                     player.on_focus_changed(&window, focused);
-                    player.update_shortcuts(&shell.context, &window);
+                    player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
                     if focused {
                         // 对端按聚焦窗口的那块屏送指针与输入。
                         player.screens.focus(player.session.screen_id());
@@ -1574,7 +1841,8 @@ impl ConnectingWindowsRunner {
                 });
                 if !matches!(stage, Stage::Playing(_)) && connection_tabs.len() > 1 {
                     title_bar_panel(ui, "waiting-connection-tabs", title_bar_height(), |ui| {
-                        connection_tabs.draw(ui, ui.available_rect_before_wrap());
+                        let bar = ui.available_rect_before_wrap();
+                        connection_tabs.draw(ui, bar, &window, bar);
                     });
                 }
             }
@@ -1628,6 +1896,9 @@ impl ConnectingWindowsRunner {
         if let Stage::Playing(player) = &mut self.stage {
             upload_player_frame(&mut shell.presenter, player, drawing)?;
             player.publish_error(&shell.context);
+            player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
+        } else if let Some(shortcuts) = shell.shortcuts.as_mut() {
+            shortcuts.release();
         }
         let placement = placement.filter(|_| shell.presenter.has_video());
         shell.presenter.set_video_placement(placement);
@@ -1750,7 +2021,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                 .intercept_touch(&shell.context, &event)
         {
             player.update_input_gate(&shell.context, &window);
-            player.update_shortcuts(&shell.context, &window);
+            player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
             self.schedule(Instant::now());
             return;
         }
@@ -1805,7 +2076,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             ) {
                 // 一次按键或点击可能开始或结束控制（释放快捷键），快捷键要立刻
                 // 跟上，而不是等下一帧。
-                player.update_shortcuts(&shell.context, &window);
+                player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
             }
         }
         match event {
@@ -1819,7 +2090,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
                 }
                 if let Stage::Playing(player) = &mut self.stage {
                     player.on_focus_changed(&window, focused);
-                    player.update_shortcuts(&shell.context, &window);
+                    player.update_shortcuts(shell.shortcuts.as_mut(), &shell.context, &window);
                     // 和独立窗口、和 Windows 的每个屏窗口一样：对端按聚焦窗口的那块屏
                     // 送指针与输入。从独立窗口点回来时不说，键鼠会落到那边的屏上。
                     // 当前屏刚交给独立窗口、新屏还没接上时，这个窗口没有自己的屏。
@@ -2181,9 +2452,6 @@ struct Player {
     diagnostics_at: [Option<Instant>; 2],
     /// When the remote first said its pointer was hidden, for [`CURSOR_HIDE_GRACE`].
     hidden_since: Option<Instant>,
-    /// Holds the compositor's own shortcuts back while this window has the
-    /// keyboard, so the keys the remote desktop wants arrive here instead.
-    shortcuts: Option<super::linux_shortcuts::Shortcuts>,
     /// Files dropped on the window, and drags carried out of it.
     drag: super::linux_drag::WindowDrag,
     /// 拖放借用的第二条 Wayland 通道（serial 与拖动落点都只有它给得了）。
@@ -2227,20 +2495,8 @@ impl Player {
         let owner = u64::from(window.id());
         let window_id = window.id();
         let wake = FrameWakeBridge::install(&session, proxy.clone(), window_id)?;
-        // 挂在 winit 的 display 上的第二个客户端。进程里只建一次，之后的窗口
-        // 只是在它那儿登记一下自己那块 surface。
-        let linked = match crate::platform::linux::drag_drop::linked::Linked::attach(window) {
-            Ok(linked) => {
-                if let Err(error) = linked.watch(window) {
-                    tracing::debug!(%error, "无法登记观看窗口的拖放通道");
-                }
-                Some(linked)
-            }
-            Err(error) => {
-                tracing::debug!(%error, "没有可用的 Wayland 拖放通道");
-                None
-            }
-        };
+        // 表面登记由所属窗口的 `Shell` 持有，这里只取共享客户端句柄用于读写与泵送。
+        let linked = crate::platform::linux::drag_drop::linked::Linked::attach(window).ok();
         let drag =
             super::linux_drag::WindowDrag::new(owner, &session.stream_control, linked.clone());
         let gamepad = super::linux_gamepad::GamepadCapture::new(
@@ -2248,7 +2504,6 @@ impl Player {
             owner,
         );
         Ok(Self {
-            shortcuts: super::linux_shortcuts::Shortcuts::new(window),
             drag,
             linked,
             _shortcuts: crate::application::viewer_shortcuts::Watcher::new()?,
@@ -2306,10 +2561,15 @@ impl Player {
 
     /// 在本窗口为远端持有输入期间，用和 Windows 键盘钩子同一道门、同一个开关，
     /// 把桌面自己的快捷键挡开。
-    fn update_shortcuts(&mut self, context: &egui::Context, window: &Window) {
-        if self.shortcuts.is_none() {
+    fn update_shortcuts(
+        &self,
+        shortcuts: Option<&mut super::linux_shortcuts::Shortcuts>,
+        context: &egui::Context,
+        window: &Window,
+    ) {
+        let Some(shortcuts) = shortcuts else {
             return;
-        }
+        };
         let input = self.session.stream_control.mouse();
         let gate = super::input_gate::InputGate {
             focused: self.focused,
@@ -2320,9 +2580,7 @@ impl Player {
             has_video: self.video_size.is_some(),
         };
         let intercepts = super::input_gate::intercepts_shortcuts(input, self.intercept_shortcuts);
-        if let Some(shortcuts) = self.shortcuts.as_mut() {
-            shortcuts.update(gate, context, intercepts);
-        }
+        shortcuts.update(gate, context, intercepts);
     }
 
     /// Control that failed updates cursor and clipboard policy; control
@@ -3052,7 +3310,6 @@ impl Player {
         self.update_input_gate(ui.ctx(), window);
         self.restore_control(ui.ctx(), window);
         self.update_pointer_lock(window);
-        self.update_shortcuts(ui.ctx(), window);
         self.draw_remote_cursor(ui, window);
         placement
     }
@@ -3488,7 +3745,7 @@ impl Player {
         if connection_tabs_width > 0.0
             && let Some(connection_tabs) = &self.connection_tabs
         {
-            connection_tabs.draw(ui, connection_tabs_rect);
+            connection_tabs.draw(ui, connection_tabs_rect, window, bar);
         }
         if display_tabs_rect.width() < 40.0 {
             return;
@@ -4277,9 +4534,6 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.gamepad.pause();
-        if let Some(linked) = &self.linked {
-            linked.unwatch(self.owner);
-        }
         // 顺序和 Windows 的 `ScreenWindows::drop` 一致：先丢掉正在打开的那块屏
         // （abort 掉 open 任务），再关掉每条解码会话、取消这个窗口的任务域，别的屏的
         // 解码线程因此马上收到停止信号，而不是等到最后一个 `ScreenPlayback` 克隆
