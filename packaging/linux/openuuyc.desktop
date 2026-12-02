@@ -11,5 +11,5 @@ Terminal=false
 Categories=Network;RemoteAccess;
 MimeType=x-scheme-handler/uuremote;
 Keywords=remote;desktop;uu;远程;
-StartupWMClass=OpenUUYC
+StartupWMClass=openuuyc
 StartupNotify=true

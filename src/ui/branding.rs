@@ -119,3 +119,32 @@ pub(crate) fn set_taskbar_icon(window: &winit::window::Window) {
     #[cfg(not(windows))]
     window.set_window_icon(Some(window_icon()));
 }
+
+/// Linux 桌面条目（`openuuyc.desktop`）对应的 Wayland `app_id` 与 X11 `WM_CLASS`。
+#[cfg(target_os = "linux")]
+pub(crate) const LINUX_APP_ID: &str = "openuuyc";
+
+/// 写入 Wayland `app_id` 与 X11 `WM_CLASS`：winit 在 Wayland 下默认不发送 `set_app_id`，
+/// 不显式设置会导致合成器和任务栏无法将窗口关联到 `openuuyc.desktop` 与应用图标。
+#[cfg(target_os = "linux")]
+pub(crate) fn with_linux_app_id(
+    attributes: winit::window::WindowAttributes,
+) -> winit::window::WindowAttributes {
+    use winit::platform::wayland::WindowAttributesExtWayland as _;
+    attributes.with_name(LINUX_APP_ID, LINUX_APP_ID)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::LINUX_APP_ID;
+
+    #[test]
+    fn linux_app_id_matches_desktop_entry() {
+        let desktop = include_str!("../../packaging/linux/openuuyc.desktop");
+        let expected = format!("StartupWMClass={LINUX_APP_ID}");
+        assert!(
+            desktop.lines().any(|line| line.trim() == expected),
+            "openuuyc.desktop 应包含 {expected}"
+        );
+    }
+}

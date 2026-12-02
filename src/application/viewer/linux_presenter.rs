@@ -240,7 +240,7 @@ impl ConnectingWindowsRunner {
             },
         );
         Self {
-            attributes: WindowAttributes::default()
+            attributes: crate::ui::branding::with_linux_app_id(WindowAttributes::default())
                 .with_visible(false)
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
                 .with_window_icon(Some(crate::ui::branding::window_icon()))
@@ -684,7 +684,7 @@ impl ConnectingWindowsRunner {
         };
         let source_window = self.window.clone().context("观看窗口已关闭")?;
         let target_saved = saved_size.map(crate::features::viewing_settings::clamp_window_size);
-        let mut attributes = WindowAttributes::default()
+        let mut attributes = crate::ui::branding::with_linux_app_id(WindowAttributes::default())
             .with_visible(false)
             .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias))
             .with_window_icon(Some(crate::ui::branding::window_icon()))
@@ -827,7 +827,7 @@ impl ConnectingWindowsRunner {
             connections: new_connections,
             stored: HashMap::new(),
             requested_connection: None,
-            attributes: WindowAttributes::default()
+            attributes: crate::ui::branding::with_linux_app_id(WindowAttributes::default())
                 .with_visible(false)
                 .with_window_icon(Some(crate::ui::branding::window_icon()))
                 .with_decorations(false)
@@ -1418,7 +1418,7 @@ impl ConnectingWindowsRunner {
             .find(|screen| screen.id == screen_id)
             .map_or_else(String::new, |screen| screen.label(&catalog));
 
-        let attributes = WindowAttributes::default()
+        let attributes = crate::ui::branding::with_linux_app_id(WindowAttributes::default())
             .with_visible(false)
             .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, self.alias))
             .with_window_icon(Some(crate::ui::branding::window_icon()))

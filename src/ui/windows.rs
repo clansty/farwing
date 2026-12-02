@@ -1059,10 +1059,10 @@ impl ApplicationHandler<Event> for Runner {
     }
 }
 
-/// `egui_winit::create_window`, giving the new window the launcher's
-/// startup-notification token when there is one. (egui_winit's own placement
-/// on a numbered monitor only applies to fullscreen viewports, which the shell
-/// windows are not.)
+/// `egui_winit::create_window`, setting Linux `app_id` / `WM_CLASS` and giving
+/// the new window the launcher's startup-notification token when there is one.
+/// (egui_winit's own placement on a numbered monitor only applies to fullscreen
+/// viewports, which the shell windows are not.)
 #[cfg(target_os = "linux")]
 fn create_window(
     context: &egui::Context,
@@ -1071,11 +1071,12 @@ fn create_window(
     token: Option<winit::window::ActivationToken>,
 ) -> Result<Window, winit::error::OsError> {
     use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
-    let Some(token) = token else {
-        return egui_winit::create_window(context, event_loop, builder);
-    };
-    let attributes = egui_winit::create_winit_window_attributes(context, builder.clone())
-        .with_activation_token(token);
+    let mut attributes = super::branding::with_linux_app_id(
+        egui_winit::create_winit_window_attributes(context, builder.clone()),
+    );
+    if let Some(token) = token {
+        attributes = attributes.with_activation_token(token);
+    }
     let window = event_loop.create_window(attributes)?;
     egui_winit::apply_viewport_builder_to_window(context, &window, builder);
     Ok(window)
