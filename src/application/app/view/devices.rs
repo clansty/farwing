@@ -71,13 +71,32 @@ struct Entry {
     own_session: bool,
     connect_issue: Option<String>,
     takeover: bool,
+    has_ports: bool,
+    transfer_issue: Option<&'static str>,
+    transferring: bool,
+    port_issue: Option<&'static str>,
+    port_running: bool,
+    terminal_issue: Option<&'static str>,
+    power_items: Vec<(crate::account::power::PowerAction, Option<String>)>,
     status: crate::application::app::device_status::DeviceStatus,
+}
+
+impl Entry {
+    fn has_menu(&self) -> bool {
+        self.viewing || self.has_ports || !self.power_items.is_empty()
+    }
 }
 
 enum Action {
     Details,
     Connect,
     Audio,
+    Files,
+    #[cfg(target_os = "linux")]
+    FuseMount,
+    Ports,
+    Terminal,
+    Power(crate::account::power::PowerAction),
 }
 
 impl DeviceCenterApp {
@@ -171,6 +190,11 @@ impl DeviceCenterApp {
                     .map(|(_, d)| (d, 0)),
             );
         }
+        let controller_id = self
+            .devices
+            .as_ref()
+            .map(|list| list.current_device.device_id.as_str())
+            .unwrap_or("");
         Some(
             devices
                 .into_iter()
@@ -178,17 +202,103 @@ impl DeviceCenterApp {
                     let id = device.device_id.as_str();
                     let own_session = self.viewer_for_device(id).is_some();
                     let connect_issue = self.viewer_action_issue(device);
+                    let current = self
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|c| c.groups.current_device_id == id);
+                    let has_ports = self.devices.as_ref().is_some_and(|list| {
+                        list.my_binded_devices.iter().any(|d| {
+                            d.device_id == id
+                                && d.device_id != list.current_device.device_id
+                                && matches!(d.platform, 1 | 4)
+                        })
+                    });
+                    let controllable_online =
+                        device.is_connected() && device.controllable && device.controlled_support;
+                    let transfer_issue = if self.logout_pending {
+                        Some("正在退出账号")
+                    } else if !controllable_online {
+                        Some("设备需要在线且允许连接")
+                    } else {
+                        None
+                    };
+                    let transferring = has_ports
+                        && !controller_id.is_empty()
+                        && crate::features::file_transfer::service::is_transferring(
+                            controller_id,
+                            id,
+                        );
+                    let port_service = if has_ports && !controller_id.is_empty() {
+                        crate::features::port_mapping::service::status(controller_id, id)
+                    } else {
+                        None
+                    };
+                    let port_issue = if self.logout_pending {
+                        Some("正在退出账号")
+                    } else if port_service.is_none() && !controllable_online {
+                        Some("设备需要在线且允许连接")
+                    } else {
+                        None
+                    };
+                    let port_running = port_service.as_ref().is_some_and(|s| s.enabled);
+                    let terminal_issue = if self.logout_pending {
+                        Some("正在退出账号")
+                    } else if self.mutation_pending {
+                        Some("正在处理设备操作")
+                    } else if !controllable_online {
+                        Some("设备需要在线且允许连接")
+                    } else {
+                        None
+                    };
+                    let owned = self
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|c| c.groups.entries().any(|(_, d)| d.device_id == id));
+                    // 完整设备清单尚未返回时仍按远端电脑占位，避免菜单突然增减。
+                    let has_power = (owned || has_ports)
+                        && !current
+                        && id != controller_id
+                        && matches!(device.platform, 1 | 4);
+                    let power_items = if has_power {
+                        let actions: &[crate::account::power::PowerAction] =
+                            if device.is_connected() {
+                                &[
+                                    crate::account::power::PowerAction::Reboot,
+                                    crate::account::power::PowerAction::Shutdown,
+                                ]
+                            } else {
+                                &[crate::account::power::PowerAction::Wake]
+                            };
+                        actions
+                            .iter()
+                            .copied()
+                            .map(|action| {
+                                (
+                                    action,
+                                    self.power_available(device, action)
+                                        .err()
+                                        .map(|e| e.to_string()),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     Entry {
                         device: device.clone(),
                         group,
-                        current: self
-                            .catalog
-                            .as_ref()
-                            .is_some_and(|c| c.groups.current_device_id == id),
+                        current,
                         viewing: !management && self.is_viewing_target(id),
                         own_session,
                         connect_issue,
                         takeover: self.needs_takeover(device),
+                        has_ports,
+                        transfer_issue,
+                        transferring,
+                        port_issue,
+                        port_running,
+                        terminal_issue,
+                        power_items,
                         status: self.device_status(device),
                     }
                 })
@@ -380,6 +490,7 @@ impl DeviceCenterApp {
             return;
         }
         let mut picked = None;
+        let popup_open_before = egui::Popup::is_any_open(ui.ctx());
         crate::ui::controls::page_scroll(("device-list", index)).show(ui, |ui| {
             let groups = ["电脑", "手机 / 平板", "电视"];
             for (group, title) in groups.iter().enumerate() {
@@ -404,7 +515,14 @@ impl DeviceCenterApp {
                     let tags = store.map(|store| store.tags(&entry.device.device_id));
                     if let Some(action) = ui
                         .push_id(&entry.device.device_id, |ui| {
-                            row(ui, entry, selected, tags, &mut self.center_ui.wallpapers)
+                            row(
+                                ui,
+                                entry,
+                                selected,
+                                tags,
+                                &mut self.center_ui.wallpapers,
+                                popup_open_before,
+                            )
                         })
                         .inner
                     {
@@ -426,8 +544,34 @@ impl DeviceCenterApp {
                     self.selected_device_id = Some(id);
                     self.start_viewer_mode(true);
                 }
+                Action::Files => self.open_file_transfer(id),
+                #[cfg(target_os = "linux")]
+                Action::FuseMount => self.mount_file_transfer_fuse(id),
+                Action::Ports => self.open_port_mapping(id),
+                Action::Terminal => self.launch_remote_terminal(&id, None),
+                Action::Power(power_action) => {
+                    if let Some(device) = self.detail_device(&id).cloned() {
+                        self.begin_power(device, power_action);
+                    }
+                }
             }
         }
+    }
+}
+
+fn action_menu_item(ui: &mut egui::Ui, label: &str, detail: &str, issue: Option<&str>) -> bool {
+    let response = crate::ui::controls::menu_row(ui, label, detail, None, issue.is_none(), false);
+    // menu_row 禁用时采用 Sense::hover()，需用 on_hover_text 显示原因。
+    let response = if let Some(reason) = issue {
+        response.on_hover_text(reason)
+    } else {
+        response
+    };
+    if response.clicked() {
+        ui.close();
+        true
+    } else {
+        false
     }
 }
 
@@ -437,6 +581,7 @@ fn row(
     selected: bool,
     tags: Option<&[String]>,
     wallpapers: &mut crate::application::wallpaper::Wallpapers,
+    popup_open_before: bool,
 ) -> Option<Action> {
     let device = &entry.device;
     let wide = ui.available_width() >= 760.0;
@@ -476,7 +621,7 @@ fn row(
         egui::Rect::from_min_size(preview.right_bottom() - vec2(29.0, 29.0), vec2(26.0, 26.0));
     ui.painter().rect_filled(icon, 5.0, BG);
     device_visuals::system_icon(ui.painter(), icon.shrink(3.0), device.platform);
-    let actions_x = rect.right() - if entry.viewing { 210.0 } else { 92.0 };
+    let actions_x = rect.right() - if entry.viewing { 168.0 } else { 92.0 };
     let status_x = if wide {
         actions_x - 120.0
     } else {
@@ -603,27 +748,67 @@ fn row(
         if button.clicked() {
             action = Some(Action::Connect);
         }
-        let audio = buttons
-            .add_enabled_ui(entry.connect_issue.is_none(), |ui| {
-                crate::ui::controls::audio_output_button(
-                    ui,
-                    "仅音频连接",
-                    crate::ui::theme::CONTROL_HEIGHT,
-                )
-            })
-            .inner;
-        if audio.clicked() {
-            action = Some(Action::Audio);
-        }
-        if let Some(issue) = &entry.connect_issue {
-            audio.on_disabled_hover_text(issue);
-        }
         if let Some(issue) = &entry.connect_issue {
             button.on_disabled_hover_text(issue);
         }
     }
-    if buttons.button("详情").clicked() {
-        action = Some(Action::Details);
+    if entry.has_menu() {
+        let menu_button = buttons.button("操作");
+        egui::Popup::from_toggle_button_response(&menu_button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(180.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // 菜单打开期间定期重绘，以便「传输中」「运行中」状态能及时刷新。
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                let mut has_previous = false;
+                if entry.viewing {
+                    if action_menu_item(ui, "仅音频连接", "", entry.connect_issue.as_deref()) {
+                        action = Some(Action::Audio);
+                    }
+                    has_previous = true;
+                }
+                if entry.has_ports {
+                    if has_previous {
+                        ui.separator();
+                    }
+                    if action_menu_item(
+                        ui,
+                        "文件传输",
+                        if entry.transferring { "传输中" } else { "" },
+                        entry.transfer_issue,
+                    ) {
+                        action = Some(Action::Files);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if action_menu_item(ui, "FUSE 挂载", "", entry.transfer_issue) {
+                        action = Some(Action::FuseMount);
+                    }
+                    if action_menu_item(
+                        ui,
+                        "端口转发",
+                        if entry.port_running { "运行中" } else { "" },
+                        entry.port_issue,
+                    ) {
+                        action = Some(Action::Ports);
+                    }
+                    if action_menu_item(ui, "新建终端", "", entry.terminal_issue) {
+                        action = Some(Action::Terminal);
+                    }
+                    has_previous = true;
+                }
+                if !entry.power_items.is_empty() {
+                    if has_previous {
+                        ui.separator();
+                    }
+                    for (power_action, issue) in &entry.power_items {
+                        if action_menu_item(ui, power_action.label(), "", issue.as_deref()) {
+                            action = Some(Action::Power(*power_action));
+                        }
+                    }
+                }
+            });
     }
-    action.or_else(|| response.clicked().then_some(Action::Details))
+    // 刚点开或点掉别的弹窗时不把行点击当成进入详情页，避免误触。
+    action.or_else(|| (!popup_open_before && response.clicked()).then_some(Action::Details))
 }

@@ -1290,12 +1290,6 @@ impl DeviceCenterApp {
                     }
                 });
             }
-            crate::ui::controls::progress_notice(
-                ui.ctx(),
-                "device-operation-progress",
-                "设备操作",
-                self.mutation_pending.then_some("正在处理设备操作…"),
-            );
         });
         if diagnostics {
             self.fetch_diagnostics(device.clone());

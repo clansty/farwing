@@ -1222,6 +1222,12 @@ impl DeviceCenterApp {
 
     fn alert(&mut self, ui: &mut egui::Ui) {
         self.power_results(ui);
+        crate::ui::controls::progress_notice(
+            ui.ctx(),
+            "device-operation-progress",
+            "设备操作",
+            self.mutation_pending.then_some("正在处理设备操作…"),
+        );
         if self.status.kind.is_alert() {
             let icon = match self.status.kind {
                 StatusKind::Notice => crate::ui::controls::DialogIcon::Info,
