@@ -41,6 +41,7 @@ pub(in crate::application::viewer) fn run(session: NativeViewerSession) -> Resul
             connection_key: format!("standalone:{alias}"),
             connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs::default(),
             window_mode: crate::application::viewer::ViewerWindowMode::Separate,
+            initial_window_size: None,
             cancel: CancellationToken::new(),
             alias,
             progress: std_mpsc::channel().1,
@@ -56,6 +57,7 @@ pub(crate) struct ConnectingWindowsRunConfig {
     pub connection_key: String,
     pub connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
     pub window_mode: crate::application::viewer::ViewerWindowMode,
+    pub initial_window_size: Option<(u32, u32)>,
     pub cancel: CancellationToken,
     pub alias: String,
     pub progress: std_mpsc::Receiver<ConnectionProgress>,
@@ -428,6 +430,12 @@ impl ConnectingWindowsRunner {
                 done,
             },
         );
+        let initial_size = config
+            .initial_window_size
+            .map(crate::features::viewing_settings::clamp_window_size);
+        let initial_logical = initial_size.map_or(LogicalSize::new(1280.0, 760.0), |(w, h)| {
+            LogicalSize::new(f64::from(w), f64::from(h))
+        });
         Self {
             audio_only: false,
             audio_restore_geometry: None,
@@ -437,7 +445,7 @@ impl ConnectingWindowsRunner {
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
                 .with_window_icon(Some(crate::ui::branding::window_icon()))
                 .with_decorations(false)
-                .with_inner_size(LogicalSize::new(1280.0, 760.0))
+                .with_inner_size(initial_logical)
                 .with_min_inner_size(LogicalSize::new(760.0, 520.0)),
             alias: config.alias,
             connection_key: primary_key,
@@ -875,6 +883,7 @@ impl ConnectingWindowsRunner {
                                     connection_tabs: Default::default(),
                                     window_mode:
                                         crate::application::viewer::ViewerWindowMode::Separate,
+                                    initial_window_size: None,
                                     cancel: input.cancel,
                                     alias,
                                     progress,
@@ -995,10 +1004,14 @@ impl ConnectingWindowsRunner {
             && window.fullscreen().is_none()
         {
             let target = crate::features::viewing_settings::clamp_window_size(saved);
-            let _ = window.request_inner_size(LogicalSize::new(
-                f64::from(target.0),
-                f64::from(target.1),
-            ));
+            if crate::application::viewer::normal_window_logical_size(&window, window.inner_size())
+                != Some(target)
+            {
+                let _ = window.request_inner_size(LogicalSize::new(
+                    f64::from(target.0),
+                    f64::from(target.1),
+                ));
+            }
         } else if window
             .inner_size()
             .to_logical::<f64>(window.scale_factor())

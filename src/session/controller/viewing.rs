@@ -45,6 +45,18 @@ pub(super) async fn run_viewer_window(
             |h| h.window_mode,
         )
     };
+    let initial_window_size = if !options.audio_only
+        && let (Some(context), Some(publisher_id)) = (hosted.as_ref(), target_id.as_deref())
+        && let Ok(store) = context.client.viewing_settings_store(publisher_id)
+    {
+        store
+            .load_device()
+            .await
+            .ok()
+            .and_then(|prefs| prefs.window_size)
+    } else {
+        None
+    };
     let (progress_sender, progress_receiver) = std::sync::mpsc::channel();
     let (viewer_sender, viewer_receiver) = std::sync::mpsc::channel();
     let reporter: ConnectionProgressReporter = Arc::new(move |progress| {
@@ -168,6 +180,7 @@ pub(super) async fn run_viewer_window(
                 connection_tabs:
                     crate::application::viewer::connection_tabs::ConnectionTabs::default(),
                 window_mode,
+                initial_window_size,
                 cancel: cancel.clone(),
                 alias,
                 progress: progress_receiver,

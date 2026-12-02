@@ -55,6 +55,7 @@ pub(crate) struct ConnectingWindowsRunConfig {
     pub connection_key: String,
     pub connection_tabs: ConnectionTabs,
     pub window_mode: ViewerWindowMode,
+    pub initial_window_size: Option<(u32, u32)>,
     pub cancel: CancellationToken,
     pub alias: String,
     pub progress: std_mpsc::Receiver<ConnectionProgress>,
@@ -78,6 +79,7 @@ pub(super) fn run(session: NativeViewerSession) -> Result<()> {
             connection_key: format!("standalone:{alias}"),
             connection_tabs: ConnectionTabs::default(),
             window_mode: ViewerWindowMode::Separate,
+            initial_window_size: None,
             cancel: CancellationToken::new(),
             alias,
             progress: std_mpsc::channel().1,
@@ -239,13 +241,19 @@ impl ConnectingWindowsRunner {
                 done,
             },
         );
+        let initial_size = config
+            .initial_window_size
+            .map(crate::features::viewing_settings::clamp_window_size);
+        let initial_logical = initial_size.map_or(LogicalSize::new(1280.0, 760.0), |(w, h)| {
+            LogicalSize::new(f64::from(w), f64::from(h))
+        });
         Self {
             attributes: crate::ui::branding::with_linux_app_id(WindowAttributes::default())
                 .with_visible(false)
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
                 .with_window_icon(Some(crate::ui::branding::window_icon()))
                 .with_decorations(false)
-                .with_inner_size(LogicalSize::new(1280.0, 760.0))
+                .with_inner_size(initial_logical)
                 .with_min_inner_size(LogicalSize::new(760.0, 520.0)),
             alias: config.alias.clone(),
             connection_key: primary_key,
@@ -264,7 +272,7 @@ impl ConnectingWindowsRunner {
             fatal_error: None,
             next_repaint: Some(Instant::now()),
             last_frame: None,
-            last_window_size: None,
+            last_window_size: initial_size,
             ui_frame_interval: Duration::from_secs_f64(1.0 / 60.0),
             proxy,
             embedded,
@@ -555,10 +563,11 @@ impl ConnectingWindowsRunner {
             {
                 let target = crate::features::viewing_settings::clamp_window_size(saved);
                 if super::normal_window_logical_size(&window, window.inner_size()) != Some(target) {
-                    let _ = window.request_inner_size(LogicalSize::new(
-                        f64::from(target.0),
-                        f64::from(target.1),
-                    ));
+                    request_window_inner_size(
+                        &window,
+                        self.shell.as_mut(),
+                        LogicalSize::new(f64::from(target.0), f64::from(target.1)),
+                    );
                 }
                 self.last_window_size = Some(target);
             } else {
@@ -1002,7 +1011,7 @@ impl ConnectingWindowsRunner {
                         if let Some((size, maximized, fullscreen)) =
                             self.audio_restore_geometry.take()
                         {
-                            let _ = window.request_inner_size(size);
+                            request_window_inner_size(&window, self.shell.as_mut(), size);
                             window.set_maximized(maximized);
                             set_fullscreen(&window, fullscreen);
                             self.last_window_size =
@@ -1014,10 +1023,15 @@ impl ConnectingWindowsRunner {
                         {
                             let target =
                                 crate::features::viewing_settings::clamp_window_size(saved);
-                            let _ = window.request_inner_size(LogicalSize::new(
-                                f64::from(target.0),
-                                f64::from(target.1),
-                            ));
+                            if super::normal_window_logical_size(&window, window.inner_size())
+                                != Some(target)
+                            {
+                                request_window_inner_size(
+                                    &window,
+                                    self.shell.as_mut(),
+                                    LogicalSize::new(f64::from(target.0), f64::from(target.1)),
+                                );
+                            }
                             self.last_window_size = Some(target);
                         } else {
                             if window
@@ -1026,7 +1040,11 @@ impl ConnectingWindowsRunner {
                                 .width
                                 < 760.0
                             {
-                                let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                                request_window_inner_size(
+                                    &window,
+                                    self.shell.as_mut(),
+                                    LogicalSize::new(1280.0, 760.0),
+                                );
                                 self.last_window_size = Some((1280, 760));
                             } else {
                                 self.last_window_size =
@@ -1160,6 +1178,7 @@ impl ConnectingWindowsRunner {
                                     connection_key: key,
                                     connection_tabs: Default::default(),
                                     window_mode: ViewerWindowMode::Separate,
+                                    initial_window_size: None,
                                     cancel: input.cancel,
                                     alias,
                                     progress,
@@ -1191,11 +1210,15 @@ impl ConnectingWindowsRunner {
                         self.alias = alias.clone();
                         self.generation += 1;
                         self.audio = None;
-                        if let Some(window) = &self.window
+                        if let Some(window) = self.window.clone()
                             && !window.is_resizable()
                         {
-                            restore_video_window_constraints(window);
-                            let _ = window.request_inner_size(LogicalSize::new(1280.0, 760.0));
+                            restore_video_window_constraints(&window);
+                            request_window_inner_size(
+                                &window,
+                                self.shell.as_mut(),
+                                LogicalSize::new(1280.0, 760.0),
+                            );
                         }
                         let _ = display.send(ViewerDisplayHandle::default());
                         if let Some(shell) = self.shell.as_mut() {
@@ -1626,6 +1649,7 @@ impl ConnectingWindowsRunner {
         if let DetachedStage::Opening(app) = &mut slot.stage {
             app.drain();
         }
+        slot.shell.presenter.resize(window.inner_size())?;
         let input = slot.shell.input.take_egui_input(&window);
         let shell = &mut slot.shell;
         let stage = &mut slot.stage;
@@ -1846,6 +1870,7 @@ impl ConnectingWindowsRunner {
                 self.audio = None;
             }
         }
+        shell.presenter.resize(window.inner_size())?;
         let input = shell.input.take_egui_input(&window);
         let stage = &mut self.stage;
         let audio = &mut self.audio;
@@ -4751,6 +4776,21 @@ fn global_pointer(window: &Window, context: &egui::Context) -> Option<PhysicalPo
         origin.x + (f64::from(local.x) * scale) as i32,
         origin.y + (f64::from(local.y) * scale) as i32,
     ))
+}
+
+/// Wayland 上 `request_inner_size` 会同步改尺寸并返回 `Some(actual)`，不会再发
+/// `WindowEvent::Resized`；必须立刻同步 wgpu 表面尺寸，否则内容会按旧表面裁切并被合成器拉伸。
+fn request_window_inner_size(
+    window: &Window,
+    shell: Option<&mut Shell>,
+    size: impl Into<winit::dpi::Size>,
+) {
+    if let Some(actual) = window.request_inner_size(size)
+        && let Some(shell) = shell
+        && let Err(error) = shell.presenter.resize(actual)
+    {
+        tracing::warn!(%error, ?actual, "同步窗口绘制表面尺寸失败");
+    }
 }
 
 /// 两个唤醒时刻里更早的那个，任一为空就取另一个。
