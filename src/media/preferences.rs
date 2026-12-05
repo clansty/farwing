@@ -62,6 +62,7 @@ pub(super) fn save_to(path: &std::path::Path, options: ConnectionMediaOptions) -
     std::fs::create_dir_all(parent)?;
     let options = ConnectionMediaOptions {
         audio_only: false,
+        window_atlas_only: false,
         muted: false,
         ..options
     };

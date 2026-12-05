@@ -52,6 +52,7 @@ pub(super) fn run(config: WindowConfig, factory: AppFactory) -> Result<()> {
         },
         windows: HashMap::new(),
         viewers: HashMap::new(),
+        atlas: Default::default(),
     };
     window_manager::install(Some(event_loop.create_proxy()));
     // Linux 上这个入口只用来开控制中心主窗口（观看窗口与通知窗口走别的 runner），
@@ -1102,6 +1103,7 @@ impl ManagedViewer {
 struct Windows {
     windows: HashMap<String, Runner>,
     viewers: HashMap<String, ManagedViewer>,
+    atlas: crate::application::viewer::atlas_window::AtlasManager,
     main: Runner,
 }
 impl Windows {
@@ -1173,6 +1175,8 @@ impl ApplicationHandler<Event> for Windows {
             window.window_event(event_loop, id, event);
         } else if let Some(viewer) = self.viewers.values_mut().find(|v| v.runner.owns(id)) {
             viewer.runner.window_event(event_loop, id, event);
+        } else if self.atlas.window_event(event_loop, id, &event) {
+            return;
         }
         self.adopt_detached_viewers();
         self.retire(event_loop);
@@ -1257,6 +1261,15 @@ impl ApplicationHandler<Event> for Windows {
                 self.main.finish_close(event_loop);
             }
             Event::Request(Request::Focus(key)) => self.focus(&key),
+            Event::Request(Request::SyncAtlas {
+                key,
+                client,
+                layout,
+            }) => self.atlas.sync(event_loop, key, client, layout),
+            Event::Request(Request::WakeAtlas { key }) => self.atlas.wake(&key),
+            Event::Request(Request::AtlasCursor { key, shape }) => {
+                self.atlas.set_cursor(event_loop, &key, shape)
+            }
             Event::Request(Request::Open {
                 key,
                 config,
@@ -1342,6 +1355,9 @@ impl ApplicationHandler<Event> for Windows {
                 wake = Some(wake.map_or(at, |old| old.min(at)));
             }
         }
+        if let Some(atlas_wake) = self.atlas.about_to_wait() {
+            wake = Some(wake.map_or(atlas_wake, |old| old.min(atlas_wake)));
+        }
         if self.adopt_detached_viewers() {
             wake = Some(Instant::now());
         }
@@ -1350,6 +1366,7 @@ impl ApplicationHandler<Event> for Windows {
     }
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         window_manager::install(None);
+        self.atlas.clear();
         for viewer in self.viewers.values_mut() {
             viewer.finish(event_loop);
         }

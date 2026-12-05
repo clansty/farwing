@@ -95,6 +95,8 @@ pub(super) struct CenterUi {
     pub(super) terminal_popup_target: Option<String>,
     /// 上一次给终端服务续期的时刻；面板开着时每两秒一次。
     pub(super) terminal_last_touch: Option<Instant>,
+    /// 从设备列表「应用窗口」跳转到详情页时自动展开应用窗口面板。
+    pub(super) open_atlas_popup: Option<String>,
     pub(super) shortcuts: crate::application::viewer_shortcuts::Editor,
 
     plugins: crate::plugins::Manager,
@@ -139,6 +141,7 @@ impl CenterUi {
         self.terminal_auto_target = None;
         self.terminal_popup_target = None;
         self.terminal_last_touch = None;
+        self.open_atlas_popup = None;
     }
     pub(super) fn finish_device_operation(&mut self) {
         self.edit = None;
@@ -1624,7 +1627,7 @@ impl DeviceCenterApp {
     }
 
     fn takeover_dialog(&mut self, ctx: &egui::Context) {
-        let Some((generation, device, audio_only)) = self.takeover_confirmation.take() else {
+        let Some((generation, device, mode)) = self.takeover_confirmation.take() else {
             return;
         };
         if generation != self.login_generation || self.logout_pending || self.mutation_pending {
@@ -1639,17 +1642,23 @@ impl DeviceCenterApp {
                 } else {
                     let approval =
                         crate::session::controller::takeover::Approval::confirmed(&device);
-                    self.spawn_viewer_with_takeover(
-                        display_alias(&device).to_owned(),
-                        Some(device.device_id),
-                        None,
-                        Some(approval),
-                        audio_only,
-                    );
+                    if mode == LaunchMode::AppWindows {
+                        self.open_details(device.device_id.clone());
+                        self.center_ui.open_atlas_popup = Some(device.device_id.clone());
+                        self.start_app_windows_with_takeover(device, Some(approval));
+                    } else {
+                        self.spawn_viewer_with_takeover(
+                            display_alias(&device).to_owned(),
+                            Some(device.device_id),
+                            None,
+                            Some(approval),
+                            mode,
+                        );
+                    }
                 }
             }
             Some(false) => {}
-            None => self.takeover_confirmation = Some((generation, device, audio_only)),
+            None => self.takeover_confirmation = Some((generation, device, mode)),
         }
     }
 

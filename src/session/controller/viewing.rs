@@ -344,9 +344,9 @@ pub(super) async fn run_viewer_connection_owner(
             // this desktop. Keep it out of an actual local loopback session.
             session_control.mouse().set_host_input_allowed(
                 resolved.target_device_id != resolved.client.device_id());
-            session_control.request_audio_only(resolved.profile.audio_only);
-            let mut modes = session_control.audio_mode_requests();
             let mut audio_only = resolved.profile.audio_only;
+            session_control.request_audio_only(audio_only);
+            let mut modes = session_control.audio_mode_requests();
             let startup = if audio_only {
                 cancellable(cancel, await_media_startup(controller.forwarder.session.end_waiter(), controller.start_listening())).await.map(|_| None)
             } else {
@@ -380,7 +380,10 @@ pub(super) async fn run_viewer_connection_owner(
             };
             if audio_only {
                 reporter(ConnectionProgress::ready("仅音频连接已建立"));
-                viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), None)))
+                viewer_sender
+                    .send(ViewerWindowEvent::Listening(
+                        crate::application::viewer::AudioView::new(session_control.clone(), None),
+                    ))
                     .map_err(|_| anyhow!("音频窗口已关闭"))?;
             }
             if update_attempt {tracing::info!("media resumed after controlled update");update_started=None;}
@@ -438,12 +441,15 @@ pub(super) async fn run_viewer_connection_owner(
                             let _ = session_control.set_video_enabled(false).await;
                             audio_only = true;
                             session_control.request_audio_only(true);
-                            viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), Some(format!("媒体切换失败：{error:#}"))))).map_err(|_| anyhow!("媒体窗口已关闭"))?;
+                            viewer_sender.send(ViewerWindowEvent::Listening(
+                                crate::application::viewer::AudioView::new(session_control.clone(), Some(format!("媒体切换失败：{error:#}")))
+                            )).map_err(|_| anyhow!("媒体窗口已关闭"))?;
                         } else {
                             audio_only = wanted;
                             if wanted {
-                                viewer_sender.send(ViewerWindowEvent::Listening(crate::application::viewer::AudioView::new(session_control.clone(), None)))
-                                    .map_err(|_| anyhow!("音频窗口已关闭"))?;
+                                viewer_sender.send(ViewerWindowEvent::Listening(
+                                    crate::application::viewer::AudioView::new(session_control.clone(), None)
+                                )).map_err(|_| anyhow!("音频窗口已关闭"))?;
                             }
                         }
                         resolved.profile.audio_only = audio_only;

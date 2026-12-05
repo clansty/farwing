@@ -77,6 +77,7 @@ struct Entry {
     port_issue: Option<&'static str>,
     port_running: bool,
     terminal_issue: Option<&'static str>,
+    app_windows_active: bool,
     power_items: Vec<(crate::account::power::PowerAction, Option<String>)>,
     status: crate::application::app::device_status::DeviceStatus,
 }
@@ -91,6 +92,8 @@ enum Action {
     Details,
     Connect,
     Audio,
+    AppWindows,
+    DisconnectAppWindows,
     Files,
     #[cfg(target_os = "linux")]
     FuseMount,
@@ -241,6 +244,8 @@ impl DeviceCenterApp {
                         None
                     };
                     let port_running = port_service.as_ref().is_some_and(|s| s.enabled);
+                    let app_windows_active = !controller_id.is_empty()
+                        && crate::features::window_atlas::service::is_active(controller_id, id);
                     let terminal_issue = if self.logout_pending {
                         Some("正在退出账号")
                     } else if self.mutation_pending {
@@ -298,6 +303,7 @@ impl DeviceCenterApp {
                         port_issue,
                         port_running,
                         terminal_issue,
+                        app_windows_active,
                         power_items,
                         status: self.device_status(device),
                     }
@@ -542,7 +548,27 @@ impl DeviceCenterApp {
                 }
                 Action::Audio => {
                     self.selected_device_id = Some(id);
-                    self.start_viewer_mode(true);
+                    self.start_viewer_mode(LaunchMode::AudioOnly);
+                }
+                Action::AppWindows => {
+                    self.selected_device_id = Some(id.clone());
+                    if let Some(device) = self.detail_device(&id).cloned() {
+                        let already_active = self.devices.as_ref().is_some_and(|list| {
+                            crate::features::window_atlas::service::is_active(
+                                &list.current_device.device_id,
+                                &id,
+                            )
+                        });
+                        let need_takeover = !already_active && self.needs_takeover(&device);
+                        if !need_takeover {
+                            self.open_details(id.clone());
+                            self.center_ui.open_atlas_popup = Some(id);
+                        }
+                        self.start_app_windows_with_takeover(device, None);
+                    }
+                }
+                Action::DisconnectAppWindows => {
+                    self.disconnect_app_windows(&id);
                 }
                 Action::Files => self.open_file_transfer(id),
                 #[cfg(target_os = "linux")]
@@ -765,6 +791,19 @@ fn row(
                 if entry.viewing {
                     if action_menu_item(ui, "仅音频连接", "", entry.connect_issue.as_deref()) {
                         action = Some(Action::Audio);
+                    }
+                    if action_menu_item(
+                        ui,
+                        "应用窗口",
+                        if entry.app_windows_active { "已连接" } else { "" },
+                        entry.connect_issue.as_deref(),
+                    ) {
+                        action = Some(Action::AppWindows);
+                    }
+                    if entry.app_windows_active
+                        && action_menu_item(ui, "断开应用窗口", "", None)
+                    {
+                        action = Some(Action::DisconnectAppWindows);
                     }
                     has_previous = true;
                 }

@@ -38,6 +38,7 @@ impl Timeline {
 pub(super) struct Worker {
     cancel: CancellationToken,
     encode_cancel: Arc<AtomicBool>,
+    keyframe: Arc<AtomicBool>,
     source_missing: Arc<AtomicBool>,
     first_frame: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -498,11 +499,15 @@ impl Worker {
         Ok(Self {
             cancel,
             encode_cancel,
+            keyframe,
             source_missing,
             first_frame,
             tasks: vec![reports, feedback, sending, encoding_cancellation],
             capture: Some(capture),
         })
+    }
+    pub(super) fn request_keyframe(&self) {
+        self.keyframe.store(true, Ordering::Release);
     }
     pub(super) async fn close(mut self) {
         self.encode_cancel.store(true, Ordering::Release);

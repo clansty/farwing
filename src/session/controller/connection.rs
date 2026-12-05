@@ -368,7 +368,7 @@ impl ResolvedConnection {
             self.audio_preferences.expect("resolved audio settings"),
             reporter,
             cancel,
-            if self.profile.audio_only {
+            if self.profile.audio_only || self.profile.window_atlas_only {
                 crate::session::negotiation::ControlPurpose::Audio
             } else {
                 crate::session::negotiation::ControlPurpose::Viewing

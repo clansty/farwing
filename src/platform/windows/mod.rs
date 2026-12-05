@@ -3,6 +3,7 @@ mod adapter_type;
 pub(crate) mod amf;
 pub(crate) mod annotation;
 pub(crate) mod assist_link;
+pub(crate) mod atlas_renderer;
 pub(crate) mod audio_thread;
 pub(crate) mod capture;
 pub(crate) mod capture_service;
@@ -38,6 +39,7 @@ pub(crate) mod system_power;
 pub(crate) mod terminal;
 pub(crate) mod transfer;
 pub(crate) mod virtual_audio;
+pub(crate) mod window_atlas;
 pub(crate) mod wol;
 
 use crate::media::encoding as format;

@@ -138,7 +138,7 @@ impl DeviceCenterApp {
     pub(super) fn auto_connect_after_power(&mut self, back_online: &[String]) {
         for id in back_online {
             self.selected_device_id = Some(id.clone());
-            self.start_viewer_mode(false);
+            self.start_viewer_mode(LaunchMode::Desktop);
             // 接管确认一次只能问一台，剩下的等这一轮处理完再说。
             if self.takeover_confirmation.is_some() {
                 break;

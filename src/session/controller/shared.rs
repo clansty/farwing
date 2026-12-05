@@ -253,6 +253,12 @@ impl Session {
             tx.send_replace(Some(None));
         }
     }
+    /// 非 viewing 租约（例如纯应用窗口模式）不独占 `RtpForwarder`，由共享会话代为启动音频接收。
+    pub(super) fn start_audio(&self) {
+        if let Some(forwarder) = lock(&self.forwarder).as_ref() {
+            forwarder.start_audio();
+        }
+    }
 }
 
 pub(super) fn viewing_count(account: &str) -> usize {
@@ -273,6 +279,15 @@ pub(super) struct ForwarderLease {
     pub session: Arc<Session>,
     forwarder: Option<RtpForwarder>,
     pub viewing: bool,
+}
+impl ForwarderLease {
+    pub(super) fn start_audio(&self) {
+        if let Some(forwarder) = self.forwarder.as_ref() {
+            forwarder.start_audio();
+        } else {
+            self.session.start_audio();
+        }
+    }
 }
 impl std::ops::Deref for ForwarderLease {
     type Target = RtpForwarder;

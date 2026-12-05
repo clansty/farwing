@@ -12,3 +12,4 @@ pub(crate) mod gamepad;
 pub(crate) mod keyboard;
 pub(crate) mod microphone;
 pub(crate) mod peer_platform;
+pub(crate) mod window_atlas;

@@ -221,6 +221,13 @@ impl NativePeer {
             Arc::downgrade(&connection),
             terminal,
         );
+        data_channels.stream_control.window_atlas().attach_peer(
+            Arc::downgrade(&connection),
+            video_tracks.clone(),
+            profile,
+            core.control.clone(),
+            data_channels.stream_control.clone(),
+        );
         let microphone = data_channels.stream_control.microphone().clone();
         data_channels.workers.spawn(async move {
             microphone.send(audio_track).await;
@@ -324,7 +331,16 @@ impl NativePeer {
         self.video_tracks.clone()
     }
     pub(crate) fn pause_video(&self) {
+        let atlas_track = self
+            .data_channels
+            .stream_control
+            .window_atlas()
+            .active_track_index();
         for track in self.video_tracks.all() {
+            // 仅桌面轨道暂停，不误关正在运行的单应用窗口图集轨。
+            if Some(track.index) == atlas_track {
+                continue;
+            }
             track.pause();
         }
     }
@@ -941,6 +957,7 @@ impl NativePeer {
     }
 
     pub async fn close(&self) -> Result<()> {
+        self.data_channels.stream_control.window_atlas().shutdown();
         self.data_channels.stream_control.microphone().close().await;
         self.data_channels.stream_control.file_transfer().close();
         self.data_channels.stream_control.diagnostics().close();
@@ -956,6 +973,7 @@ impl NativePeer {
 
 impl Drop for NativePeer {
     fn drop(&mut self) {
+        self.data_channels.stream_control.window_atlas().shutdown();
         self.data_channels.stream_control.microphone().stop();
         self.data_channels.stream_control.diagnostics().close();
         self.data_channels.terminal.close();

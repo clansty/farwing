@@ -373,6 +373,24 @@ pub(super) async fn gui_worker_loop(
                         crate::features::terminal::service::start(Arc::clone(client), device);
                     }
                 }
+                GuiCommand::AppWindows {
+                    generation,
+                    device,
+                    options,
+                    takeover,
+                } => {
+                    if generation == catalog_generation
+                        && logout_task.is_none()
+                        && let Some(client) = &client
+                    {
+                        crate::features::window_atlas::service::start(
+                            Arc::clone(client),
+                            device,
+                            options,
+                            takeover,
+                        );
+                    }
+                }
                 GuiCommand::RefreshAssist => {
                     if assist_lists_task.is_none() {
                         next_assist_refresh = Some(Instant::now());

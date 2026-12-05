@@ -18,6 +18,6 @@ pub(crate) use negotiation::negotiated_mixed_kcp_version;
 pub use peer::{IceServer, NativePeer};
 pub(crate) use tracks::{
     EncodedVideoFrame, FrameSenderTiming, PlayoutDelay, VideoFrameSink, VideoReceiverFeedback,
-    VideoTrackSource,
+    VideoTrackRegistry, VideoTrackSource,
 };
 pub use tracks::{ForwardedTrack, MediaKind, RtpForwardConfig, RtpForwarder};

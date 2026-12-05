@@ -537,6 +537,7 @@ mod tests {
     fn handle() -> StreamControlHandle {
         let profile = crate::media::ConnectionMediaProfile {
             audio_only: false,
+            window_atlas_only: false,
             muted: false,
             local_display: crate::media::LocalDisplayInfo::FALLBACK,
             stream_fps: 60,

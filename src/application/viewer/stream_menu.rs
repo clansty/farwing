@@ -36,6 +36,7 @@ enum Page {
     Mouse,
     DisplayAspect,
     Display,
+    AppWindows,
 }
 
 impl Page {
@@ -50,6 +51,7 @@ impl Page {
             Self::Mouse => "鼠标模式",
             Self::DisplayAspect => "本地显示比例",
             Self::Display => "显示设置",
+            Self::AppWindows => "应用窗口",
         }
     }
 }
@@ -741,6 +743,15 @@ pub(super) fn show_stream_control_window(
                                 {
                                     state.page = Page::Display;
                                 }
+                                if snapshot.window_atlas_supported {
+                                    ui.add_space(crate::ui::theme::MENU_GROUP_GAP);
+                                    if menu_row(ui, "应用窗口", "单独拉出远端窗口", None, true, true)
+                                        .clicked()
+                                    {
+                                        state.page = Page::AppWindows;
+                                        handle.window_atlas().request_window_list();
+                                    }
+                                }
                                 ui.add_space(crate::ui::theme::MENU_GROUP_GAP);
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -1264,8 +1275,78 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", "剪贴板同�
                             });
                         });
                     }
+                    Page::AppWindows => {
+                        let atlas = handle.window_atlas();
+                        let atlas_state = atlas.snapshot();
+                        let shared_ids: std::collections::HashSet<u64> = atlas_state
+                            .layout
+                            .as_ref()
+                            .map(|l| l.slots.iter().map(|s| s.window_id).collect())
+                            .unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(crate::ui::controls::secondary(if atlas_state.loading {
+                                    "刷新中…"
+                                } else {
+                                    "刷新窗口列表"
+                                }))
+                                .clicked()
+                                && !atlas_state.loading
+                            {
+                                atlas.request_window_list();
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("已开启 {}", shared_ids.len()))
+                                        .size(crate::ui::theme::TINY)
+                                        .color(MUTED),
+                                );
+                            });
+                        });
+                        if let Some(err) = atlas_state.last_error.as_deref() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(err)
+                                    .size(crate::ui::theme::TINY)
+                                    .color(crate::ui::theme::RED),
+                            );
+                        }
+                        section_separator(ui);
+                        if atlas_state.windows.is_empty() {
+                            ui.label(
+                                RichText::new(if atlas_state.loading {
+                                    "正在读取远端窗口列表…"
+                                } else {
+                                    "暂无可拉出的桌面窗口"
+                                })
+                                .size(crate::ui::theme::TINY)
+                                .color(MUTED),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("atlas-window-list")
+                                .max_height((ctx.content_rect().height() - 190.0).max(140.0))
+                                .show(ui, |ui| {
+                                    for entry in &atlas_state.windows {
+                                        let mut active = shared_ids.contains(&entry.window_id);
+                                        let label = if entry.title.is_empty() {
+                                            entry.app_name.clone()
+                                        } else {
+                                            format!("{} · {}", entry.title, entry.app_name)
+                                        };
+                                        if switch_row(ui, &label, &mut active).changed() {
+                                            if active {
+                                                atlas.add_window(entry.window_id);
+                                            } else {
+                                                atlas.remove_window(entry.window_id);
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    }
                 }
-                if state.page != Page::Display {
+                if !matches!(state.page, Page::Display | Page::AppWindows) {
                     crate::ui::controls::observe_notice(ui.ctx(), "stream-settings-error", "设置未生效", crate::ui::controls::DialogIcon::Error, state.local_error.as_deref().or(snapshot.cursor_error.as_deref()).or(snapshot.last_error.as_deref()).or(snapshot.network.error.as_deref()));
                     crate::ui::controls::observe_notice(ui.ctx(), "stream-settings-save", "设置未保存", crate::ui::controls::DialogIcon::Error, snapshot.persistence_error.as_deref());
                 }

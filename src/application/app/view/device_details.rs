@@ -31,6 +31,40 @@ const HEADER_HEIGHT: f32 = 48.0;
 /// 顶部壁纸平均亮度超过这个值就认为底色是浅色，返回文字换深墨色。
 const LIGHT_WALLPAPER_LUMA: f32 = 0.55;
 
+fn app_window_switch_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let (row, mut response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    if enabled && response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, label)
+    });
+    if enabled && response.hovered() {
+        ui.painter().rect_filled(row, 4.0, theme::HOVER);
+    }
+    let switch_size = theme::COMPACT_SWITCH_SIZE;
+    let switch_rect = egui::Rect::from_center_size(
+        row.right_center() - vec2(8.0 + switch_size.x / 2.0, 0.0),
+        switch_size,
+    );
+    let label_rect = egui::Rect::from_min_max(
+        row.min + vec2(8.0, 0.0),
+        egui::pos2((switch_rect.left() - 8.0).max(row.left() + 8.0), row.max.y),
+    );
+    ui.painter().with_clip_rect(label_rect).text(
+        egui::pos2(label_rect.left(), row.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(theme::COMPACT_TEXT),
+        if enabled { TEXT } else { theme::DISABLED },
+    );
+    crate::ui::controls::paint_switch(ui, switch_rect, *value);
+    response
+}
+
 fn hardware_summary(label: &str, value: &str) -> String {
     match label {
         "主板" => {
@@ -532,7 +566,10 @@ impl DeviceCenterApp {
             &device.version_name
         };
         let mut connect = false;
-        let mut audio_only = false;
+        let mut launch_mode = None;
+        let mut app_windows_start = false;
+        let mut app_windows_retry = false;
+        let mut app_windows_disconnect = false;
         let mut edit = None;
         let mut commit_tags = false;
         let mut power = None;
@@ -720,7 +757,8 @@ impl DeviceCenterApp {
                 crate::account::power::PowerAction::Reboot,
             ];
             let power_count = if has_power { power_actions.len() } else { 0 };
-            let action_count = power_count + 3 * usize::from(has_ports) + usize::from(viewing);
+            let action_count =
+                power_count + 3 * usize::from(has_ports) + 2 * usize::from(viewing);
             let gap = 16.0;
             let button_w = (card.width() - action_count.saturating_sub(1) as f32 * gap)
                 / action_count.max(1) as f32;
@@ -1037,10 +1075,300 @@ impl DeviceCenterApp {
                     rect.size(),
                     ButtonTone::Normal,
                 );
-                audio_only = button.clicked();
+                if button.clicked() {
+                    launch_mode = Some(LaunchMode::AudioOnly);
+                }
                 if let Some(issue) = issue {
                     button.on_disabled_hover_text(issue);
                 }
+
+                let app_rect = egui::Rect::from_min_size(
+                    at(
+                        pad + (power_count + 3 * usize::from(has_ports) + 1) as f32
+                            * (button_w + gap),
+                        power_y,
+                    ),
+                    vec2(button_w, theme::CONTROL_HEIGHT),
+                );
+                let mut app_ui = ui.new_child(egui::UiBuilder::new().max_rect(app_rect));
+                let app_service =
+                    crate::features::window_atlas::service::snapshot(&controller_id, &id);
+                let app_active = app_service.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.phase,
+                        crate::features::window_atlas::service::Phase::Connecting
+                            | crate::features::window_atlas::service::Phase::Ready
+                    )
+                });
+                let app_issue = if self.logout_pending {
+                    Some("正在退出账号".to_owned())
+                } else if self.mutation_pending {
+                    Some("正在处理设备操作".to_owned())
+                } else if app_service.is_none() {
+                    self.connection_issue(&device).err()
+                } else {
+                    None
+                };
+                let app_button = detail_button(
+                    &mut app_ui,
+                    "应用窗口",
+                    Glyph::Monitor,
+                    app_issue.is_none(),
+                    app_rect.size(),
+                    if app_active {
+                        ButtonTone::Primary
+                    } else {
+                        ButtonTone::Normal
+                    },
+                );
+                if app_button.clicked() && !app_active {
+                    app_windows_start = true;
+                }
+                let app_popup_id = egui::Id::new(("app-windows-popup", &id));
+                if self.center_ui.open_atlas_popup.as_deref() == Some(id.as_str()) {
+                    self.center_ui.open_atlas_popup = None;
+                    egui::Popup::open_id(ui.ctx(), app_popup_id);
+                }
+                let app_button = if let Some(issue) = app_issue {
+                    app_button.on_disabled_hover_text(issue)
+                } else {
+                    app_button
+                };
+                egui::Popup::from_toggle_button_response(&app_button)
+                    .id(app_popup_id)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_width(360.0);
+                        ui.ctx().request_repaint_after(Duration::from_millis(200));
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                        match &app_service {
+                            Some(state)
+                                if state.phase
+                                    == crate::features::window_atlas::service::Phase::Failed =>
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("应用窗口")
+                                            .size(theme::SECTION)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if crate::ui::controls::close_button(
+                                                ui,
+                                                "收起面板",
+                                                crate::ui::controls::COMPACT_HEIGHT,
+                                            )
+                                            .clicked()
+                                            {
+                                                ui.close();
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(
+                                        state.error.as_deref().unwrap_or("连接应用窗口失败"),
+                                    )
+                                    .small()
+                                    .color(RED),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("重试").clicked() {
+                                        app_windows_retry = true;
+                                    }
+                                    if ui.button("断开连接").clicked() {
+                                        app_windows_disconnect = true;
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            Some(state)
+                                if state.phase
+                                    == crate::features::window_atlas::service::Phase::Ready
+                                    && state.control.is_some() =>
+                            {
+                                let control = state.control.as_ref().unwrap();
+                                let ctrl_snap = control.snapshot();
+                                let atlas = control.window_atlas();
+                                let atlas_state = atlas.snapshot();
+                                let shared_ids: std::collections::HashSet<u64> = atlas_state
+                                    .layout
+                                    .as_ref()
+                                    .map(|l| l.slots.iter().map(|s| s.window_id).collect())
+                                    .unwrap_or_default();
+                                let audio = control.audio();
+                                let mut audio_settings = audio.settings();
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("应用窗口")
+                                            .size(theme::SECTION)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if crate::ui::controls::close_button(
+                                                ui,
+                                                "收起面板",
+                                                crate::ui::controls::COMPACT_HEIGHT,
+                                            )
+                                            .clicked()
+                                            {
+                                                ui.close();
+                                            }
+                                            if ui.button("断开连接").clicked() {
+                                                app_windows_disconnect = true;
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(if audio_settings.muted {
+                                                    "已静音"
+                                                } else {
+                                                    "声音开启"
+                                                })
+                                                .clicked()
+                                            {
+                                                audio_settings.muted = !audio_settings.muted;
+                                                audio.set_settings(audio_settings);
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    ctrl_snap.window_atlas_supported
+                                                        && !atlas_state.loading,
+                                                    egui::Button::new(if atlas_state.loading {
+                                                        "刷新中…"
+                                                    } else {
+                                                        "刷新列表"
+                                                    }),
+                                                )
+                                                .clicked()
+                                            {
+                                                atlas.request_window_list();
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                                if let Some(err) = atlas_state.last_error.as_deref() {
+                                    ui.label(egui::RichText::new(err).small().color(RED));
+                                } else if !ctrl_snap.window_atlas_supported {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "正在等待能力协商，或对端不支持应用窗口模式（需要 Windows 版 OpenUUYC）",
+                                        )
+                                        .small()
+                                        .color(MUTED),
+                                    );
+                                }
+                                if atlas_state.windows.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            if atlas_state.loading
+                                                || !ctrl_snap.window_atlas_supported
+                                            {
+                                                "正在读取远端窗口列表…"
+                                            } else {
+                                                "暂无可拉出的桌面窗口"
+                                            },
+                                        )
+                                        .small()
+                                        .color(MUTED),
+                                    );
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("app-windows-popup-list", &id))
+                                        .max_height(260.0)
+                                        .show(ui, |ui| {
+                                            for entry in &atlas_state.windows {
+                                                let mut active =
+                                                    shared_ids.contains(&entry.window_id);
+                                                let label = if entry.title.is_empty() {
+                                                    entry.app_name.clone()
+                                                } else {
+                                                    format!(
+                                                        "{} · {}",
+                                                        entry.title, entry.app_name
+                                                    )
+                                                };
+                                                if app_window_switch_row(ui, &label, &mut active)
+                                                    .changed()
+                                                {
+                                                    if active {
+                                                        atlas.add_window(entry.window_id);
+                                                    } else {
+                                                        atlas.remove_window(entry.window_id);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                }
+                            }
+                            Some(_) => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("应用窗口")
+                                            .size(theme::SECTION)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if crate::ui::controls::close_button(
+                                                ui,
+                                                "收起面板",
+                                                crate::ui::controls::COMPACT_HEIGHT,
+                                            )
+                                            .clicked()
+                                            {
+                                                ui.close();
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(16.0));
+                                    ui.label("正在连接应用窗口…");
+                                });
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("应用窗口")
+                                            .size(theme::SECTION)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if crate::ui::controls::close_button(
+                                                ui,
+                                                "收起面板",
+                                                crate::ui::controls::COMPACT_HEIGHT,
+                                            )
+                                            .clicked()
+                                            {
+                                                ui.close();
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new("尚未连接应用窗口")
+                                        .small()
+                                        .color(MUTED),
+                                );
+                                if ui.button("立即连接").clicked() {
+                                    app_windows_start = true;
+                                }
+                            }
+                        }
+                    });
             }
             let left = card.left() + 12.0;
             let middle = card.center().x;
@@ -1313,9 +1641,18 @@ impl DeviceCenterApp {
         if fuse_mount {
             self.mount_file_transfer_fuse(id.clone());
         }
-        if connect || audio_only {
+        if app_windows_disconnect {
+            self.disconnect_app_windows(&id);
+        }
+        if app_windows_retry {
+            self.disconnect_app_windows(&id);
+            self.start_app_windows_with_takeover(device.clone(), None);
+        } else if app_windows_start {
+            self.start_app_windows_with_takeover(device.clone(), None);
+        }
+        if connect || launch_mode.is_some() {
             self.selected_device_id = Some(id);
-            self.start_viewer_mode(audio_only);
+            self.start_viewer_mode(launch_mode.unwrap_or(LaunchMode::Desktop));
         }
         if commit_tags {
             self.flush_tag_draft();

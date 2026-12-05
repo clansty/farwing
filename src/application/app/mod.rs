@@ -191,6 +191,43 @@ impl StartupStage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaunchMode {
+    Desktop,
+    AudioOnly,
+    AppWindows,
+}
+
+impl LaunchMode {
+    fn from_flags(audio_only: bool) -> Self {
+        if audio_only {
+            Self::AudioOnly
+        } else {
+            Self::Desktop
+        }
+    }
+
+    fn apply_options(self, base: ConnectionMediaOptions) -> ConnectionMediaOptions {
+        match self {
+            Self::Desktop => ConnectionMediaOptions {
+                audio_only: false,
+                window_atlas_only: false,
+                ..base
+            },
+            Self::AudioOnly => ConnectionMediaOptions {
+                audio_only: true,
+                window_atlas_only: false,
+                ..base
+            },
+            Self::AppWindows => ConnectionMediaOptions {
+                audio_only: false,
+                window_atlas_only: true,
+                ..base
+            },
+        }
+    }
+}
+
 struct DeviceCenterApp {
     brand_texture: egui::TextureHandle,
     updates: updates::UpdateCheck,
@@ -240,8 +277,8 @@ struct DeviceCenterApp {
     exit_pending: bool,
     exit_ready: bool,
     logout_confirmation: bool,
-    takeover_confirmation: Option<(u64, DeviceInfo, bool)>,
-    takeover_waiting: std::collections::VecDeque<(u64, DeviceInfo, bool)>,
+    takeover_confirmation: Option<(u64, DeviceInfo, LaunchMode)>,
+    takeover_waiting: std::collections::VecDeque<(u64, DeviceInfo, LaunchMode)>,
     logout_pending: bool,
     logout_sent: bool,
     login_generation: u64,
@@ -802,8 +839,11 @@ impl DeviceCenterApp {
                     audio_only,
                 )) => {
                     if !self.logout_pending && !self.exit_requested {
-                        self.takeover_waiting
-                            .push_back((generation, *device, audio_only));
+                        self.takeover_waiting.push_back((
+                            generation,
+                            *device,
+                            LaunchMode::from_flags(audio_only),
+                        ));
                     }
                     StatusMessage::info("等待确认接管")
                 }
@@ -1093,9 +1133,9 @@ impl DeviceCenterApp {
     }
 
     fn start_viewer(&mut self) {
-        self.start_viewer_mode(false);
+        self.start_viewer_mode(LaunchMode::Desktop);
     }
-    fn start_viewer_mode(&mut self, audio_only: bool) {
+    fn start_viewer_mode(&mut self, mode: LaunchMode) {
         if self.logout_pending || self.mutation_pending {
             return;
         }
@@ -1103,6 +1143,10 @@ impl DeviceCenterApp {
             self.status = StatusMessage::warning("请先选择设备");
             return;
         };
+        if mode == LaunchMode::AppWindows {
+            self.start_app_windows_with_takeover(device, None);
+            return;
+        }
         if !self.is_viewing_target(&device.device_id) {
             self.status = StatusMessage::warning("此设备仅用于账号管理，不能观看");
             return;
@@ -1113,14 +1157,16 @@ impl DeviceCenterApp {
         }
         if let Some(session) = self.viewer_for_device(&device.device_id) {
             if !session.closing {
-                session.handle.request_audio_only(audio_only);
+                session
+                    .handle
+                    .request_audio_only(mode != LaunchMode::Desktop);
                 session.handle.focus();
             }
             return;
         }
 
         if self.needs_takeover(&device) {
-            self.takeover_confirmation = Some((self.login_generation, device, audio_only));
+            self.takeover_confirmation = Some((self.login_generation, device, mode));
             return;
         }
         self.spawn_viewer_with_takeover(
@@ -1128,8 +1174,65 @@ impl DeviceCenterApp {
             Some(device.device_id.clone()),
             None,
             None,
-            audio_only,
+            mode,
         );
+    }
+
+    fn start_app_windows_with_takeover(
+        &mut self,
+        device: DeviceInfo,
+        takeover: Option<crate::session::controller::takeover::Approval>,
+    ) {
+        if self.logout_pending || self.mutation_pending {
+            return;
+        }
+        if !self.is_viewing_target(&device.device_id) {
+            self.status = StatusMessage::warning("此设备仅用于账号管理，不能观看");
+            return;
+        }
+        if let Err(message) = self.connection_issue(&device) {
+            self.status = StatusMessage::warning(message);
+            return;
+        }
+        let controller_id = self
+            .devices
+            .as_ref()
+            .map(|list| list.current_device.device_id.as_str())
+            .unwrap_or("");
+        if !controller_id.is_empty()
+            && crate::features::window_atlas::service::is_active(controller_id, &device.device_id)
+        {
+            return;
+        }
+        if takeover.is_none() && self.needs_takeover(&device) {
+            self.takeover_confirmation =
+                Some((self.login_generation, device, LaunchMode::AppWindows));
+            return;
+        }
+        if self
+            .worker
+            .commands
+            .send(GuiCommand::AppWindows {
+                generation: self.login_generation,
+                device,
+                options: self.media,
+                takeover,
+            })
+            .is_err()
+        {
+            self.status = StatusMessage::error("设备后台服务已停止");
+        }
+    }
+
+    fn disconnect_app_windows(&mut self, id: &str) {
+        if let Some(controller) = self
+            .devices
+            .as_ref()
+            .map(|list| list.current_device.device_id.as_str())
+            .filter(|cid| !cid.is_empty())
+        {
+            crate::features::window_atlas::service::disconnect(controller, id);
+        }
     }
 
     fn viewer_action_issue(&self, device: &DeviceInfo) -> Option<String> {
@@ -1184,7 +1287,7 @@ impl DeviceCenterApp {
         device_id: Option<String>,
         assist_request: Option<crate::account::assist::AssistRequest>,
     ) {
-        self.spawn_viewer_with_takeover(alias, device_id, assist_request, None, false);
+        self.spawn_viewer_with_takeover(alias, device_id, assist_request, None, LaunchMode::Desktop);
     }
 
     fn spawn_viewer_with_takeover(
@@ -1193,7 +1296,7 @@ impl DeviceCenterApp {
         device_id: Option<String>,
         assist_request: Option<crate::account::assist::AssistRequest>,
         takeover: Option<crate::session::controller::takeover::Approval>,
-        audio_only: bool,
+        mode: LaunchMode,
     ) {
         let Some(key) = viewing::Key::new(device_id.as_deref(), assist_request.as_ref()) else {
             return;
@@ -1205,7 +1308,9 @@ impl DeviceCenterApp {
                     .is_some_and(|id| s.device_id.as_ref() == Some(id))
         }) {
             if !session.closing {
-                session.handle.request_audio_only(audio_only);
+                session
+                    .handle
+                    .request_audio_only(mode != LaunchMode::Desktop);
                 session.handle.focus();
             }
             return;
@@ -1233,10 +1338,7 @@ impl DeviceCenterApp {
                 alias,
                 device_id,
                 assist: assist_request,
-                options: ConnectionMediaOptions {
-                    audio_only,
-                    ..self.media
-                },
+                options: mode.apply_options(self.media),
                 viewer_window_mode: self.viewer_window_mode,
                 background,
                 takeover,
@@ -1281,6 +1383,7 @@ impl DeviceCenterApp {
     }
     fn stop_device_viewers(&mut self, id: &str) {
         self.viewers.stop_device(id);
+        self.disconnect_app_windows(id);
     }
     fn stop_viewer(&mut self) {
         self.viewers.stop_all();

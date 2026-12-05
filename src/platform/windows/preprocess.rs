@@ -224,4 +224,40 @@ impl Converter {
             Ok(output.0.clone())
         }
     }
+
+    /// 将 SRV 纹理通过 GPU 渲染管线直接绘制到目标 RTV 的指定槽位区域，避免 CPU 缩放与拷贝。
+    pub(crate) fn blit_to_slot(
+        &self,
+        context: &ID3D11DeviceContext,
+        srv: &ID3D11ShaderResourceView,
+        target_rtv: &ID3D11RenderTargetView,
+        dst_x: u32,
+        dst_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        unsafe {
+            let values: [f32; 12] = [0.0, 0.0, 1.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            context.UpdateSubresource(&self.params, 0, None, values.as_ptr().cast(), 0, 0);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.IASetInputLayout(None);
+            context.VSSetShader(&self.vertex, None);
+            context.PSSetShader(&self.pixel, None);
+            context.PSSetShaderResources(0, Some(&[Some(srv.clone()), None]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: dst_x as f32,
+                TopLeftY: dst_y as f32,
+                Width: dst_w.max(1) as f32,
+                Height: dst_h.max(1) as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.OMSetRenderTargets(Some(&[Some(target_rtv.clone())]), None);
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None, None]));
+            context.OMSetRenderTargets(None, None);
+        }
+    }
 }

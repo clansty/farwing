@@ -324,6 +324,7 @@ pub struct StreamControlSnapshot {
     pub topology_support: DisplayTopologySupport,
     pub display_settings_supported: bool,
     pub dpi_settings_supported: bool,
+    pub window_atlas_supported: bool,
     pub display_changes: std::collections::BTreeMap<i32, DisplayChangeStatus>,
 
     pub protocol: StreamControlProtocol,
@@ -354,6 +355,7 @@ pub struct StreamControlHandle {
     drag_drop: crate::features::drag_drop::controller::Controller,
     files: Arc<crate::features::file_transfer::Transport>,
     diagnostics: crate::diagnostics::remote::Controller,
+    window_atlas: crate::features::window_atlas::client::AtlasClient,
     mouse: crate::features::remote_input::RemoteInput,
     cursor: crate::features::remote_cursor::RemoteCursorState,
     audio: crate::media::audio::AudioPlayback,
@@ -635,6 +637,7 @@ impl StreamControlHandle {
                 drag_drop: Default::default(),
                 files: Arc::new(crate::features::file_transfer::Transport::default()),
                 diagnostics: Default::default(),
+                window_atlas: Default::default(),
                 mouse,
                 cursor,
                 audio,
@@ -689,6 +692,10 @@ impl StreamControlHandle {
 
     pub(crate) fn diagnostics(&self) -> &crate::diagnostics::remote::Controller {
         &self.diagnostics
+    }
+
+    pub(crate) fn window_atlas(&self) -> &crate::features::window_atlas::client::AtlasClient {
+        &self.window_atlas
     }
 
     pub fn snapshot(&self) -> StreamControlSnapshot {
@@ -749,6 +756,10 @@ impl StreamControlHandle {
             display_settings_supported: display_settings::supported(&state),
             dpi_settings_supported: display_settings::supported(&state)
                 && state.peer_capture_setting >= 5,
+            window_atlas_supported: state
+                .capability
+                .as_ref()
+                .is_some_and(|cap| cap.openuuyc_window_atlas),
             display_changes: state.display_changes.status.clone(),
             topology: state.topology.status.clone(),
             topology_support: display_topology::support(&state),

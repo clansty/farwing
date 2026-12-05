@@ -118,6 +118,7 @@ pub(crate) async fn shutdown() {
     crate::diagnostics::remote::service::shutdown_all().await;
     crate::features::terminal::relay::shutdown_all().await;
     crate::features::terminal::service::shutdown_all().await;
+    crate::features::window_atlas::service::shutdown_all().await;
     super::shared::shutdown_all().await;
 }
 pub(crate) fn start(

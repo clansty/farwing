@@ -311,6 +311,17 @@ impl ControllerConnection {
             .as_ref()
             .filter(|room| room.international_connect)
             .map(|_| client.membership.cross_border_room());
+        let initial_audio = if profile.window_atlas_only {
+            crate::media::audio::AudioSettings {
+                volume: 100,
+                muted: false,
+            }
+        } else {
+            crate::media::audio::AudioSettings {
+                volume: 0,
+                muted: true,
+            }
+        };
         let connection = Self::establish(
             room,
             &key,
@@ -322,10 +333,7 @@ impl ControllerConnection {
             crate::session::negotiation::ControlConnectType::Normal,
             options.transport,
             None,
-            crate::media::audio::AudioSettings {
-                volume: 0,
-                muted: true,
-            },
+            initial_audio,
             None,
             cancel,
             purpose,
@@ -358,7 +366,7 @@ impl ControllerConnection {
         })
     }
     pub(crate) async fn activate_viewing(&self) -> Result<()> {
-        if self.profile.audio_only {
+        if self.profile.audio_only || self.profile.window_atlas_only {
             return self.start_listening().await;
         }
         self.wait_port_mapping_ready().await?;
@@ -382,6 +390,48 @@ impl ControllerConnection {
         handle.audio().start()?;
         self.performance_monitor().set_decoder("仅音频");
         Ok(())
+    }
+    /// 建立或复用以纯应用窗口模式运行的连接；不占用独占桌面观看租约。
+    pub(crate) async fn connect_window_atlas(
+        client: &AuthenticatedClient,
+        device: &crate::account::api::DeviceInfo,
+        policy: crate::account::feature_ability::FeaturePolicy,
+        mut options: ConnectionMediaOptions,
+        cancel: &CancellationToken,
+        takeover: Option<takeover::Approval>,
+    ) -> Result<Self> {
+        options.window_atlas_only = true;
+        options.audio_only = false;
+        Self::connect_business(
+            client,
+            device,
+            policy,
+            options,
+            cancel,
+            takeover,
+            crate::session::negotiation::ControlPurpose::Audio,
+            false,
+        )
+        .await
+    }
+    /// 等待控制通道就绪并在未复用桌面观看流时启动独立音频与暂停桌面视频。
+    pub(crate) async fn prepare_window_atlas(&self) -> Result<()> {
+        let handle = self.stream_control_handle();
+        handle.wait_media_control().await?;
+        // 若共享池里已有桌面观看会话在播视频，不要暂停主桌面视频流。
+        if !self.forwarder.session.activity().viewing {
+            self.peer.pause_video();
+            handle.set_video_enabled(false).await?;
+            self.forwarder.start_audio();
+            handle.audio().start()?;
+            self.performance_monitor().set_decoder("应用窗口");
+        }
+        Ok(())
+    }
+    pub(crate) fn end_waiter(
+        &self,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static + use<> {
+        self.forwarder.session.end_waiter()
     }
     /// 这条连接的 peer 是否还连着（用于自测：另一路会话关掉后本路是否还在）。
     pub(crate) fn alive(&self) -> bool {
@@ -662,11 +712,9 @@ impl ControllerConnection {
         let mut connection = Self::from_shared(
             session,
             profile,
-            matches!(
-                purpose,
-                crate::session::negotiation::ControlPurpose::Viewing
-                    | crate::session::negotiation::ControlPurpose::Audio
-            ),
+            matches!(purpose, crate::session::negotiation::ControlPurpose::Viewing)
+                || (matches!(purpose, crate::session::negotiation::ControlPurpose::Audio)
+                    && !profile.window_atlas_only),
         )?;
         connection.room = Some(room_handle);
         connection.ice_id = Some(attached.ice_id);
@@ -864,6 +912,7 @@ impl ControllerConnection {
             }
         }
         let result = if Arc::strong_count(&self.forwarder.session) == 1 {
+            self.stream_control_handle().audio().suspend();
             self.forwarder.session.request_close();
             self.forwarder.session.ended().await
         } else {

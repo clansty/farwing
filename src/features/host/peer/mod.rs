@@ -763,6 +763,16 @@ impl Peer {
         let diagnostics_lease = handle.clone();
         let diagnostics_connected = connected.clone();
         connection.on_data_channel(Box::new(move |channel| {
+            if channel.label() == crate::protocol::window_atlas::DATA_CHANNEL_LABEL {
+                channel_kcp.bind_stream(channel.id(), false);
+                #[cfg(windows)]
+                crate::features::window_atlas::host::bind(
+                    channel,
+                    channel_screens.clone(),
+                    channel_cancel.clone(),
+                );
+                return Box::pin(async {});
+            }
             if diagnostics_extension && channel.label() == crate::diagnostics::remote::CHANNEL {
                 channel_kcp.bind_stream(channel.id(), false);
                 let token = crate::diagnostics::remote::bind_host(

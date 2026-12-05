@@ -388,6 +388,7 @@ enum Backend {
     Dxgi(Duplication),
     Gdi(super::gdi::Capture),
     Remote(Box<super::capture_service::Client>),
+    WindowAtlas(Box<super::window_atlas::AtlasCapturer>),
 }
 pub(crate) struct Desktop {
     pub device: ID3D11Device,
@@ -421,6 +422,29 @@ impl Desktop {
     }
 
     pub fn open_selected(selected: &Screen) -> Result<Self> {
+        if selected.device_name == crate::protocol::window_atlas::ATLAS_DEVICE_NAME {
+            ensure!(
+                !super::host_service::resident::is_owner(),
+                "后台系统服务模式不支持单应用窗口采集"
+            );
+            let power = power::Request::capture()?;
+            let atlas = super::window_atlas::AtlasCapturer::open(selected)?;
+            return Ok(Self {
+                device: atlas.device.clone(),
+                screen: atlas.screen.clone(),
+                generation: atlas.generation,
+                available: true,
+                backend: Backend::WindowAtlas(Box::new(atlas)),
+                recovery: recovery::Recovery::new(false, std::time::Instant::now()),
+                recovery_probe: None,
+                refreshed: std::time::Instant::now(),
+                inventory: None,
+                sampler: Default::default(),
+                cursor: None,
+                _power: Some(power),
+                _gpu_scheduling: Some(super::gpu_scheduling::Lease::new()),
+            });
+        }
         if super::host_service::resident::is_owner() {
             let local = session::Session::new(selected)?;
             return Ok(Self {
@@ -480,6 +504,7 @@ impl Desktop {
             Backend::Session(s) => s.current().device.clone(),
             Backend::Dxgi(d) => d.device.clone(),
             Backend::Gdi(g) => g.device.clone(),
+            Backend::WindowAtlas(a) => a.device.clone(),
             Backend::Remote(_) => unreachable!(),
         };
         let recovery = recovery::Recovery::new(
@@ -508,13 +533,14 @@ impl Desktop {
             Backend::Dxgi(_) => "DXGI",
             Backend::Gdi(_) => "GDI",
             Backend::Remote(r) => r.backend_name(),
+            Backend::WindowAtlas(_) => "WindowAtlas",
         }
     }
     pub fn hdr_available(&self) -> bool {
         match &self.backend {
             Backend::Session(s) => s.hdr,
             Backend::Dxgi(d) => d.source_hdr.is_some(),
-            Backend::Gdi(_) => false,
+            Backend::Gdi(_) | Backend::WindowAtlas(_) => false,
             Backend::Remote(r) => r.hdr,
         }
     }
@@ -525,6 +551,7 @@ impl Desktop {
             Backend::Dxgi(d) => d.device.clone(),
             Backend::Gdi(g) => g.device.clone(),
             Backend::Remote(r) => r.device.clone(),
+            Backend::WindowAtlas(a) => a.device.clone(),
         };
         self.backend = backend;
         self.generation = self.generation.wrapping_add(1);
@@ -545,6 +572,15 @@ impl Desktop {
         hdr: bool,
         maximum: (u32, u32),
     ) -> Result<Option<Frame>> {
+        if let Backend::WindowAtlas(atlas) = &mut self.backend {
+            let frame = atlas.next(timeout, quality, hdr, maximum)?;
+            self.device = atlas.device.clone();
+            self.screen = atlas.screen.clone();
+            self.generation = atlas.generation;
+            self.available = true;
+            self.cursor = None;
+            return Ok(frame);
+        }
         if let Backend::Session(local) = &mut self.backend {
             let frame = local.next(timeout, quality, cursor, hdr, maximum)?;
             self.device = local.device.clone();
@@ -620,7 +656,7 @@ impl Desktop {
         let frame = match &mut self.backend {
             Backend::Dxgi(d) => d.next(timeout, quality, cursor, hdr, maximum),
             Backend::Gdi(g) => g.next(request, cursor).map(Some),
-            Backend::Remote(_) | Backend::Session(_) => unreachable!(),
+            Backend::Remote(_) | Backend::Session(_) | Backend::WindowAtlas(_) => unreachable!(),
         };
         match frame {
             Ok(frame) => {

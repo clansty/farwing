@@ -72,6 +72,8 @@ fn resolve(
     });
     let mapping = controller
         .and_then(|id| crate::features::port_mapping::service::status(id, &device.device_id));
+    let app_windows = controller
+        .and_then(|id| crate::features::window_atlas::service::snapshot(id, &device.device_id));
     let forwarding =
         mapping.as_ref().is_some_and(|s| s.enabled && s.connected) && activity.is_some();
     let state = if power_pending {
@@ -91,9 +93,18 @@ fn resolve(
         State::Viewing
     } else if forwarding {
         State::Forwarding
-    } else if activity.is_some() || terminal {
+    } else if activity.is_some()
+        || terminal
+        || app_windows
+            .as_ref()
+            .is_some_and(|s| s.phase == crate::features::window_atlas::service::Phase::Ready)
+    {
         State::Connected
-    } else if mapping.as_ref().is_some_and(|s| s.enabled && s.busy) {
+    } else if mapping.as_ref().is_some_and(|s| s.enabled && s.busy)
+        || app_windows
+            .as_ref()
+            .is_some_and(|s| s.phase == crate::features::window_atlas::service::Phase::Connecting)
+    {
         State::Connecting
     } else if device.status == "DISCONNECTED" {
         State::Offline

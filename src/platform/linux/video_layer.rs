@@ -673,3 +673,436 @@ mod tests {
         assert!(same(sampled_corners(180)[0], (1.0, 1.0)));
     }
 }
+
+enum SharedAtlasViews {
+    Rgba {
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+    },
+    Nv12 {
+        luma: wgpu::Texture,
+        luma_view: wgpu::TextureView,
+        chroma: wgpu::Texture,
+        chroma_view: wgpu::TextureView,
+    },
+}
+
+struct SharedAtlasFrame {
+    views: SharedAtlasViews,
+    width: u32,
+    height: u32,
+    source: [f32; 4],
+    transform: [[f32; 4]; 3],
+    imported: bool,
+    _dmabuf: Option<crate::platform::decoder::DmaBufFrame>,
+}
+
+/// 跨窗口共享的单图集 GPU 纹理，按帧代次去重上传或单次导入 `DmaBufFrame`。
+pub(crate) struct SharedAtlasTexture {
+    sampler: wgpu::Sampler,
+    uploaded_generation: u64,
+    texture_generation: u64,
+    frame: Option<SharedAtlasFrame>,
+}
+
+impl SharedAtlasTexture {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("openuuyc-atlas"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            sampler,
+            uploaded_generation: 0,
+            texture_generation: 0,
+            frame: None,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.frame = None;
+        self.uploaded_generation = 0;
+        self.texture_generation = self.texture_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn frame_size(&self) -> Option<(u32, u32)> {
+        self.frame.as_ref().map(|f| (f.width, f.height))
+    }
+
+    pub(crate) fn sync_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        generation: u64,
+        hub_frame: &crate::features::window_atlas::client::AtlasHubFrame,
+    ) -> Result<()> {
+        if generation == self.uploaded_generation && self.frame.is_some() {
+            return Ok(());
+        }
+        let surface = {
+            let mut guard = hub_frame
+                .surface
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        let Some(surface) = surface else {
+            return Ok(());
+        };
+        let transform = hub_frame.color.transform(8);
+        match surface {
+            crate::media::decoder::RenderSurface::CpuRgba8(pixels) => {
+                let bytes = bytemuck::cast_slice::<crate::media::decoder::Rgba8, u8>(&pixels);
+                let reuse = matches!(
+                    &self.frame,
+                    Some(f) if matches!(f.views, SharedAtlasViews::Rgba { .. })
+                        && !f.imported
+                        && f.width == hub_frame.width
+                        && f.height == hub_frame.height
+                );
+                if !reuse {
+                    let texture = plane(
+                        device,
+                        hub_frame.width,
+                        hub_frame.height,
+                        wgpu::TextureFormat::Rgba8Unorm,
+                    );
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.texture_generation = self.texture_generation.wrapping_add(1);
+                    self.frame = Some(SharedAtlasFrame {
+                        views: SharedAtlasViews::Rgba { texture, view },
+                        width: hub_frame.width,
+                        height: hub_frame.height,
+                        source: FULL_SOURCE,
+                        transform,
+                        imported: false,
+                        _dmabuf: None,
+                    });
+                }
+                let f = self.frame.as_mut().unwrap();
+                f.transform = transform;
+                if let SharedAtlasViews::Rgba { texture, .. } = &f.views {
+                    write_plane(queue, texture, hub_frame.width, hub_frame.height, 4, bytes);
+                }
+            }
+            crate::media::decoder::RenderSurface::CpuNv12 { data, color } => {
+                let transform = color.transform(8);
+                let chroma_w = hub_frame.width.div_ceil(2);
+                let chroma_h = hub_frame.height.div_ceil(2);
+                let luma_bytes = hub_frame.width as usize * hub_frame.height as usize;
+                let reuse = matches!(
+                    &self.frame,
+                    Some(f) if matches!(f.views, SharedAtlasViews::Nv12 { .. })
+                        && !f.imported
+                        && f.width == hub_frame.width
+                        && f.height == hub_frame.height
+                );
+                if !reuse {
+                    let luma = plane(
+                        device,
+                        hub_frame.width,
+                        hub_frame.height,
+                        wgpu::TextureFormat::R8Unorm,
+                    );
+                    let chroma = plane(device, chroma_w, chroma_h, wgpu::TextureFormat::Rg8Unorm);
+                    let luma_view = luma.create_view(&wgpu::TextureViewDescriptor::default());
+                    let chroma_view = chroma.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.texture_generation = self.texture_generation.wrapping_add(1);
+                    self.frame = Some(SharedAtlasFrame {
+                        views: SharedAtlasViews::Nv12 {
+                            luma,
+                            luma_view,
+                            chroma,
+                            chroma_view,
+                        },
+                        width: hub_frame.width,
+                        height: hub_frame.height,
+                        source: FULL_SOURCE,
+                        transform,
+                        imported: false,
+                        _dmabuf: None,
+                    });
+                }
+                let f = self.frame.as_mut().unwrap();
+                f.transform = transform;
+                if let SharedAtlasViews::Nv12 { luma, chroma, .. } = &f.views {
+                    write_plane(
+                        queue,
+                        luma,
+                        hub_frame.width,
+                        hub_frame.height,
+                        1,
+                        &data[..luma_bytes],
+                    );
+                    write_plane(queue, chroma, chroma_w, chroma_h, 2, &data[luma_bytes..]);
+                }
+            }
+            crate::media::decoder::RenderSurface::DmaBuf {
+                mut frame,
+                color,
+            } => {
+                let Some(dmabuf) = frame.take() else {
+                    return Ok(());
+                };
+                let transform = color.transform(8);
+                let coded = (dmabuf.planes[0].width, dmabuf.planes[0].height);
+                anyhow::ensure!(
+                    dmabuf.width > 0 && dmabuf.height > 0 && coded.0 > 0 && coded.1 > 0,
+                    "零拷贝图集帧尺寸不合法"
+                );
+                let import_plane = |index: usize, format: wgpu::TextureFormat| -> Result<wgpu::Texture> {
+                    let p = &dmabuf.planes[index];
+                    let size = wgpu::Extent3d {
+                        width: p.width,
+                        height: p.height,
+                        depth_or_array_layers: 1,
+                    };
+                    let descriptor = wgpu::hal::TextureDescriptor {
+                        label: Some("openuuyc-atlas-dmabuf"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUses::RESOURCE,
+                        memory_flags: wgpu::hal::MemoryFlags::empty(),
+                        view_formats: Vec::new(),
+                    };
+                    let handle = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }
+                        .context("导入 dma-buf 需要 Vulkan 设备")?;
+                    let imported = unsafe {
+                        handle.texture_from_dmabuf_fd(
+                            p.fd.try_clone().context("复制 dma-buf 描述符失败")?,
+                            &descriptor,
+                            p.modifier,
+                            p.pitch,
+                            p.offset,
+                        )
+                    }
+                    .map_err(|error| anyhow::anyhow!("导入 dma-buf 失败：{error:?}"))?;
+                    Ok(unsafe {
+                        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                            imported,
+                            &wgpu::TextureDescriptor {
+                                label: Some("openuuyc-atlas-dmabuf"),
+                                size,
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format,
+                                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                                view_formats: &[],
+                            },
+                            wgpu::TextureUses::RESOURCE,
+                        )
+                    })
+                };
+                let luma = import_plane(0, wgpu::TextureFormat::R8Unorm)?;
+                let chroma = import_plane(1, wgpu::TextureFormat::Rg8Unorm)?;
+                let luma_view = luma.create_view(&wgpu::TextureViewDescriptor::default());
+                let chroma_view = chroma.create_view(&wgpu::TextureViewDescriptor::default());
+                let source = [
+                    dmabuf.origin.0 as f32 / coded.0 as f32,
+                    dmabuf.origin.1 as f32 / coded.1 as f32,
+                    dmabuf.width as f32 / coded.0 as f32,
+                    dmabuf.height as f32 / coded.1 as f32,
+                ];
+                self.texture_generation = self.texture_generation.wrapping_add(1);
+                self.frame = Some(SharedAtlasFrame {
+                    views: SharedAtlasViews::Nv12 {
+                        luma,
+                        luma_view,
+                        chroma,
+                        chroma_view,
+                    },
+                    width: dmabuf.width,
+                    height: dmabuf.height,
+                    source,
+                    transform,
+                    imported: true,
+                    _dmabuf: Some(dmabuf),
+                });
+            }
+            #[cfg(windows)]
+            crate::media::decoder::RenderSurface::D3D11(_) => {
+                anyhow::bail!("Linux wgpu 渲染器不支持 D3D11 表面");
+            }
+        }
+        self.uploaded_generation = generation;
+        Ok(())
+    }
+}
+
+/// 每个代理窗口持有的轻量裁剪绘制器，绑定到共享图集纹理。
+pub(crate) struct AtlasWindowRenderer {
+    rgba: Program,
+    nv12: Program,
+    main_uniform: wgpu::Buffer,
+    overlay_uniform: wgpu::Buffer,
+    cached_gen: u64,
+    cached_main_bg: Option<(bool, wgpu::BindGroup)>,
+    cached_overlay_bg: Option<(bool, wgpu::BindGroup)>,
+}
+
+impl AtlasWindowRenderer {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("openuuyc-atlas"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(SHADER)),
+        });
+        let rgba = Program::new(device, &module, format, "fs_rgba", 1);
+        let nv12 = Program::new(device, &module, format, "fs_nv12", 2);
+        let init_uniform = |label| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::bytes_of(&Uniform {
+                    offset: [0.0, 0.0],
+                    extent: [1.0, 1.0],
+                    rotation: [1.0, 0.0, 0.0, 1.0],
+                    source: FULL_SOURCE,
+                    transform: [[0.0; 4]; 3],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+        Self {
+            rgba,
+            nv12,
+            main_uniform: init_uniform("openuuyc-atlas-main"),
+            overlay_uniform: init_uniform("openuuyc-atlas-overlay"),
+            cached_gen: 0,
+            cached_main_bg: None,
+            cached_overlay_bg: None,
+        }
+    }
+
+    fn build_bind_group(
+        &self,
+        device: &wgpu::Device,
+        shared: &SharedAtlasTexture,
+        frame: &SharedAtlasFrame,
+        uniform: &wgpu::Buffer,
+    ) -> (bool, wgpu::BindGroup) {
+        match &frame.views {
+            SharedAtlasViews::Rgba { view, .. } => (
+                false,
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("openuuyc-atlas-rgba"),
+                    layout: &self.rgba.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&shared.sampler),
+                        },
+                    ],
+                }),
+            ),
+            SharedAtlasViews::Nv12 {
+                luma_view,
+                chroma_view,
+                ..
+            } => (
+                true,
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("openuuyc-atlas-nv12"),
+                    layout: &self.nv12.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(luma_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&shared.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(chroma_view),
+                        },
+                    ],
+                }),
+            ),
+        }
+    }
+
+    /// 按归一化 `slot_uv = [x, y, w, h]`（相对逻辑图集）复合裁剪并绘制主窗口与可选 Wayland 浮层。
+    pub(crate) fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'static>,
+        shared: &SharedAtlasTexture,
+        target: (u32, u32),
+        main_placement: VideoPlacement,
+        main_uv: [f32; 4],
+        overlay: Option<(VideoPlacement, [f32; 4])>,
+    ) {
+        let Some(frame) = shared.frame.as_ref() else {
+            return;
+        };
+        if target.0 == 0 || target.1 == 0 {
+            return;
+        }
+        if self.cached_gen != shared.texture_generation || self.cached_main_bg.is_none() {
+            self.cached_main_bg = Some(self.build_bind_group(device, shared, frame, &self.main_uniform));
+            self.cached_overlay_bg = Some(self.build_bind_group(device, shared, frame, &self.overlay_uniform));
+            self.cached_gen = shared.texture_generation;
+        }
+
+        let draw_one = |uniform: &wgpu::Buffer,
+                        bg: &(bool, wgpu::BindGroup),
+                        placement: VideoPlacement,
+                        slot_uv: [f32; 4],
+                        pass: &mut wgpu::RenderPass<'static>| {
+            let width = target.0 as f32;
+            let height = target.1 as f32;
+            let center_x = (placement.x + placement.width / 2.0) / width * 2.0 - 1.0;
+            let center_y = 1.0 - (placement.y + placement.height / 2.0) / height * 2.0;
+            // 把可见区基准 source（含 dma-buf coded 裁剪）与图集内槽位矩形复合。
+            let source = [
+                frame.source[0] + slot_uv[0] * frame.source[2],
+                frame.source[1] + slot_uv[1] * frame.source[3],
+                slot_uv[2] * frame.source[2],
+                slot_uv[3] * frame.source[3],
+            ];
+            queue.write_buffer(
+                uniform,
+                0,
+                bytemuck::bytes_of(&Uniform {
+                    offset: [center_x, center_y],
+                    extent: [placement.width / width, placement.height / height],
+                    rotation: uv_rotation(placement.rotation),
+                    source,
+                    transform: frame.transform,
+                }),
+            );
+            let program = if bg.0 { &self.nv12 } else { &self.rgba };
+            pass.set_pipeline(&program.pipeline);
+            pass.set_bind_group(0, &bg.1, &[]);
+            pass.draw(0..4, 0..1);
+        };
+
+        if let Some(bg) = self.cached_main_bg.as_ref() {
+            draw_one(&self.main_uniform, bg, main_placement, main_uv, pass);
+        }
+        if let Some((ov_placement, ov_uv)) = overlay
+            && let Some(bg) = self.cached_overlay_bg.as_ref()
+        {
+            draw_one(&self.overlay_uniform, bg, ov_placement, ov_uv, pass);
+        }
+    }
+}

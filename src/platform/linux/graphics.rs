@@ -10,7 +10,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 /// Where the video layer lands in the window, which the player decides.
-pub(crate) use super::video_layer::VideoPlacement;
+pub(crate) use super::video_layer::{AtlasWindowRenderer, SharedAtlasTexture, VideoPlacement};
 use crate::ui::gfx::nonzero_size;
 
 /// What a render call did with the window, as the D3D11 presenter reports
@@ -70,6 +70,21 @@ pub(crate) struct Graphics {
 impl Graphics {
     pub(crate) fn label(&self) -> &str {
         &self.label
+    }
+
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub(crate) fn create_atlas_surface(
+        &self,
+        window: &Arc<Window>,
+    ) -> Result<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)> {
+        create_surface(window, self)
     }
 }
 

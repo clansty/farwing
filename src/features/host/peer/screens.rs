@@ -534,7 +534,12 @@ impl Screens {
         registered.dedup();
         self.registered = registered;
         for (index, slot) in self.slots.iter().enumerate() {
-            if !self.registered.contains(&index) {
+            if !self.registered.contains(&index)
+                && !slot
+                    .screen
+                    .as_ref()
+                    .is_some_and(|s| s.id == crate::protocol::window_atlas::ATLAS_SCREEN_ID)
+            {
                 lock(&slot.config).sending = false;
                 slot.transport.pause();
             }
@@ -778,20 +783,25 @@ impl Screens {
             tx,
             self.reports.pointers[index].clone(),
         )?;
-        *lock(&self.reports.publications[index]) = Some(rx.clone());
-        let reports = self.reports.clone();
-        slot.observer = Some(tokio::spawn(async move {
-            loop {
-                tokio::select! { _=cancel.cancelled()=>break, result=rx.changed()=>{ if result.is_err() { break; } } }
+        let is_atlas = screen.id == crate::protocol::window_atlas::ATLAS_SCREEN_ID;
+        if !is_atlas {
+            *lock(&self.reports.publications[index]) = Some(rx.clone());
+            let reports = self.reports.clone();
+            slot.observer = Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! { _=cancel.cancelled()=>break, result=rx.changed()=>{ if result.is_err() { break; } } }
+                    reports.notify();
+                }
                 reports.notify();
-            }
-            reports.notify();
-        }));
+            }));
+        }
         slot.lease = Some(lease);
         slot.worker = Some(worker);
         slot.screen = Some(screen.clone());
-        self.reports.current.store(screen.id, Ordering::Release);
-        self.reports.notify();
+        if !is_atlas {
+            self.reports.current.store(screen.id, Ordering::Release);
+            self.reports.notify();
+        }
         Ok(())
     }
     async fn stop_at(&mut self, index: usize) {
@@ -819,10 +829,15 @@ impl Screens {
     }
     async fn stop_media(&mut self, screen: i32) -> Result<()> {
         if screen == -1 {
-            for slot in &mut self.slots {
-                slot.awaiting_source = false;
-            }
             for index in 0..self.slots.len() {
+                if self.slots[index]
+                    .screen
+                    .as_ref()
+                    .is_some_and(|s| s.id == crate::protocol::window_atlas::ATLAS_SCREEN_ID)
+                {
+                    continue;
+                }
+                self.slots[index].awaiting_source = false;
                 if self.slots[index].screen.is_some() {
                     self.slots[index].suspended = self.slots[index].screen.clone();
                 }
@@ -846,6 +861,86 @@ impl Screens {
         }
         Ok(())
     }
+    pub(crate) async fn ensure_atlas_track(&mut self, mut screen: capture::Screen) -> Result<i32> {
+        ensure!(
+            self.lease.requested() && !self.cancel.is_cancelled(),
+            "被控许可已失效"
+        );
+        // 仅音频/应用窗口模式下连接初期未初始化视频能力，这里按需完成延迟协商而不启动桌面流。
+        if self.deferred.is_some() {
+            self.prepare_video().await?;
+        }
+        // 纯应用窗口模式下没有桌面抓屏 report 触发 media_ready，延迟协商完成后立即标记媒体通道就绪。
+        self.reports.media_ready.store(true, Ordering::Release);
+        if screen.adapter == 0 {
+            screen.adapter = self
+                .handshake_source()
+                .map(|s| s.adapter)
+                .or_else(|| self.initial.as_ref().map(|s| s.adapter))
+                .unwrap_or(0);
+        }
+        let host_fps = self
+            .handshake_source()
+            .map(|s| s.fps)
+            .or_else(|| self.initial.as_ref().map(|s| s.fps))
+            .unwrap_or(60)
+            .max(60);
+        screen.fps = screen.fps.max(host_fps);
+        if let Some(index) = self.active_slot(crate::protocol::window_atlas::ATLAS_SCREEN_ID) {
+            if self.slots[index]
+                .worker
+                .as_ref()
+                .is_some_and(|w| !w.ended())
+            {
+                let mut config = lock(&self.slots[index].config);
+                config.capturing = true;
+                config.sending = true;
+                drop(config);
+                self.slots[index].pinned = true;
+                return Ok(index as i32);
+            }
+        }
+        // 从后往前挑选空闲槽位（优先 4..1），尽量不挤占主桌面轨道 0。
+        let index = (0..self.slots.len())
+            .rev()
+            .find(|&idx| self.slots[idx].screen.is_none())
+            .context("没有空闲的视频轨道可供窗口图集使用")?;
+        if !self.registered.contains(&index) {
+            self.registered.push(index);
+            self.registered.sort_unstable();
+        }
+        let mut config = self.base;
+        // 图集承接高密度文字窗口，对齐宿主机真实高刷并放开清晰度上限。
+        config.quality = 4;
+        config.auto_quality = 4;
+        config.maximum_quality = 4;
+        config.fps_limit = self.base.fps_limit.max(host_fps).max(60);
+        config.fps = config
+            .requested_fps
+            .min(config.fps_limit)
+            .min(config.maximum_fps)
+            .max(60);
+        self.start_at(index, screen, config).await?;
+        self.slots[index].pinned = true;
+        Ok(index as i32)
+    }
+
+    pub(crate) async fn stop_atlas_track(&mut self) {
+        if let Some(index) = self.active_slot(crate::protocol::window_atlas::ATLAS_SCREEN_ID) {
+            self.slots[index].awaiting_source = false;
+            self.slots[index].suspended = None;
+            self.stop_at(index).await;
+        }
+    }
+
+    pub(crate) fn request_atlas_keyframe(&self) {
+        if let Some(index) = self.active_slot(crate::protocol::window_atlas::ATLAS_SCREEN_ID)
+            && let Some(worker) = self.slots[index].worker.as_ref()
+        {
+            worker.request_keyframe();
+        }
+    }
+
     pub(super) async fn maintain(&mut self, revision: u64, inventory: Inventory) -> Result<()> {
         // A user-requested layout operation may have completed during the read.
         // Its newer catalog wins over the late periodic result.
@@ -857,10 +952,11 @@ impl Screens {
         let mut fatal = false;
         for index in 0..self.slots.len() {
             let disappeared = self.slots[index].screen.as_ref().is_some_and(|screen| {
-                !lock(&self.reports.catalog).iter().any(|info| {
-                    info.screen.id == screen.id
-                        && (screen.identity.is_none() || info.screen.identity == screen.identity)
-                })
+                screen.id != crate::protocol::window_atlas::ATLAS_SCREEN_ID
+                    && !lock(&self.reports.catalog).iter().any(|info| {
+                        info.screen.id == screen.id
+                            && (screen.identity.is_none() || info.screen.identity == screen.identity)
+                    })
             });
             if disappeared {
                 self.slots[index].awaiting_source = true;

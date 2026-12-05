@@ -42,7 +42,7 @@ pub struct RtpForwarder {
 #[derive(Clone, Default)]
 pub(crate) struct VideoTrackRegistry {
     pub(super) entries: Arc<StdMutex<HashMap<i32, Arc<VideoTrackSource>>>>,
-    pub(super) changed: Arc<tokio::sync::Notify>,
+    pub(crate) changed: Arc<tokio::sync::Notify>,
 }
 
 pub(crate) struct VideoTrackSource {

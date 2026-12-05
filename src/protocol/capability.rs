@@ -46,6 +46,8 @@ pub(crate) struct DeviceCapability {
     /// cropping syntax, and encoders limited to aligned pictures (AMD VCN4)
     /// pad instead; older receivers would show that padding.
     pub openuuyc_av1_visible_size: bool,
+    /// 支持单应用窗口 GPU 图集模式（Windows 被控 + 全平台主控）。
+    pub openuuyc_window_atlas: bool,
     pub ice_id: String,
     pub display_info: Vec<DisplayCapability>,
     pub video_codec_capability: Vec<CodecCapability>,
@@ -87,6 +89,9 @@ pub(crate) struct DualCapability {
     /// 对端是 OpenUUYC：凡是申报了 SDR10 的版本，都接受桌面控制器发来的原生触摸。
     #[serde(skip)]
     pub openuuyc_host: bool,
+    /// 双方均支持单应用窗口 GPU 图集模式。
+    #[serde(skip)]
+    pub openuuyc_window_atlas: bool,
 }
 
 impl DualCapability {
@@ -185,6 +190,7 @@ impl DualCapability {
         }
         Self {
             openuuyc_host: remote.openuuyc_sdr_10bit,
+            openuuyc_window_atlas: local.openuuyc_window_atlas && remote.openuuyc_window_atlas,
             preferred_codec: local
                 .preferred_codec
                 .filter(|c| matches!(c, 1 | 2 | 5))

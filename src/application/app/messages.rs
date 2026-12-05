@@ -62,6 +62,13 @@ pub(super) enum GuiCommand {
         generation: u64,
         device: DeviceInfo,
     },
+    /// 主界面内嵌的纯应用窗口模式连接。
+    AppWindows {
+        generation: u64,
+        device: DeviceInfo,
+        options: ConnectionMediaOptions,
+        takeover: Option<crate::session::controller::takeover::Approval>,
+    },
     Refresh,
     Login {
         generation: u64,

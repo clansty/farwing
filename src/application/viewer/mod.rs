@@ -25,7 +25,8 @@ pub(crate) use audio_view::AudioView;
 mod screens;
 mod stream_menu;
 
-mod annotation;
+pub(crate) mod annotation;
+pub(crate) mod atlas_window;
 pub(crate) mod connection_tabs;
 mod display_transition;
 mod fullscreen_chrome;
@@ -355,29 +356,29 @@ impl ConnectionProgressApp {
 mod connection_progress;
 
 #[derive(Debug)]
-struct DecodedVideoFrame {
-    is_new_picture: Option<bool>,
-    width: u32,
-    height: u32,
-    surface: RenderSurface,
-    color: RenderColor,
-    received_at: Instant,
-    decoded_at: Instant,
-    assembly_delay: Duration,
-    input_queue_delay: Duration,
-    decode_pipeline_delay: Duration,
-    rotation: u16,
-    sender_timing: FrameSenderTiming,
+pub(crate) struct DecodedVideoFrame {
+    pub(crate) is_new_picture: Option<bool>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) surface: RenderSurface,
+    pub(crate) color: RenderColor,
+    pub(crate) received_at: Instant,
+    pub(crate) decoded_at: Instant,
+    pub(crate) assembly_delay: Duration,
+    pub(crate) input_queue_delay: Duration,
+    pub(crate) decode_pipeline_delay: Duration,
+    pub(crate) rotation: u16,
+    pub(crate) sender_timing: FrameSenderTiming,
 }
 
 const OFFICIAL_DECODER_INFLIGHT_LIMIT: usize = 100;
 
 // Presentation owns at most one pending decoded picture. Replacing that
 // picture releases its display lease; the decoder retains its own references.
-type FrameQueue = Arc<Mutex<Option<DecodedVideoFrame>>>;
+pub(crate) type FrameQueue = Arc<Mutex<Option<DecodedVideoFrame>>>;
 
 /// The presentation clock must not throttle decoding of reference pictures.
-fn take_next_frame(
+pub(crate) fn take_next_frame(
     queue: &mut Option<DecodedVideoFrame>,
     performance: &PerformanceMonitor,
 ) -> Option<DecodedVideoFrame> {
@@ -387,16 +388,16 @@ fn take_next_frame(
 }
 
 #[derive(Clone, Default)]
-struct FrameWake {
-    visible: Arc<AtomicBool>,
+pub(crate) struct FrameWake {
+    pub(crate) visible: Arc<AtomicBool>,
 
     /// 同一路解码器可能同时被多个窗口持有：屏被拖出成独立窗口之后，原窗口
     /// 还没接上新屏的那一小段时间里，两边都看着同一个会话。
-    render_threads: Arc<Mutex<Vec<std::thread::Thread>>>,
+    pub(crate) render_threads: Arc<Mutex<Vec<std::thread::Thread>>>,
 }
 
 impl FrameWake {
-    fn install_render_thread(&self, thread: std::thread::Thread) {
+    pub(crate) fn install_render_thread(&self, thread: std::thread::Thread) {
         let mut threads = mutex_lock(&self.render_threads);
         if !threads.iter().any(|known| known.id() == thread.id()) {
             threads.push(thread);
@@ -407,7 +408,7 @@ impl FrameWake {
 
     /// 撤销这一个窗口的登记。最后一个窗口走了才把 `visible` 置回去，
     /// 否则别的窗口就再也收不到解码帧了。
-    fn remove_render_thread(&self, thread: &std::thread::Thread) {
+    pub(crate) fn remove_render_thread(&self, thread: &std::thread::Thread) {
         let mut threads = mutex_lock(&self.render_threads);
         threads.retain(|known| known.id() != thread.id());
         if threads.is_empty() {
@@ -415,7 +416,7 @@ impl FrameWake {
         }
     }
 
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         for thread in mutex_lock(&self.render_threads).iter() {
             thread.unpark();
         }
@@ -672,6 +673,22 @@ impl NativeViewerSession {
             frame_wake: self.frame_wake.clone(),
             manager_wake: self.manager_wake.clone(),
         }
+    }
+
+    pub(crate) fn frame_source(
+        &self,
+    ) -> (
+        FrameQueue,
+        FrameWake,
+        PerformanceMonitor,
+        Arc<AtomicBool>,
+    ) {
+        (
+            Arc::clone(&self.frame_queue),
+            self.frame_wake.clone(),
+            self.performance.clone(),
+            Arc::clone(&self.shutdown),
+        )
     }
 
     pub(crate) fn take_screen_playback(&mut self) -> Option<screens::ScreenPlayback> {

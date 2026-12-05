@@ -36,6 +36,18 @@ pub(crate) enum Request {
         done: tokio::sync::oneshot::Sender<Result<()>>,
     },
     Focus(String),
+    SyncAtlas {
+        key: String,
+        client: crate::features::window_atlas::client::AtlasClient,
+        layout: Option<crate::protocol::window_atlas::AtlasLayout>,
+    },
+    WakeAtlas {
+        key: String,
+    },
+    AtlasCursor {
+        key: String,
+        shape: crate::protocol::window_atlas::AtlasCursorShape,
+    },
 }
 fn dispatcher() -> &'static Mutex<Option<EventLoopProxy<Event>>> {
     static DISPATCHER: OnceLock<Mutex<Option<EventLoopProxy<Event>>>> = OnceLock::new();

@@ -1,6 +1,6 @@
 //! Resolve protocol VKs without confusing navigation keys with the keypad.
 
-pub(super) fn scan_code(key: u16) -> u16 {
+pub(crate) fn scan_code(key: u16) -> u16 {
     // These logical keys belong to the dedicated navigation cluster. Some
     // Windows layouts return the shared keypad scan without E0 even for
     // MAPVK_VK_TO_VSC_EX, so their identity must come from the protocol VK.
