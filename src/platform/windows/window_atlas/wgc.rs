@@ -96,6 +96,7 @@ pub(crate) struct WgcWindowSession {
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
     started_at: Instant,
+    last_frame_at: Instant,
     delivered_any: bool,
     item_closed: Arc<AtomicBool>,
     frame_token: i64,
@@ -181,6 +182,7 @@ impl WgcWindowSession {
             session,
             pool_size: init_size,
             started_at: Instant::now(),
+            last_frame_at: Instant::now(),
             delivered_any: false,
             item_closed,
             frame_token,
@@ -202,6 +204,31 @@ impl WgcWindowSession {
 
     pub(crate) fn started_elapsed(&self) -> Duration {
         self.started_at.elapsed()
+    }
+
+    pub(crate) fn last_frame_at(&self) -> Instant {
+        self.last_frame_at
+    }
+
+    pub(crate) fn take_cached_surface(
+        &mut self,
+    ) -> Option<((u32, u32), ID3D11Texture2D, ID3D11ShaderResourceView)> {
+        let tex = self.cached_tex.take()?;
+        let srv = self.cached_srv.take()?;
+        let size = self.cached_size;
+        self.cached_size = (0, 0);
+        Some((size, tex, srv))
+    }
+
+    pub(crate) fn seed_cached_surface(
+        &mut self,
+        size: (u32, u32),
+        tex: ID3D11Texture2D,
+        srv: ID3D11ShaderResourceView,
+    ) {
+        self.cached_size = size;
+        self.cached_tex = Some(tex);
+        self.cached_srv = Some(srv);
     }
 
     /// 排空帧池仅取最新一帧，按可见窗口边界在 GPU 侧裁剪并更新缓存 SRV。
@@ -321,6 +348,7 @@ impl WgcWindowSession {
                     "first WGC frame received"
                 );
             }
+            self.last_frame_at = Instant::now();
             Ok(())
         })();
 
@@ -333,12 +361,16 @@ impl WgcWindowSession {
         }
 
         if content_size.Width >= 2 && content_size.Height >= 2 && content_size != self.pool_size {
-            let _ = self.frame_pool.Recreate(
+            if let Err(error) = self.frame_pool.Recreate(
                 &ctx.d3d_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
                 content_size,
-            );
+            ) {
+                tracing::warn!(window_id = self.window_id, %error, "WGC 帧池重建失败，重启会话");
+                self.closed = true;
+                return WgcPoll::Failed;
+            }
             self.pool_size = content_size;
         }
 

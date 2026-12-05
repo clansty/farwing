@@ -19,13 +19,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GA_ROOT, GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, IsIconic, IsWindow, IsZoomed,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_NCHITTEST, WS_POPUP,
-    WindowFromPoint,
+    BringWindowToTop, GA_PARENT, GA_ROOT, GA_ROOTOWNER, GWL_STYLE, GetAncestor,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, HTBOTTOMRIGHT, HTCAPTION,
+    HTLEFT, HTTRANSPARENT, IsIconic, IsWindow, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WM_NCHITTEST, WS_POPUP, WindowFromPoint,
 };
 
 enum InputCmd {
@@ -116,6 +116,7 @@ fn worker_loop(
     let mut cursor_sampler = Sampler::default();
     let mut last_cursor: Option<(u64, i32, Option<String>)> = None;
     let mut pressed_keys: HashSet<u16> = HashSet::new();
+    let mut pressed_buttons: HashSet<u8> = HashSet::new();
 
     loop {
         let wait = if active_hover.is_some() {
@@ -136,6 +137,7 @@ fn worker_loop(
                     &mut active_hover,
                     &mut last_cursor,
                     &mut pressed_keys,
+                    &mut pressed_buttons,
                 );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -143,9 +145,12 @@ fn worker_loop(
         emit_cursor_shape(active_hover, &mut cursor_sampler, &mut last_cursor, &host_tx);
     }
 
-    // 通道关闭或会话结束时补全全部残留按下键的 UP，防止修饰键卡死在宿主机上。
+    // 通道关闭或会话结束时补全全部残留按下键与鼠标键的 UP，防止宿主机卡键/卡拖拽。
     for vk in pressed_keys.drain() {
         send_key(vk, false);
+    }
+    for btn in pressed_buttons.drain() {
+        send_mouse_button_only(mouse_up_flag(btn));
     }
 }
 
@@ -249,26 +254,70 @@ fn ensure_point_not_occluded(hwnd: HWND, px: i32, py: i32) {
     }
 }
 
-/// 探测点击点是否落在远端窗口标题栏或拖拽缩放边框上（防止代理窗里拖动标题栏误拖飞宿主机窗口）。
-fn is_nonclient_drag_hit(hwnd: HWND, px: i32, py: i32) -> bool {
-    let packed = ((px as i16 as u16 as usize) | ((py as i16 as u16 as usize) << 16)) as isize;
+fn query_nchittest(target: HWND, packed: LPARAM) -> Option<i32> {
     let mut result: usize = 0;
     let ok = unsafe {
         SendMessageTimeoutW(
-            hwnd,
+            target,
             WM_NCHITTEST,
             WPARAM(0),
-            LPARAM(packed),
+            packed,
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
             25,
             Some(&mut result),
         )
     };
-    if ok.0 == 0 {
-        return false;
+    (ok.0 != 0).then_some(result as isize as i32)
+}
+
+/// 探测点击点是否落在远端窗口标题栏或拖拽缩放边框上（防止代理窗里拖动标题栏误拖飞宿主机窗口）。
+fn is_nonclient_drag_hit(hwnd: HWND, px: i32, py: i32) -> bool {
+    let packed = ((px as i16 as u16 as usize) | ((py as i16 as u16 as usize) << 16)) as isize;
+    let lparam = LPARAM(packed);
+    // Windows Terminal 等 XAML Islands / UWP 顶层窗口会对整个内部区域返回 HTCAPTION，
+    // 真实输入命中由子 HWND（如 DesktopWindowContentBridge / InputSite）返回 HTCLIENT 承接。
+    let hit = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
+    let belongs_to_target = !hit.0.is_null()
+        && unsafe {
+            hit == hwnd
+                || GetAncestor(hit, GA_ROOT) == hwnd
+                || GetAncestor(hit, GA_ROOTOWNER) == hwnd
+        };
+    let start = if belongs_to_target { hit } else { hwnd };
+    let root = unsafe { GetAncestor(start, GA_ROOT) };
+    let stop_at = if root.0.is_null() { hwnd } else { root };
+
+    let mut cur = start;
+    for _ in 0..16 {
+        let Some(code) = query_nchittest(cur, lparam) else {
+            return false;
+        };
+        if code == HTTRANSPARENT as i32 {
+            if cur == stop_at {
+                return false;
+            }
+            let parent = unsafe { GetAncestor(cur, GA_PARENT) };
+            if parent.0.is_null() || parent == cur {
+                return false;
+            }
+            cur = parent;
+            continue;
+        }
+        let is_drag =
+            code == HTCAPTION as i32 || (HTLEFT as i32..=HTBOTTOMRIGHT as i32).contains(&code);
+        if is_drag {
+            tracing::debug!(
+                hwnd = hwnd.0 as usize,
+                hit_hwnd = cur.0 as usize,
+                code,
+                px,
+                py,
+                "拦截远端窗口非客户区拖拽点击"
+            );
+        }
+        return is_drag;
     }
-    let hit = result as isize as u32;
-    hit == HTCAPTION || (HTLEFT..=HTBOTTOMRIGHT).contains(&hit)
+    false
 }
 
 fn bounds_to_screen_point(bounds: RECT, nx: f32, ny: f32) -> (i32, i32) {
@@ -313,6 +362,41 @@ fn normalized_to_virtual_desktop(px: i32, py: i32) -> (i32, i32) {
         let abs_x = (((px - vx) as f64) * 65535.0 / (vw - 1).max(1) as f64).round() as i32;
         let abs_y = (((py - vy) as f64) * 65535.0 / (vh - 1).max(1) as f64).round() as i32;
         (abs_x.clamp(0, 65535), abs_y.clamp(0, 65535))
+    }
+}
+
+fn mouse_down_flag(button: u8) -> windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS {
+    match button {
+        1 => MOUSEEVENTF_RIGHTDOWN,
+        2 => MOUSEEVENTF_MIDDLEDOWN,
+        _ => MOUSEEVENTF_LEFTDOWN,
+    }
+}
+
+fn mouse_up_flag(button: u8) -> windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS {
+    match button {
+        1 => MOUSEEVENTF_RIGHTUP,
+        2 => MOUSEEVENTF_MIDDLEUP,
+        _ => MOUSEEVENTF_LEFTUP,
+    }
+}
+
+fn send_mouse_button_only(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
     }
 }
 
@@ -414,6 +498,7 @@ fn handle_message(
     active_hover: &mut Option<u64>,
     last_cursor: &mut Option<(u64, i32, Option<String>)>,
     pressed_keys: &mut HashSet<u16>,
+    pressed_buttons: &mut HashSet<u8>,
 ) {
     match msg {
         ClientMessage::CursorLeave { window_id } => {
@@ -429,6 +514,31 @@ fn handle_message(
             action,
             button,
         } => {
+            // 菜单或弹窗可能在按下瞬间自动关闭，Up 必须脱离 HWND 解析保证清理与松键。
+            if action == MouseAction::Up {
+                let was_suppressed = *drag_suppressed;
+                *drag_suppressed = false;
+                *button_down = false;
+                pressed_buttons.remove(&button);
+                let origin = drag_origin_bounds.take();
+                if was_suppressed {
+                    return;
+                }
+                let flag = mouse_up_flag(button);
+                if let Some(hwnd) = resolve_hwnd(window_id)
+                    && let Some(bounds) =
+                        origin.or_else(|| catalog::visible_window_bounds(hwnd).map(|(b, _)| b))
+                {
+                    let (px, py) = bounds_to_screen_point(bounds, nx, ny);
+                    send_mouse(px, py, flag, 0);
+                } else {
+                    send_mouse_button_only(flag);
+                }
+                bridge.mark_window_activity(window_id);
+                bridge.request_wake();
+                return;
+            }
+
             let Some(hwnd) = resolve_hwnd(window_id) else {
                 return;
             };
@@ -490,41 +600,16 @@ fn handle_message(
                     }
                     *drag_suppressed = false;
                     *button_down = true;
+                    pressed_buttons.insert(button);
                     *drag_origin_bounds = Some(bounds);
                     *active_hover = Some(window_id);
                     send_mouse(px, py, MOUSEEVENTF_MOVE, 0);
                     std::thread::sleep(Duration::from_millis(6));
-                    let flag = match button {
-                        1 => MOUSEEVENTF_RIGHTDOWN,
-                        2 => MOUSEEVENTF_MIDDLEDOWN,
-                        _ => MOUSEEVENTF_LEFTDOWN,
-                    };
-                    send_mouse(px, py, flag, 0);
+                    send_mouse(px, py, mouse_down_flag(button), 0);
+                    bridge.mark_window_activity(window_id);
                     bridge.request_wake();
                 }
-                MouseAction::Up => {
-                    if *drag_suppressed {
-                        *drag_suppressed = false;
-                        *button_down = false;
-                        *drag_origin_bounds = None;
-                        return;
-                    }
-                    let bounds = drag_origin_bounds
-                        .take()
-                        .or_else(|| catalog::visible_window_bounds(hwnd).map(|(b, _)| b));
-                    *button_down = false;
-                    let Some(bounds) = bounds else {
-                        return;
-                    };
-                    let (px, py) = bounds_to_screen_point(bounds, nx, ny);
-                    let flag = match button {
-                        1 => MOUSEEVENTF_RIGHTUP,
-                        2 => MOUSEEVENTF_MIDDLEUP,
-                        _ => MOUSEEVENTF_LEFTUP,
-                    };
-                    send_mouse(px, py, flag, 0);
-                    bridge.request_wake();
-                }
+                MouseAction::Up => unreachable!(),
             }
         }
         ClientMessage::Scroll {
@@ -564,6 +649,7 @@ fn handle_message(
                 let amount = (delta_x * 120.0).round() as i32;
                 send_mouse(px, py, MOUSEEVENTF_HWHEEL, amount as u32);
             }
+            bridge.mark_window_activity(window_id);
         }
         ClientMessage::Key {
             window_id,
@@ -580,6 +666,7 @@ fn handle_message(
             }
             activate_window(hwnd, is_popup_hwnd(hwnd));
             send_key(vk, down);
+            bridge.mark_window_activity(window_id);
             bridge.request_wake();
         }
         ClientMessage::TextCommit { window_id, text } => {
@@ -591,6 +678,7 @@ fn handle_message(
             };
             activate_window(hwnd, is_popup_hwnd(hwnd));
             send_unicode_text(&text);
+            bridge.mark_window_activity(window_id);
             bridge.request_wake();
         }
         ClientMessage::FocusWindow { window_id } => {
@@ -649,6 +737,7 @@ fn handle_message(
                     bridge.record_min_size(window_id, min_w, min_h);
                 }
             }
+            bridge.mark_window_activity(window_id);
             bridge.request_wake();
         }
         _ => {}

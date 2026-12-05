@@ -44,7 +44,9 @@ struct AtlasProxyWindow {
     dragging: bool,
     last_cursor_key: Option<(i32, Option<String>, [u32; 2])>,
     applied_min_size: Option<(u32, u32)>,
+    applied_max_size: Option<(u32, u32)>,
     held_keys: HashSet<u16>,
+    held_buttons: HashSet<u8>,
     pending_resize: Option<(u32, u32, Instant)>,
     last_local_logical: Option<(u32, u32)>,
     icon_loaded: bool,
@@ -172,6 +174,13 @@ impl AtlasManager {
                             .window
                             .set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
                     }
+                    let max_size = compute_max_size(slot, min_w, min_h);
+                    if proxy.applied_max_size != max_size {
+                        proxy.applied_max_size = max_size;
+                        proxy
+                            .window
+                            .set_max_inner_size(max_size.map(|(mw, mh)| LogicalSize::new(mw, mh)));
+                    }
                     if proxy.pending_resize.is_none() {
                         let size = proxy.window.inner_size();
                         let scale = proxy.window.scale_factor().max(1.0);
@@ -199,6 +208,8 @@ impl AtlasManager {
                             kind = ?slot.kind,
                             logical_w = slot.logical_width,
                             logical_h = slot.logical_height,
+                            min_size = ?proxy.applied_min_size,
+                            max_size = ?proxy.applied_max_size,
                             title = %slot.title,
                             "created atlas proxy window"
                         );
@@ -340,6 +351,15 @@ impl AtlasManager {
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(mut proxy) = sess.windows.remove(&wid) {
+                    let (cx, cy) = proxy.cursor_pos.unwrap_or((1.0, 1.0));
+                    if let Some((target_id, nx, ny)) = resolve_pointer_target(&proxy, cx, cy, true)
+                    {
+                        for btn in proxy.held_buttons.drain() {
+                            client.send_mouse(target_id, nx, ny, MouseAction::Up, btn);
+                        }
+                    } else {
+                        proxy.held_buttons.clear();
+                    }
                     for vk in proxy.held_keys.drain() {
                         client.send_key(proxy.slot.window_id, vk, false);
                     }
@@ -360,6 +380,16 @@ impl AtlasManager {
             }
             WindowEvent::Focused(false) => {
                 if let Some(proxy) = sess.windows.get_mut(&wid) {
+                    let (cx, cy) = proxy.cursor_pos.unwrap_or((1.0, 1.0));
+                    if let Some((target_id, nx, ny)) = resolve_pointer_target(proxy, cx, cy, true)
+                    {
+                        for btn in proxy.held_buttons.drain() {
+                            client.send_mouse(target_id, nx, ny, MouseAction::Up, btn);
+                        }
+                    } else {
+                        proxy.held_buttons.clear();
+                    }
+                    proxy.dragging = false;
                     for vk in proxy.held_keys.drain() {
                         client.send_key(wid, vk, false);
                     }
@@ -380,11 +410,15 @@ impl AtlasManager {
                         let scale = proxy.window.scale_factor().max(1.0);
                         let raw_lw = (f64::from(new_size.width) / scale).round().max(80.0) as u32;
                         let raw_lh = (f64::from(new_size.height) / scale).round().max(80.0) as u32;
-                        let (lw, lh) = if let Some((min_w, min_h)) = proxy.applied_min_size {
+                        let (mut lw, mut lh) = if let Some((min_w, min_h)) = proxy.applied_min_size {
                             (raw_lw.max(min_w), raw_lh.max(min_h))
                         } else {
                             (raw_lw, raw_lh)
                         };
+                        if let Some((max_w, max_h)) = proxy.applied_max_size {
+                            lw = lw.min(max_w);
+                            lh = lh.min(max_h);
+                        }
                         // 屏蔽建窗时系统初次推送的 Resized，防止将原本更大的远端窗口强行缩到初始上限。
                         match proxy.last_local_logical {
                             None => {
@@ -411,8 +445,11 @@ impl AtlasManager {
                     proxy.cursor_pos = Some((cx, cy));
                     if proxy.dragging || proxy.last_hover_at.elapsed() >= Duration::from_millis(16) {
                         proxy.last_hover_at = Instant::now();
-                        let (target_id, nx, ny) = resolve_pointer_target(proxy, cx, cy);
-                        client.send_mouse(target_id, nx, ny, MouseAction::Move, 0);
+                        if let Some((target_id, nx, ny)) =
+                            resolve_pointer_target(proxy, cx, cy, proxy.dragging)
+                        {
+                            client.send_mouse(target_id, nx, ny, MouseAction::Move, 0);
+                        }
                     }
                 }
             }
@@ -427,32 +464,48 @@ impl AtlasManager {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(proxy) = sess.windows.get_mut(&wid) {
-                    proxy.dragging = *state == ElementState::Pressed;
                     let (cx, cy) = proxy.cursor_pos.unwrap_or((1.0, 1.0));
-                    let (target_id, nx, ny) = resolve_pointer_target(proxy, cx, cy);
-                    let action = match state {
-                        ElementState::Pressed => MouseAction::Down,
-                        ElementState::Released => MouseAction::Up,
-                    };
                     let btn = match button {
                         MouseButton::Right => 1,
                         MouseButton::Middle => 2,
                         _ => 0,
                     };
-                    client.send_mouse(target_id, nx, ny, action, btn);
+                    match state {
+                        ElementState::Pressed => {
+                            if let Some((target_id, nx, ny)) =
+                                resolve_pointer_target(proxy, cx, cy, false)
+                            {
+                                proxy.held_buttons.insert(btn);
+                                proxy.dragging = true;
+                                client.send_mouse(target_id, nx, ny, MouseAction::Down, btn);
+                            }
+                        }
+                        ElementState::Released => {
+                            let was_held = proxy.held_buttons.remove(&btn);
+                            proxy.dragging = !proxy.held_buttons.is_empty();
+                            if was_held
+                                && let Some((target_id, nx, ny)) =
+                                    resolve_pointer_target(proxy, cx, cy, true)
+                            {
+                                client.send_mouse(target_id, nx, ny, MouseAction::Up, btn);
+                            }
+                        }
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(proxy) = sess.windows.get(&wid) {
                     let (cx, cy) = proxy.cursor_pos.unwrap_or((1.0, 1.0));
-                    let (target_id, nx, ny) = resolve_pointer_target(proxy, cx, cy);
-                    let (dx, dy) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => (*x, *y),
-                        MouseScrollDelta::PixelDelta(pos) => {
-                            (pos.x as f32 / 40.0, pos.y as f32 / 40.0)
-                        }
-                    };
-                    client.send_scroll(target_id, nx, ny, dx, dy);
+                    if let Some((target_id, nx, ny)) = resolve_pointer_target(proxy, cx, cy, false)
+                    {
+                        let (dx, dy) = match delta {
+                            MouseScrollDelta::LineDelta(x, y) => (*x, *y),
+                            MouseScrollDelta::PixelDelta(pos) => {
+                                (pos.x as f32 / 40.0, pos.y as f32 / 40.0)
+                            }
+                        };
+                        client.send_scroll(target_id, nx, ny, dx, dy);
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
@@ -559,31 +612,70 @@ impl AtlasManager {
     }
 }
 
-fn resolve_pointer_target(proxy: &AtlasProxyWindow, cx: f32, cy: f32) -> (u64, f32, f32) {
+fn compute_max_size(slot: &AtlasSlot, min_w: u32, min_h: u32) -> Option<(u32, u32)> {
+    if slot.max_logical_width == 0 || slot.max_logical_height == 0 {
+        return None;
+    }
+    let max_w = slot.max_logical_width.max(min_w);
+    let max_h = slot.max_logical_height.max(min_h);
+    (max_w > min_w || max_h > min_h).then_some((max_w, max_h))
+}
+
+/// 当本地平铺桌面管理器拉长或压扁代理窗口时，保持远端内容真实宽高比居中适配，避免垂直或水平拉伸。
+fn compute_content_rect(surface_w: f32, surface_h: f32, slot: &AtlasSlot) -> (f32, f32, f32, f32) {
+    let sw = surface_w.max(1.0);
+    let sh = surface_h.max(1.0);
+    let src_w = slot.atlas_w.max(1) as f32;
+    let src_h = slot.atlas_h.max(1) as f32;
+    let scale = (sw / src_w).min(sh / src_h);
+    let fit_w = (src_w * scale).round().max(1.0).min(sw);
+    let fit_h = (src_h * scale).round().max(1.0).min(sh);
+    if (sw - fit_w).abs() <= 2.0 && (sh - fit_h).abs() <= 2.0 {
+        return (0.0, 0.0, sw, sh);
+    }
+    let x = ((sw - fit_w) * 0.5).floor().max(0.0);
+    let y = ((sh - fit_h) * 0.5).floor().max(0.0);
+    (x, y, fit_w, fit_h)
+}
+
+fn resolve_pointer_target(
+    proxy: &AtlasProxyWindow,
+    cx: f32,
+    cy: f32,
+    allow_outside: bool,
+) -> Option<(u64, f32, f32)> {
     let size = proxy.window.inner_size();
-    let w = size.width.max(1) as f32;
-    let h = size.height.max(1) as f32;
-    let scale = proxy.window.scale_factor().max(1.0) as f32;
+    let (dst_x, dst_y, dst_w, dst_h) = compute_content_rect(
+        size.width.max(1) as f32,
+        size.height.max(1) as f32,
+        &proxy.slot,
+    );
+    let sx = dst_w / proxy.slot.logical_width.max(1) as f32;
+    let sy = dst_h / proxy.slot.logical_height.max(1) as f32;
 
     for ov in proxy.overlays.iter().rev() {
-        let ox = (ov.slot.rel_x as f32) * scale;
-        let oy = (ov.slot.rel_y as f32) * scale;
-        let ow = ((ov.slot.logical_width as f32) * scale).max(1.0);
-        let oh = ((ov.slot.logical_height as f32) * scale).max(1.0);
+        let ox = dst_x + (ov.slot.rel_x as f32) * sx;
+        let oy = dst_y + (ov.slot.rel_y as f32) * sy;
+        let ow = ((ov.slot.logical_width as f32) * sx).max(1.0);
+        let oh = ((ov.slot.logical_height as f32) * sy).max(1.0);
         if cx >= ox && cx <= ox + ow && cy >= oy && cy <= oy + oh {
-            return (
+            return Some((
                 ov.slot.window_id,
                 ((cx - ox) / ow).clamp(0.0, 1.0),
                 ((cy - oy) / oh).clamp(0.0, 1.0),
-            );
+            ));
         }
     }
 
-    (
+    if !allow_outside && (cx < dst_x || cx > dst_x + dst_w || cy < dst_y || cy > dst_y + dst_h) {
+        return None;
+    }
+
+    Some((
         proxy.slot.window_id,
-        (cx / w).clamp(0.0, 1.0),
-        (cy / h).clamp(0.0, 1.0),
-    )
+        ((cx - dst_x) / dst_w).clamp(0.0, 1.0),
+        ((cy - dst_y) / dst_h).clamp(0.0, 1.0),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -610,7 +702,7 @@ fn create_proxy_window(
     #[cfg(target_os = "linux")] graphics: &mut Option<Graphics>,
 ) -> anyhow::Result<AtlasProxyWindow> {
     let is_menu = slot.kind == WindowKind::Menu;
-    let min_size = if !is_menu {
+    let (min_size, max_size) = if !is_menu {
         let min_w = slot
             .min_logical_width
             .max(80)
@@ -619,9 +711,10 @@ fn create_proxy_window(
             .min_logical_height
             .max(60)
             .min(slot.logical_height.max(60));
-        Some((min_w, min_h))
+        let max_size = compute_max_size(slot, min_w, min_h);
+        (Some((min_w, min_h)), max_size)
     } else {
-        None
+        (None, None)
     };
     let (w, h) = if is_menu {
         (slot.logical_width.max(32), slot.logical_height.max(24))
@@ -647,6 +740,9 @@ fn create_proxy_window(
         .with_active(!is_menu);
     if let Some((min_w, min_h)) = min_size {
         attrs = attrs.with_min_inner_size(LogicalSize::new(min_w, min_h));
+    }
+    if let Some((max_w, max_h)) = max_size {
+        attrs = attrs.with_max_inner_size(LogicalSize::new(max_w, max_h));
     }
     if is_menu {
         attrs = attrs
@@ -700,7 +796,9 @@ fn create_proxy_window(
         dragging: false,
         last_cursor_key: None,
         applied_min_size: min_size,
+        applied_max_size: max_size,
         held_keys: HashSet::new(),
+        held_buttons: HashSet::new(),
         pending_resize: None,
         last_local_logical: None,
         icon_loaded,
@@ -888,24 +986,30 @@ fn render_linux_proxy(
         slot.atlas_w as f32 / aw,
         slot.atlas_h as f32 / ah,
     ];
+    let (dst_x, dst_y, dst_w, dst_h) = compute_content_rect(
+        linux.config.width as f32,
+        linux.config.height as f32,
+        slot,
+    );
     let main_placement = VideoPlacement {
-        x: 0.0,
-        y: 0.0,
-        width: linux.config.width as f32,
-        height: linux.config.height as f32,
+        x: dst_x,
+        y: dst_y,
+        width: dst_w,
+        height: dst_h,
         rotation: 0,
     };
-    let scale = proxy.window.scale_factor().max(1.0) as f32;
+    let sx = dst_w / slot.logical_width.max(1) as f32;
+    let sy = dst_h / slot.logical_height.max(1) as f32;
     let overlay = proxy.overlays.last().map(|ov| {
         let ov_slot = layout
             .slots
             .iter()
             .find(|s| s.window_id == ov.slot.window_id)
             .unwrap_or(&ov.slot);
-        let ox = (ov_slot.rel_x as f32) * scale;
-        let oy = (ov_slot.rel_y as f32) * scale;
-        let ow = ((ov_slot.logical_width as f32) * scale).max(1.0);
-        let oh = ((ov_slot.logical_height as f32) * scale).max(1.0);
+        let ox = dst_x + (ov_slot.rel_x as f32) * sx;
+        let oy = dst_y + (ov_slot.rel_y as f32) * sy;
+        let ow = ((ov_slot.logical_width as f32) * sx).max(1.0);
+        let oh = ((ov_slot.logical_height as f32) * sy).max(1.0);
         (
             VideoPlacement {
                 x: ox,
@@ -964,4 +1068,57 @@ fn render_linux_proxy(
     graphics.queue().submit(Some(encoder.finish()));
     graphics.queue().present(frame);
     let _ = graphics.device().poll(wgpu::PollType::Poll);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_slot(atlas_w: u32, atlas_h: u32) -> AtlasSlot {
+        AtlasSlot {
+            window_id: 1,
+            parent_window_id: 0,
+            pid: 100,
+            kind: WindowKind::Main,
+            app_name: "explorer.exe".into(),
+            title: "Files".into(),
+            atlas_x: 0,
+            atlas_y: 0,
+            atlas_w,
+            atlas_h,
+            logical_width: atlas_w,
+            logical_height: atlas_h,
+            min_logical_width: 200,
+            min_logical_height: 150,
+            max_logical_width: 1920,
+            max_logical_height: 1032,
+            dpi_scale: 1.0,
+            rel_x: 0,
+            rel_y: 0,
+            icon_png_b64: None,
+        }
+    }
+
+    #[test]
+    fn compute_content_rect_snaps_within_two_pixels() {
+        let slot = sample_slot(1000, 800);
+        assert_eq!(
+            compute_content_rect(1001.0, 800.0, &slot),
+            (0.0, 0.0, 1001.0, 800.0)
+        );
+    }
+
+    #[test]
+    fn compute_content_rect_letterboxes_tall_niri_surface() {
+        let slot = sample_slot(1000, 800);
+        let (x, y, w, h) = compute_content_rect(1000.0, 1400.0, &slot);
+        assert_eq!((x, y, w, h), (0.0, 300.0, 1000.0, 800.0));
+    }
+
+    #[test]
+    fn compute_content_rect_pillarboxes_narrow_surface() {
+        let slot = sample_slot(1200, 800);
+        let (x, y, w, h) = compute_content_rect(900.0, 800.0, &slot);
+        assert_eq!((x, y, w, h), (0.0, 100.0, 900.0, 600.0));
+    }
 }

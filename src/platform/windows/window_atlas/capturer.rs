@@ -407,6 +407,17 @@ fn crop_from_rects(vis_rect: RECT, win_rect: RECT) -> (u32, u32, u32, u32) {
     (crop_x, crop_y, crop_w, crop_h)
 }
 
+fn record_wgc_failure(fail_counts: &mut HashMap<u64, (Instant, u32)>, window_id: u64) -> u32 {
+    let now = Instant::now();
+    let entry = fail_counts.entry(window_id).or_insert((now, 0));
+    if now.duration_since(entry.0) > Duration::from_secs(5) {
+        *entry = (now, 1);
+    } else {
+        entry.1 = entry.1.saturating_add(1);
+    }
+    entry.1
+}
+
 pub(crate) struct AtlasCapturer {
     pub device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -428,6 +439,11 @@ pub(crate) struct AtlasCapturer {
     wgc_sessions: HashMap<u64, WgcWindowSession>,
     wgc_failed: HashSet<u64>,
     wgc_warned: HashSet<u64>,
+    wgc_restarted_for_activity: HashMap<u64, Instant>,
+    wgc_title_changed_at: HashMap<u64, Instant>,
+    wgc_restarted_for_title: HashMap<u64, Instant>,
+    wgc_last_restart: HashMap<u64, Instant>,
+    wgc_fail_counts: HashMap<u64, (Instant, u32)>,
     gdi: GdiFallback,
     fallback_surfaces: HashMap<u64, Option<FallbackGpuSurface>>,
 }
@@ -502,6 +518,11 @@ impl AtlasCapturer {
             wgc_sessions: HashMap::new(),
             wgc_failed: HashSet::new(),
             wgc_warned: HashSet::new(),
+            wgc_restarted_for_activity: HashMap::new(),
+            wgc_title_changed_at: HashMap::new(),
+            wgc_restarted_for_title: HashMap::new(),
+            wgc_last_restart: HashMap::new(),
+            wgc_fail_counts: HashMap::new(),
             gdi: GdiFallback::new()?,
             fallback_surfaces: HashMap::new(),
         })
@@ -539,10 +560,14 @@ impl AtlasCapturer {
                         }
                     }
 
+                    let mut restart_for_stall: Option<(Option<Instant>, Option<Instant>)> = None;
+                    let mut session_failed = false;
+
                     if let Some(session) = self.wgc_sessions.get_mut(&slot.window_id) {
                         let crop = self.slot_crops.get(&slot.window_id).copied();
                         match session.poll_latest(wgc_ctx, crop) {
                             WgcPoll::NewFrame => {
+                                self.wgc_fail_counts.remove(&slot.window_id);
                                 if let Some(srv) = session.cached_srv() {
                                     self.converter.blit_to_slot(
                                         &self.context,
@@ -558,8 +583,64 @@ impl AtlasCapturer {
                                 handled_by_wgc = true;
                             }
                             WgcPoll::NoNewFrame => {
-                                if let Some(srv) = session.cached_srv() {
-                                    if need_reblit_all {
+                                if session.has_delivered() {
+                                    let can_restart = self
+                                        .wgc_last_restart
+                                        .get(&slot.window_id)
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(800));
+                                    if can_restart {
+                                        let last_frame = session.last_frame_at();
+                                        let act_trigger = self
+                                            .bridge
+                                            .last_window_activity(slot.window_id)
+                                            .filter(|&act| {
+                                                act > last_frame
+                                                    && act.elapsed() >= Duration::from_millis(220)
+                                                    && self
+                                                        .wgc_restarted_for_activity
+                                                        .get(&slot.window_id)
+                                                        != Some(&act)
+                                            });
+                                        let title_trigger = self
+                                            .wgc_title_changed_at
+                                            .get(&slot.window_id)
+                                            .copied()
+                                            .filter(|&tc| {
+                                                tc.elapsed() >= Duration::from_millis(250)
+                                                    && tc.elapsed() <= Duration::from_secs(2)
+                                                    && last_frame.elapsed()
+                                                        >= Duration::from_millis(180)
+                                                    && self
+                                                        .wgc_restarted_for_title
+                                                        .get(&slot.window_id)
+                                                        != Some(&tc)
+                                            });
+                                        if act_trigger.is_some() || title_trigger.is_some() {
+                                            restart_for_stall = Some((act_trigger, title_trigger));
+                                        }
+                                    }
+                                    if restart_for_stall.is_none() {
+                                        if need_reblit_all
+                                            && let Some(srv) = session.cached_srv()
+                                        {
+                                            self.converter.blit_to_slot(
+                                                &self.context,
+                                                srv,
+                                                &self.atlas_rtv,
+                                                slot.atlas_x,
+                                                slot.atlas_y,
+                                                slot.atlas_w,
+                                                slot.atlas_h,
+                                            );
+                                            dirty = true;
+                                        }
+                                        handled_by_wgc = true;
+                                    }
+                                } else if session.started_elapsed() < Duration::from_millis(250) {
+                                    // WGC 启动或重启前 250ms 保留上一帧缓存供整图重排复用，同时避免立刻阻塞在 PrintWindow。
+                                    if need_reblit_all
+                                        && let Some(srv) = session.cached_srv()
+                                    {
                                         self.converter.blit_to_slot(
                                             &self.context,
                                             srv,
@@ -572,24 +653,93 @@ impl AtlasCapturer {
                                         dirty = true;
                                     }
                                     handled_by_wgc = true;
-                                } else if !session.has_delivered()
-                                    && session.started_elapsed() < Duration::from_millis(250)
-                                {
-                                    // WGC 启动前 250ms 内让事件等待首帧，避免立刻触发阻塞约 60ms 的 PrintWindow。
-                                    handled_by_wgc = true;
-                                } else if !session.has_delivered()
-                                    && session.started_elapsed() >= Duration::from_millis(300)
-                                    && self.wgc_warned.insert(slot.window_id)
-                                {
-                                    tracing::warn!(
-                                        window_id = slot.window_id,
-                                        "WGC 超过 300ms 仍未产生首帧，暂时回退 GDI"
-                                    );
+                                } else {
+                                    if self.wgc_warned.insert(slot.window_id) {
+                                        tracing::warn!(
+                                            window_id = slot.window_id,
+                                            "WGC 超过 250ms 仍未产生首帧，暂时回退 GDI"
+                                        );
+                                    }
+                                    handled_by_wgc = false;
                                 }
                             }
                             WgcPoll::Failed => {
-                                self.wgc_sessions.remove(&slot.window_id);
-                                self.wgc_failed.insert(slot.window_id);
+                                session_failed = true;
+                            }
+                        }
+                    }
+
+                    if session_failed {
+                        self.wgc_sessions.remove(&slot.window_id);
+                        if record_wgc_failure(&mut self.wgc_fail_counts, slot.window_id) >= 3 {
+                            self.wgc_failed.insert(slot.window_id);
+                        }
+                    } else if let Some((act_trigger, title_trigger)) = restart_for_stall {
+                        if let Some(act) = act_trigger {
+                            self.wgc_restarted_for_activity.insert(slot.window_id, act);
+                        }
+                        if let Some(tc) = title_trigger {
+                            self.wgc_restarted_for_title.insert(slot.window_id, tc);
+                        }
+                        self.wgc_last_restart.insert(slot.window_id, Instant::now());
+                        tracing::info!(
+                            window_id = slot.window_id,
+                            "WGC stalled after window activity/tab switch; restarting WGC session"
+                        );
+                        let cached = self
+                            .wgc_sessions
+                            .remove(&slot.window_id)
+                            .and_then(|mut s| s.take_cached_surface());
+                        match WgcWindowSession::start(
+                            wgc_ctx,
+                            slot.window_id,
+                            hwnd,
+                            &self.frame_signal,
+                        ) {
+                            Ok(mut new_sess) => {
+                                if let Some((sz, tex, srv)) = cached {
+                                    new_sess.seed_cached_surface(sz, tex, srv);
+                                }
+                                let crop = self.slot_crops.get(&slot.window_id).copied();
+                                if matches!(new_sess.poll_latest(wgc_ctx, crop), WgcPoll::NewFrame)
+                                    && let Some(srv) = new_sess.cached_srv()
+                                {
+                                    self.converter.blit_to_slot(
+                                        &self.context,
+                                        srv,
+                                        &self.atlas_rtv,
+                                        slot.atlas_x,
+                                        slot.atlas_y,
+                                        slot.atlas_w,
+                                        slot.atlas_h,
+                                    );
+                                    dirty = true;
+                                } else if need_reblit_all
+                                    && let Some(srv) = new_sess.cached_srv()
+                                {
+                                    self.converter.blit_to_slot(
+                                        &self.context,
+                                        srv,
+                                        &self.atlas_rtv,
+                                        slot.atlas_x,
+                                        slot.atlas_y,
+                                        slot.atlas_w,
+                                        slot.atlas_h,
+                                    );
+                                    dirty = true;
+                                }
+                                self.wgc_sessions.insert(slot.window_id, new_sess);
+                                handled_by_wgc = true;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    window_id = slot.window_id,
+                                    %error,
+                                    "重启 WGC 会话失败，暂时回退 GDI"
+                                );
+                                if record_wgc_failure(&mut self.wgc_fail_counts, slot.window_id) >= 3 {
+                                    self.wgc_failed.insert(slot.window_id);
+                                }
                             }
                         }
                     }
@@ -745,6 +895,16 @@ impl AtlasCapturer {
                 .max(obs_min.map_or(0, |o| o.1))
                 .min(log_h)
                 .max(1);
+            let max_lw = if m.max_logical_width > 0 {
+                m.max_logical_width.max(min_lw)
+            } else {
+                0
+            };
+            let max_lh = if m.max_logical_height > 0 {
+                m.max_logical_height.max(min_lh)
+            } else {
+                0
+            };
             let icon_png_b64 = catalog::cached_window_icon_b64(hwnd, m.pid);
             shared_pids.insert(m.pid);
             shared_main.push((wid, m.pid, m.bounds, m.dpi_scale));
@@ -761,6 +921,8 @@ impl AtlasCapturer {
                 logical_height: log_h,
                 min_logical_width: min_lw,
                 min_logical_height: min_lh,
+                max_logical_width: max_lw,
+                max_logical_height: max_lh,
                 dpi_scale: m.dpi_scale,
                 rel_x: 0,
                 rel_y: 0,
@@ -791,6 +953,8 @@ impl AtlasCapturer {
                 logical_height: log_h,
                 min_logical_width: log_w,
                 min_logical_height: log_h,
+                max_logical_width: log_w,
+                max_logical_height: log_h,
                 dpi_scale: popup.dpi_scale,
                 rel_x: popup.rel_x,
                 rel_y: popup.rel_y,
@@ -838,10 +1002,34 @@ impl AtlasCapturer {
         self.slot_crops = crops;
         self.bridge.retain_min_sizes(&active_ids);
         if layout_changed {
+            let now = Instant::now();
+            for slot in &packed.slots {
+                if slot.kind != WindowKind::Main {
+                    continue;
+                }
+                if let Some(prev) = self.slots.iter().find(|s| s.window_id == slot.window_id) {
+                    if prev.title != slot.title {
+                        self.wgc_title_changed_at.insert(slot.window_id, now);
+                        self.bridge.mark_window_activity(slot.window_id);
+                    } else if prev.atlas_w != slot.atlas_w || prev.atlas_h != slot.atlas_h {
+                        self.bridge.mark_window_activity(slot.window_id);
+                    }
+                }
+            }
             self.slots = packed.slots.clone();
             self.wgc_sessions.retain(|id, _| active_ids.contains(id));
             self.wgc_failed.retain(|id| active_ids.contains(id));
             self.wgc_warned.retain(|id| active_ids.contains(id));
+            self.wgc_restarted_for_activity
+                .retain(|id, _| active_ids.contains(id));
+            self.wgc_title_changed_at
+                .retain(|id, _| active_ids.contains(id));
+            self.wgc_restarted_for_title
+                .retain(|id, _| active_ids.contains(id));
+            self.wgc_last_restart
+                .retain(|id, _| active_ids.contains(id));
+            self.wgc_fail_counts
+                .retain(|id, _| active_ids.contains(id));
             self.fallback_surfaces
                 .retain(|id, _| active_ids.contains(id));
             self.gdi.alive_cache.retain(|id, _| active_ids.contains(id));

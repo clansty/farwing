@@ -66,6 +66,10 @@ pub(crate) struct AtlasSlot {
     pub min_logical_width: u32,
     #[serde(default)]
     pub min_logical_height: u32,
+    #[serde(default)]
+    pub max_logical_width: u32,
+    #[serde(default)]
+    pub max_logical_height: u32,
     pub dpi_scale: f32,
     pub rel_x: i32,
     pub rel_y: i32,
@@ -193,6 +197,8 @@ mod tests {
                 logical_height: 600,
                 min_logical_width: 200,
                 min_logical_height: 150,
+                max_logical_width: 1920,
+                max_logical_height: 1080,
                 dpi_scale: 1.0,
                 rel_x: 0,
                 rel_y: 0,

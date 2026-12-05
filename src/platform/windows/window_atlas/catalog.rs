@@ -61,6 +61,8 @@ pub(crate) struct WindowMetrics {
     pub dpi_scale: f32,
     pub min_logical_width: u32,
     pub min_logical_height: u32,
+    pub max_logical_width: u32,
+    pub max_logical_height: u32,
     pub minimized: bool,
 }
 
@@ -277,6 +279,12 @@ fn query_min_logical_size(
         let mut info = MINMAXINFO::default();
         info.ptMinTrackSize.x = GetSystemMetrics(SM_CXMINTRACK).max(80);
         info.ptMinTrackSize.y = GetSystemMetrics(SM_CYMINTRACK).max(60);
+        info.ptMaxTrackSize.x = GetSystemMetrics(SM_CXMAXTRACK).max(info.ptMinTrackSize.x);
+        info.ptMaxTrackSize.y = GetSystemMetrics(SM_CYMAXTRACK).max(info.ptMinTrackSize.y);
+        if let Some(work) = window_work_area(hwnd) {
+            info.ptMaxSize.x = (work.right - work.left).max(info.ptMinTrackSize.x);
+            info.ptMaxSize.y = (work.bottom - work.top).max(info.ptMinTrackSize.y);
+        }
         let mut res: usize = 0;
         let _ = SendMessageTimeoutW(
             hwnd,
@@ -314,6 +322,16 @@ pub(crate) fn read_window_metrics(hwnd: HWND) -> Option<WindowMetrics> {
     let dpi_scale = window_dpi_scale(hwnd);
     let (min_logical_width, min_logical_height) =
         query_min_logical_size(hwnd, bounds, win_rect, dpi_scale);
+    let (max_logical_width, max_logical_height) = window_work_area(hwnd)
+        .map(|work| {
+            let work_w = (work.right - work.left).max(160) as f32;
+            let work_h = (work.bottom - work.top).max(120) as f32;
+            (
+                (work_w / dpi_scale).floor().max(160.0) as u32,
+                (work_h / dpi_scale).floor().max(120.0) as u32,
+            )
+        })
+        .unwrap_or((0, 0));
     let title = window_title(hwnd);
     let app_name = process_app_name(pid);
     Some(WindowMetrics {
@@ -326,6 +344,8 @@ pub(crate) fn read_window_metrics(hwnd: HWND) -> Option<WindowMetrics> {
         dpi_scale,
         min_logical_width,
         min_logical_height,
+        max_logical_width,
+        max_logical_height,
         minimized,
     })
 }

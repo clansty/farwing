@@ -9,6 +9,7 @@ use crate::protocol::window_atlas::AtlasLayout;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 use tokio::sync::watch;
 
 /// Host 侧连接控制面与 `AtlasCapturer` 之间的共享桥接。
@@ -18,6 +19,7 @@ pub(crate) struct AtlasBridge {
     pub layout_tx: watch::Sender<Option<AtlasLayout>>,
     pub track_index: std::sync::atomic::AtomicI32,
     pub observed_min_sizes: Mutex<HashMap<u64, (u32, u32)>>,
+    pub window_activity: Mutex<HashMap<u64, Instant>>,
 }
 
 impl AtlasBridge {
@@ -29,7 +31,23 @@ impl AtlasBridge {
             layout_tx,
             track_index: std::sync::atomic::AtomicI32::new(-1),
             observed_min_sizes: Mutex::new(HashMap::new()),
+            window_activity: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn mark_window_activity(&self, window_id: u64) {
+        self.window_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(window_id, Instant::now());
+    }
+
+    pub(crate) fn last_window_activity(&self, window_id: u64) -> Option<Instant> {
+        self.window_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&window_id)
+            .copied()
     }
 
     pub(crate) fn record_min_size(&self, window_id: u64, min_w: u32, min_h: u32) {
@@ -52,6 +70,10 @@ impl AtlasBridge {
 
     pub(crate) fn retain_min_sizes(&self, active_ids: &std::collections::HashSet<u64>) {
         self.observed_min_sizes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| active_ids.contains(id));
+        self.window_activity
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|id, _| active_ids.contains(id));
