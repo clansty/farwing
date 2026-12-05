@@ -36,6 +36,8 @@ struct Uniform {
     source: [f32; 4],
     /// Affine YUV to RGB rows, one per colour component.
     transform: [[f32; 4]; 3],
+    /// `[width_px, height_px, corner_radius_px, 0.0]`，用于弹出菜单圆角遮罩。
+    rect_px: [f32; 4],
 }
 
 /// A pipeline and the bind group layout its frames are bound with.
@@ -99,6 +101,7 @@ impl VideoLayer {
                 rotation: [1.0, 0.0, 0.0, 1.0],
                 source: FULL_SOURCE,
                 transform: [[0.0; 4]; 3],
+                rect_px: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -408,6 +411,7 @@ impl VideoLayer {
                 rotation,
                 source: frame.source,
                 transform,
+                rect_px: [placement.width, placement.height, 0.0, 0.0],
             }),
         );
         let program = if frame.is_nv12() {
@@ -492,7 +496,7 @@ impl Program {
                 entry_point: Some(entry_point),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: None,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -586,6 +590,7 @@ struct Uniform {
     transform0: vec4<f32>,
     transform1: vec4<f32>,
     transform2: vec4<f32>,
+    rect_px: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> settings: Uniform;
@@ -595,6 +600,7 @@ struct Uniform {
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) local_uv: vec2<f32>,
 };
 
 @vertex
@@ -614,12 +620,26 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     let unit = rotated + vec2<f32>(0.5, 0.5);
     // coded 纹理上只取可见的那一块（见 Rust 侧 `Uniform::source`）。
     out.uv = settings.source.xy + unit * settings.source.zw;
+    out.local_uv = corner;
     return out;
+}
+
+fn corner_mask(local_uv: vec2<f32>) -> f32 {
+    let r = settings.rect_px.z;
+    if (r <= 0.5) {
+        return 1.0;
+    }
+    let half_size = max(settings.rect_px.xy * 0.5, vec2<f32>(1.0));
+    let p = abs(local_uv * settings.rect_px.xy - half_size) - (half_size - vec2<f32>(r));
+    let dist = length(max(p, vec2<f32>(0.0))) + min(max(p.x, p.y), 0.0) - r;
+    // 略微收紧 0.5px 避免 4:2:0 采样时外围黑色留边渗入圆角抗锯齿边缘。
+    return clamp(-dist - 0.5, 0.0, 1.0);
 }
 
 @fragment
 fn fs_rgba(in: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(plane0, plane_sampler, in.uv);
+    let c = textureSample(plane0, plane_sampler, in.uv);
+    return vec4<f32>(c.rgb, c.a * corner_mask(in.local_uv));
 }
 
 @group(0) @binding(3) var plane1: texture_2d<f32>;
@@ -634,7 +654,7 @@ fn fs_nv12(in: VertexOutput) -> @location(0) vec4<f32> {
         dot(settings.transform1, yuv),
         dot(settings.transform2, yuv),
     );
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), corner_mask(in.local_uv));
 }
 "#;
 
@@ -940,10 +960,25 @@ pub(crate) struct AtlasWindowRenderer {
     rgba: Program,
     nv12: Program,
     main_uniform: wgpu::Buffer,
-    overlay_uniform: wgpu::Buffer,
+    overlay_uniforms: Vec<wgpu::Buffer>,
     cached_gen: u64,
     cached_main_bg: Option<(bool, wgpu::BindGroup)>,
-    cached_overlay_bg: Option<(bool, wgpu::BindGroup)>,
+    cached_overlay_bgs: Vec<(bool, wgpu::BindGroup)>,
+}
+
+fn create_atlas_uniform(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::bytes_of(&Uniform {
+            offset: [0.0, 0.0],
+            extent: [1.0, 1.0],
+            rotation: [1.0, 0.0, 0.0, 1.0],
+            source: FULL_SOURCE,
+            transform: [[0.0; 4]; 3],
+            rect_px: [0.0; 4],
+        }),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    })
 }
 
 impl AtlasWindowRenderer {
@@ -954,27 +989,14 @@ impl AtlasWindowRenderer {
         });
         let rgba = Program::new(device, &module, format, "fs_rgba", 1);
         let nv12 = Program::new(device, &module, format, "fs_nv12", 2);
-        let init_uniform = |label| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::bytes_of(&Uniform {
-                    offset: [0.0, 0.0],
-                    extent: [1.0, 1.0],
-                    rotation: [1.0, 0.0, 0.0, 1.0],
-                    source: FULL_SOURCE,
-                    transform: [[0.0; 4]; 3],
-                }),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            })
-        };
         Self {
             rgba,
             nv12,
-            main_uniform: init_uniform("openuuyc-atlas-main"),
-            overlay_uniform: init_uniform("openuuyc-atlas-overlay"),
+            main_uniform: create_atlas_uniform(device, "openuuyc-atlas-main"),
+            overlay_uniforms: vec![create_atlas_uniform(device, "openuuyc-atlas-overlay")],
             cached_gen: 0,
             cached_main_bg: None,
-            cached_overlay_bg: None,
+            cached_overlay_bgs: Vec::new(),
         }
     }
 
@@ -1039,7 +1061,7 @@ impl AtlasWindowRenderer {
         }
     }
 
-    /// 按归一化 `slot_uv = [x, y, w, h]`（相对逻辑图集）复合裁剪并绘制主窗口与可选 Wayland 浮层。
+    /// 按归一化 `slot_uv = [x, y, w, h]`（相对逻辑图集）复合裁剪并依次绘制主窗口与全部 Wayland 浮层。
     pub(crate) fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -1049,7 +1071,7 @@ impl AtlasWindowRenderer {
         target: (u32, u32),
         main_placement: VideoPlacement,
         main_uv: [f32; 4],
-        overlay: Option<(VideoPlacement, [f32; 4])>,
+        overlays: &[(VideoPlacement, [f32; 4], f32)],
     ) {
         let Some(frame) = shared.frame.as_ref() else {
             return;
@@ -1057,16 +1079,31 @@ impl AtlasWindowRenderer {
         if target.0 == 0 || target.1 == 0 {
             return;
         }
+        while self.overlay_uniforms.len() < overlays.len() {
+            self.overlay_uniforms
+                .push(create_atlas_uniform(device, "openuuyc-atlas-overlay"));
+        }
         if self.cached_gen != shared.texture_generation || self.cached_main_bg.is_none() {
-            self.cached_main_bg = Some(self.build_bind_group(device, shared, frame, &self.main_uniform));
-            self.cached_overlay_bg = Some(self.build_bind_group(device, shared, frame, &self.overlay_uniform));
+            self.cached_main_bg =
+                Some(self.build_bind_group(device, shared, frame, &self.main_uniform));
+            self.cached_overlay_bgs.clear();
             self.cached_gen = shared.texture_generation;
+        }
+        while self.cached_overlay_bgs.len() < self.overlay_uniforms.len() {
+            let idx = self.cached_overlay_bgs.len();
+            self.cached_overlay_bgs.push(self.build_bind_group(
+                device,
+                shared,
+                frame,
+                &self.overlay_uniforms[idx],
+            ));
         }
 
         let draw_one = |uniform: &wgpu::Buffer,
                         bg: &(bool, wgpu::BindGroup),
                         placement: VideoPlacement,
                         slot_uv: [f32; 4],
+                        corner_radius_px: f32,
                         pass: &mut wgpu::RenderPass<'static>| {
             let width = target.0 as f32;
             let height = target.1 as f32;
@@ -1088,6 +1125,7 @@ impl AtlasWindowRenderer {
                     rotation: uv_rotation(placement.rotation),
                     source,
                     transform: frame.transform,
+                    rect_px: [placement.width, placement.height, corner_radius_px, 0.0],
                 }),
             );
             let program = if bg.0 { &self.nv12 } else { &self.rgba };
@@ -1097,12 +1135,15 @@ impl AtlasWindowRenderer {
         };
 
         if let Some(bg) = self.cached_main_bg.as_ref() {
-            draw_one(&self.main_uniform, bg, main_placement, main_uv, pass);
+            draw_one(&self.main_uniform, bg, main_placement, main_uv, 0.0, pass);
         }
-        if let Some((ov_placement, ov_uv)) = overlay
-            && let Some(bg) = self.cached_overlay_bg.as_ref()
-        {
-            draw_one(&self.overlay_uniform, bg, ov_placement, ov_uv, pass);
+        for (i, &(ov_placement, ov_uv, corner_radius_px)) in overlays.iter().enumerate() {
+            if let (Some(uniform), Some(bg)) = (
+                self.overlay_uniforms.get(i),
+                self.cached_overlay_bgs.get(i),
+            ) {
+                draw_one(uniform, bg, ov_placement, ov_uv, corner_radius_px, pass);
+            }
         }
     }
 }

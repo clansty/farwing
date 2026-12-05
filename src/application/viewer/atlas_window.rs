@@ -1000,32 +1000,42 @@ fn render_linux_proxy(
     };
     let sx = dst_w / slot.logical_width.max(1) as f32;
     let sy = dst_h / slot.logical_height.max(1) as f32;
-    let overlay = proxy.overlays.last().map(|ov| {
-        let ov_slot = layout
-            .slots
-            .iter()
-            .find(|s| s.window_id == ov.slot.window_id)
-            .unwrap_or(&ov.slot);
-        let ox = dst_x + (ov_slot.rel_x as f32) * sx;
-        let oy = dst_y + (ov_slot.rel_y as f32) * sy;
-        let ow = ((ov_slot.logical_width as f32) * sx).max(1.0);
-        let oh = ((ov_slot.logical_height as f32) * sy).max(1.0);
-        (
-            VideoPlacement {
-                x: ox,
-                y: oy,
-                width: ow,
-                height: oh,
-                rotation: 0,
-            },
-            [
-                ov_slot.atlas_x as f32 / aw,
-                ov_slot.atlas_y as f32 / ah,
-                ov_slot.atlas_w as f32 / aw,
-                ov_slot.atlas_h as f32 / ah,
-            ],
-        )
-    });
+    let overlays: Vec<(VideoPlacement, [f32; 4], f32)> = proxy
+        .overlays
+        .iter()
+        .filter_map(|ov| {
+            // 新弹出的浮层尚未包含在当前帧对应的布局中时跳过，防止跨帧 UV 采样到旧内容或空白黑块。
+            let ov_slot = layout
+                .slots
+                .iter()
+                .find(|s| s.window_id == ov.slot.window_id)?;
+            let ox = dst_x + (ov_slot.rel_x as f32) * sx;
+            let oy = dst_y + (ov_slot.rel_y as f32) * sy;
+            let ow = ((ov_slot.logical_width as f32) * sx).max(1.0);
+            let oh = ((ov_slot.logical_height as f32) * sy).max(1.0);
+            let radius_px = if ov_slot.corner_radius > 0 {
+                (f32::from(ov_slot.corner_radius) / ov_slot.dpi_scale.max(0.5)) * sx.min(sy)
+            } else {
+                0.0
+            };
+            Some((
+                VideoPlacement {
+                    x: ox,
+                    y: oy,
+                    width: ow,
+                    height: oh,
+                    rotation: 0,
+                },
+                [
+                    ov_slot.atlas_x as f32 / aw,
+                    ov_slot.atlas_y as f32 / ah,
+                    ov_slot.atlas_w as f32 / aw,
+                    ov_slot.atlas_h as f32 / ah,
+                ],
+                radius_px,
+            ))
+        })
+        .collect();
 
     let view = frame
         .texture
@@ -1062,7 +1072,7 @@ fn render_linux_proxy(
             (linux.config.width, linux.config.height),
             main_placement,
             main_uv,
-            overlay,
+            &overlays,
         );
     }
     graphics.queue().submit(Some(encoder.finish()));
@@ -1095,6 +1105,7 @@ mod tests {
             dpi_scale: 1.0,
             rel_x: 0,
             rel_y: 0,
+            corner_radius: 0,
             icon_png_b64: None,
         }
     }

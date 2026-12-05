@@ -698,5 +698,7 @@ pub(crate) fn list_popups_for_pids(
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM((&raw mut ctx) as isize));
     }
+    // EnumWindows 按桌面 Z-order 从顶层到底层遍历，反转为先画底层母菜单再画顶层子菜单。
+    ctx.results.reverse();
     ctx.results
 }

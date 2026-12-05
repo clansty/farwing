@@ -28,6 +28,7 @@ pub(crate) struct WindowCaptureSpec {
     pub dpi_scale: f32,
     pub rel_x: i32,
     pub rel_y: i32,
+    pub corner_radius: u16,
     pub icon_png_b64: Option<String>,
 }
 
@@ -138,7 +139,7 @@ fn find_free_aligned_spot(
     None
 }
 
-/// 在现有画布内尽量原地保留已有窗口坐标，并将新弹出的菜单/浮层放入空闲对齐区域，消除其它窗口抽搐。
+/// 在现有画布内尽量原地保留已有窗口坐标，并将新弹出的菜单/浮层放入空闲对齐区域，同时严格保持输入 Z-order，消除多级子菜单覆盖错乱。
 fn try_reuse_layout(
     windows: &[WindowCaptureSpec],
     existing: &[AtlasSlot],
@@ -149,12 +150,12 @@ fn try_reuse_layout(
         return None;
     }
     let single_existing = existing.len() == 1 && windows.len() == 1;
-    let mut reused = Vec::with_capacity(windows.len());
-    let mut pending_new = Vec::new();
+    let mut placed_with_order: Vec<(usize, AtlasSlot)> = Vec::with_capacity(windows.len());
+    let mut pending_new: Vec<(usize, &WindowCaptureSpec)> = Vec::new();
 
-    for win in windows {
+    for (idx, win) in windows.iter().enumerate() {
         let Some(prev) = existing.iter().find(|s| s.window_id == win.window_id) else {
-            pending_new.push(win);
+            pending_new.push((idx, win));
             continue;
         };
         let prev_cell_w = align_up(prev.atlas_w.saturating_add(ATLAS_PADDING), ATLAS_ALIGN);
@@ -197,25 +198,28 @@ fn try_reuse_layout(
             dpi_scale: win.dpi_scale.max(0.5),
             rel_x: win.rel_x,
             rel_y: win.rel_y,
+            corner_radius: win.corner_radius,
             icon_png_b64: win.icon_png_b64.clone(),
         };
-        if reused.iter().any(|b| {
+        if placed_with_order.iter().any(|(_, b)| {
             slot_overlaps(slot.atlas_x, slot.atlas_y, slot.atlas_w, slot.atlas_h, b)
         }) {
             return None;
         }
-        reused.push(slot);
+        placed_with_order.push((idx, slot));
     }
 
-    if reused.is_empty() {
+    if placed_with_order.is_empty() {
         return None;
     }
 
-    for win in pending_new {
+    let mut placed_refs: Vec<AtlasSlot> =
+        placed_with_order.iter().map(|(_, s)| s.clone()).collect();
+    for (idx, win) in pending_new {
         let need_w = win.physical_width.clamp(2, MAX_ATLAS_W);
         let need_h = win.physical_height.clamp(2, MAX_ATLAS_H);
-        let (x, y) = find_free_aligned_spot(&reused, need_w, need_h, canvas_w, canvas_h)?;
-        reused.push(AtlasSlot {
+        let (x, y) = find_free_aligned_spot(&placed_refs, need_w, need_h, canvas_w, canvas_h)?;
+        let slot = AtlasSlot {
             window_id: win.window_id,
             parent_window_id: win.parent_window_id,
             pid: win.pid,
@@ -235,9 +239,15 @@ fn try_reuse_layout(
             dpi_scale: win.dpi_scale.max(0.5),
             rel_x: win.rel_x,
             rel_y: win.rel_y,
+            corner_radius: win.corner_radius,
             icon_png_b64: win.icon_png_b64.clone(),
-        });
+        };
+        placed_refs.push(slot.clone());
+        placed_with_order.push((idx, slot));
     }
+
+    placed_with_order.sort_by_key(|(idx, _)| *idx);
+    let reused: Vec<AtlasSlot> = placed_with_order.into_iter().map(|(_, s)| s).collect();
 
     // 仅当全部是主窗口且既无弹窗离开也无弹窗进入、而画布显著过大时才收缩，避免关闭右键菜单导致主窗重排抽搐。
     let all_main_only = windows.iter().all(|w| w.kind == WindowKind::Main)
@@ -258,19 +268,19 @@ fn pack_with_scale(
     max_h: u32,
     allow_crop: bool,
 ) -> (Vec<AtlasSlot>, usize) {
-    // 按高度降序排列以提高 Shelf 填充率，同高度按 window_id 稳定排序。
+    // 按高度降序排列以提高 Shelf 填充率，排完后还原输入顺序以维持 Z-order。
     let mut order: Vec<usize> = (0..windows.len()).collect();
     order.sort_by(|&a, &b| {
         windows[b]
             .physical_height
             .cmp(&windows[a].physical_height)
-            .then_with(|| windows[a].window_id.cmp(&windows[b].window_id))
+            .then_with(|| a.cmp(&b))
     });
 
     let mut cursor_x = 0u32;
     let mut cursor_y = 0u32;
     let mut row_h = 0u32;
-    let mut slots = Vec::with_capacity(windows.len());
+    let mut placed_with_order: Vec<(usize, AtlasSlot)> = Vec::with_capacity(windows.len());
     let mut truncated = 0usize;
 
     for idx in order {
@@ -309,28 +319,32 @@ fn pack_with_scale(
             continue;
         }
 
-        slots.push(AtlasSlot {
-            window_id: win.window_id,
-            parent_window_id: win.parent_window_id,
-            pid: win.pid,
-            kind: win.kind,
-            app_name: win.app_name.clone(),
-            title: win.title.clone(),
-            atlas_x: cursor_x,
-            atlas_y: cursor_y,
-            atlas_w: draw_w,
-            atlas_h: draw_h,
-            logical_width: win.logical_width.max(1),
-            logical_height: win.logical_height.max(1),
-            min_logical_width: win.min_logical_width.max(1),
-            min_logical_height: win.min_logical_height.max(1),
-            max_logical_width: win.max_logical_width,
-            max_logical_height: win.max_logical_height,
-            dpi_scale: win.dpi_scale.max(0.5),
-            rel_x: win.rel_x,
-            rel_y: win.rel_y,
-            icon_png_b64: win.icon_png_b64.clone(),
-        });
+        placed_with_order.push((
+            idx,
+            AtlasSlot {
+                window_id: win.window_id,
+                parent_window_id: win.parent_window_id,
+                pid: win.pid,
+                kind: win.kind,
+                app_name: win.app_name.clone(),
+                title: win.title.clone(),
+                atlas_x: cursor_x,
+                atlas_y: cursor_y,
+                atlas_w: draw_w,
+                atlas_h: draw_h,
+                logical_width: win.logical_width.max(1),
+                logical_height: win.logical_height.max(1),
+                min_logical_width: win.min_logical_width.max(1),
+                min_logical_height: win.min_logical_height.max(1),
+                max_logical_width: win.max_logical_width,
+                max_logical_height: win.max_logical_height,
+                dpi_scale: win.dpi_scale.max(0.5),
+                rel_x: win.rel_x,
+                rel_y: win.rel_y,
+                corner_radius: win.corner_radius,
+                icon_png_b64: win.icon_png_b64.clone(),
+            },
+        ));
 
         // 下一槽位起点按 padding + 64px 对齐推进，隔离编码宏块与线性采样边界。
         let step_w = align_up(draw_w.saturating_add(ATLAS_PADDING), ATLAS_ALIGN);
@@ -339,6 +353,8 @@ fn pack_with_scale(
         row_h = row_h.max(step_h);
     }
 
+    placed_with_order.sort_by_key(|(idx, _)| *idx);
+    let slots = placed_with_order.into_iter().map(|(_, s)| s).collect();
     (slots, truncated)
 }
 
@@ -431,6 +447,7 @@ mod tests {
             dpi_scale: 1.0,
             rel_x: 0,
             rel_y: 0,
+            corner_radius: 0,
             icon_png_b64: None,
         }
     }
@@ -575,5 +592,46 @@ mod tests {
         assert_eq!(after_menu.atlas_height, first.atlas_height);
         assert_eq!(after_menu.slots[0].atlas_x, first.slots[0].atlas_x);
         assert_eq!(after_menu.slots[0].atlas_y, first.slots[0].atlas_y);
+    }
+
+    #[test]
+    fn submenu_and_parent_menu_preserve_z_order_across_reuse_and_relayout() {
+        for (parent_h, sub_h) in [(520, 260), (260, 520)] {
+            let main_win = spec(1, 1000, 700);
+            let mut parent_menu = spec(10, 240, parent_h);
+            parent_menu.parent_window_id = 1;
+            parent_menu.kind = WindowKind::Menu;
+            let mut sub_menu = spec(20, 220, sub_h);
+            sub_menu.parent_window_id = 1;
+            sub_menu.kind = WindowKind::Menu;
+
+            let initial = pack_slots(&[main_win.clone()], &[], (0, 0));
+            let with_parent = pack_slots(
+                &[main_win.clone(), parent_menu.clone()],
+                &initial.slots,
+                (initial.atlas_width, initial.atlas_height),
+            );
+            let with_sub_reused = pack_slots(
+                &[main_win.clone(), parent_menu.clone(), sub_menu.clone()],
+                &with_parent.slots,
+                (with_parent.atlas_width, with_parent.atlas_height),
+            );
+            let ids_reused: Vec<u64> = with_sub_reused.slots.iter().map(|s| s.window_id).collect();
+            assert_eq!(ids_reused, vec![1, 10, 20]);
+
+            // 次轮重扫且全部已存在时仍保持 [Main, Parent, Sub]。
+            let next_tick = pack_slots(
+                &[main_win.clone(), parent_menu.clone(), sub_menu.clone()],
+                &with_sub_reused.slots,
+                (with_sub_reused.atlas_width, with_sub_reused.atlas_height),
+            );
+            let ids_next: Vec<u64> = next_tick.slots.iter().map(|s| s.window_id).collect();
+            assert_eq!(ids_next, vec![1, 10, 20]);
+
+            // 强制全量重排（无 existing）也保持输入 Z-order。
+            let full = pack_slots(&[main_win, parent_menu, sub_menu], &[], (0, 0));
+            let ids_full: Vec<u64> = full.slots.iter().map(|s| s.window_id).collect();
+            assert_eq!(ids_full, vec![1, 10, 20]);
+        }
     }
 }

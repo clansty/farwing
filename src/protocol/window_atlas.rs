@@ -73,6 +73,8 @@ pub(crate) struct AtlasSlot {
     pub dpi_scale: f32,
     pub rel_x: i32,
     pub rel_y: i32,
+    #[serde(default)]
+    pub corner_radius: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_png_b64: Option<String>,
 }
@@ -202,6 +204,7 @@ mod tests {
                 dpi_scale: 1.0,
                 rel_x: 0,
                 rel_y: 0,
+                corner_radius: 8,
                 icon_png_b64: None,
             }],
         });

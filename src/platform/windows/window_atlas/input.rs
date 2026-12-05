@@ -168,11 +168,26 @@ fn resolve_hwnd(window_id: u64) -> Option<HWND> {
 
 fn is_popup_hwnd(hwnd: HWND) -> bool {
     let class = catalog::window_class_name(hwnd);
-    if class == "#32768" || class.contains("Menu") {
+    if class == "#32768" || class.contains("Menu") || class.contains("Popup") {
         return true;
     }
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 };
     (style & WS_POPUP.0) != 0 && catalog::window_title(hwnd).is_empty()
+}
+
+fn effective_window_bounds(hwnd: HWND, window_id: u64, bridge: &AtlasBridge) -> Option<(RECT, RECT)> {
+    let (mut vis, win) = catalog::visible_window_bounds(hwnd)?;
+    if let Some((tl, tt, tr, tb)) = bridge.popup_inset(window_id) {
+        let w = vis.right - vis.left;
+        let h = vis.bottom - vis.top;
+        if tl + tr <= (w - 2).max(0) && tt + tb <= (h - 2).max(0) {
+            vis.left += tl;
+            vis.top += tt;
+            vis.right -= tr;
+            vis.bottom -= tb;
+        }
+    }
+    Some((vis, win))
 }
 
 fn activate_window(hwnd: HWND, is_popup: bool) {
@@ -526,8 +541,8 @@ fn handle_message(
                 }
                 let flag = mouse_up_flag(button);
                 if let Some(hwnd) = resolve_hwnd(window_id)
-                    && let Some(bounds) =
-                        origin.or_else(|| catalog::visible_window_bounds(hwnd).map(|(b, _)| b))
+                    && let Some(bounds) = origin
+                        .or_else(|| effective_window_bounds(hwnd, window_id, bridge).map(|(b, _)| b))
                 {
                     let (px, py) = bounds_to_screen_point(bounds, nx, ny);
                     send_mouse(px, py, flag, 0);
@@ -552,9 +567,11 @@ fn handle_message(
                     // 拖拽期间冻结按下时刻的窗口矩形作为映射基准，防止自绘拖拽与坐标投影形成反馈发散。
                     let bounds = if *button_down {
                         drag_origin_bounds
-                            .or_else(|| catalog::visible_window_bounds(hwnd).map(|(b, _)| b))
+                            .or_else(|| {
+                                effective_window_bounds(hwnd, window_id, bridge).map(|(b, _)| b)
+                            })
                     } else {
-                        catalog::visible_window_bounds(hwnd).map(|(b, _)| b)
+                        effective_window_bounds(hwnd, window_id, bridge).map(|(b, _)| b)
                     };
                     let Some(bounds) = bounds else {
                         return;
@@ -574,14 +591,15 @@ fn handle_message(
                     }
                 }
                 MouseAction::Down => {
-                    let Some((mut bounds, _)) = catalog::visible_window_bounds(hwnd) else {
+                    let Some((mut bounds, _)) = effective_window_bounds(hwnd, window_id, bridge)
+                    else {
                         return;
                     };
                     let (mut px, mut py) = bounds_to_screen_point(bounds, nx, ny);
                     if !popup
                         && !point_in_work_area(hwnd, px, py)
                         && catalog::ensure_window_on_screen(hwnd)
-                        && let Some((updated, _)) = catalog::visible_window_bounds(hwnd)
+                        && let Some((updated, _)) = effective_window_bounds(hwnd, window_id, bridge)
                     {
                         bounds = updated;
                         (px, py) = bounds_to_screen_point(bounds, nx, ny);
@@ -623,14 +641,14 @@ fn handle_message(
                 return;
             };
             let popup = is_popup_hwnd(hwnd);
-            let Some((mut bounds, _)) = catalog::visible_window_bounds(hwnd) else {
+            let Some((mut bounds, _)) = effective_window_bounds(hwnd, window_id, bridge) else {
                 return;
             };
             let (mut px, mut py) = bounds_to_screen_point(bounds, nx, ny);
             if !popup
                 && !point_in_work_area(hwnd, px, py)
                 && catalog::ensure_window_on_screen(hwnd)
-                && let Some((updated, _)) = catalog::visible_window_bounds(hwnd)
+                && let Some((updated, _)) = effective_window_bounds(hwnd, window_id, bridge)
             {
                 bounds = updated;
                 (px, py) = bounds_to_screen_point(bounds, nx, ny);

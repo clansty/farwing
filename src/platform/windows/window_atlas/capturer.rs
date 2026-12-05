@@ -2,7 +2,7 @@
 use super::catalog;
 use super::packer::{WindowCaptureSpec, pack_slots};
 use super::wgc::{WgcContext, WgcFrameSignal, WgcPoll, WgcWindowSession};
-use crate::features::window_atlas::{AtlasBridge, lookup_bridge};
+use crate::features::window_atlas::{AtlasBridge, PopupTrim, detect_popup_trim, lookup_bridge};
 use crate::media::capture::Screen;
 use crate::platform::windows::capture::{Frame, create_device, encoding_adapters};
 use crate::platform::windows::preprocess::{Converter, Request};
@@ -15,10 +15,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC,
-    HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SRCCOPY,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ,
+    MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -34,6 +33,7 @@ struct GdiFallback {
     src_dc: HDC,
     src_bmp: HBITMAP,
     src_old: HGDIOBJ,
+    src_bits: *mut core::ffi::c_void,
     src_w: i32,
     src_h: i32,
     dib_dc: HDC,
@@ -67,6 +67,7 @@ impl GdiFallback {
                 src_dc,
                 src_bmp: HBITMAP::default(),
                 src_old: HGDIOBJ::default(),
+                src_bits: std::ptr::null_mut(),
                 src_w: 0,
                 src_h: 0,
                 dib_dc,
@@ -82,7 +83,11 @@ impl GdiFallback {
 
     unsafe fn ensure_src(&mut self, w: i32, h: i32) -> Result<()> {
         unsafe {
-            if self.src_w == w && self.src_h == h && !self.src_bmp.0.is_null() {
+            if self.src_w == w
+                && self.src_h == h
+                && !self.src_bmp.0.is_null()
+                && !self.src_bits.is_null()
+            {
                 return Ok(());
             }
             if !self.src_old.0.is_null() {
@@ -92,11 +97,33 @@ impl GdiFallback {
             if !self.src_bmp.0.is_null() {
                 let _ = DeleteObject(self.src_bmp.into());
                 self.src_bmp = HBITMAP::default();
+                self.src_bits = std::ptr::null_mut();
             }
-            let bmp = CreateCompatibleBitmap(self.screen_dc, w, h);
-            ensure!(!bmp.0.is_null(), "创建 PrintWindow 源位图失败");
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down BGRA，方便直接读取 Alpha 与边缘阴影像素
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(
+                Some(self.src_dc),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )?;
+            ensure!(!bmp.0.is_null() && !bits.is_null(), "创建 PrintWindow 源 DIB 失败");
             self.src_old = SelectObject(self.src_dc, bmp.into());
             self.src_bmp = bmp;
+            self.src_bits = bits;
             self.src_w = w;
             self.src_h = h;
             Ok(())
@@ -172,8 +199,11 @@ impl GdiFallback {
         alive
     }
 
-    /// 以 1:1 原始像素抓取窗口裁剪区域到 BGRA DIB，由 GPU Shader 负责缩放到目标槽位，不再在 CPU 做 HALFTONE StretchBlt。
-    fn capture_1to1(&mut self, window_id: u64, hwnd: HWND) -> Option<(&[u8], u32, u32, u64)> {
+    fn render_to_src(
+        &mut self,
+        window_id: u64,
+        hwnd: HWND,
+    ) -> Option<(i32, i32, i32, i32, f64, bool)> {
         unsafe {
             let mut win_rect = RECT::default();
             if GetWindowRect(hwnd, &mut win_rect).is_err() {
@@ -199,6 +229,10 @@ impl GdiFallback {
             if self.ensure_src(win_w, win_h).is_err() {
                 return None;
             }
+            // 清零源 DIB 缓冲，防止透明阴影区域残留上一次抓取的数据。
+            let total_bytes = (win_w as usize) * (win_h as usize) * 4;
+            std::ptr::write_bytes(self.src_bits.cast::<u8>(), 0, total_bytes);
+
             let printed = if self.is_window_responsive(window_id, hwnd) {
                 PrintWindow(hwnd, self.src_dc, PW_RENDERFULLCONTENT).as_bool()
             } else {
@@ -209,6 +243,7 @@ impl GdiFallback {
             let mut src_crop_y = crop_y;
             let mut src_crop_w = crop_w;
             let mut src_crop_h = crop_h;
+            let mut ratio = 1.0f64;
 
             if printed {
                 // 处理 DPI 虚拟化旧窗口在 HiDPI 显示器上的实际渲染尺寸差异。
@@ -220,7 +255,7 @@ impl GdiFallback {
                     && win_dpi >= 72
                     && mon_x > win_dpi + 4
                 {
-                    let ratio = f64::from(win_dpi) / f64::from(mon_x);
+                    ratio = f64::from(win_dpi) / f64::from(mon_x);
                     src_crop_x = ((f64::from(crop_x) * ratio + 0.5) as i32).max(0);
                     src_crop_y = ((f64::from(crop_y) * ratio + 0.5) as i32).max(0);
                     src_crop_w = ((f64::from(crop_w) * ratio + 0.5) as i32).max(16);
@@ -238,6 +273,106 @@ impl GdiFallback {
                     vis_rect.top,
                     SRCCOPY | CAPTUREBLT,
                 );
+            }
+            let _ = GdiFlush();
+
+            Some((src_crop_x, src_crop_y, src_crop_w, src_crop_h, ratio, printed))
+        }
+    }
+
+    fn detect_trim_from_src(
+        &self,
+        src_crop_x: i32,
+        src_crop_y: i32,
+        src_crop_w: i32,
+        src_crop_h: i32,
+        ratio: f64,
+    ) -> Option<PopupTrim> {
+        if self.src_bits.is_null()
+            || self.src_w <= 0
+            || self.src_h <= 0
+            || src_crop_x < 0
+            || src_crop_y < 0
+            || src_crop_w <= 0
+            || src_crop_h <= 0
+            || src_crop_x + src_crop_w > self.src_w
+            || src_crop_y + src_crop_h > self.src_h
+        {
+            return None;
+        }
+        let len = (self.src_w as usize) * (self.src_h as usize) * 4;
+        let src_slice = unsafe { std::slice::from_raw_parts(self.src_bits.cast::<u8>(), len) };
+        let mut trim = detect_popup_trim(
+            src_slice,
+            self.src_w as usize,
+            src_crop_x as usize,
+            src_crop_y as usize,
+            src_crop_w as usize,
+            src_crop_h as usize,
+        )?;
+        if (ratio - 1.0).abs() > 0.01 && ratio > 0.05 {
+            trim.left = ((f64::from(trim.left) / ratio).round() as u32);
+            trim.top = ((f64::from(trim.top) / ratio).round() as u32);
+            trim.right = ((f64::from(trim.right) / ratio).round() as u32);
+            trim.bottom = ((f64::from(trim.bottom) / ratio).round() as u32);
+            if trim.corner_radius > 0 {
+                trim.corner_radius =
+                    ((f64::from(trim.corner_radius) / ratio).round() as u16).clamp(4, 24);
+            }
+        }
+        Some(trim)
+    }
+
+    fn probe_popup_trim(&mut self, window_id: u64, hwnd: HWND) -> Option<((u32, u32), PopupTrim)> {
+        let (sx, sy, sw, sh, ratio, printed) = self.render_to_src(window_id, hwnd)?;
+        if !printed {
+            return None;
+        }
+        let raw_size = (sw.max(2) as u32, sh.max(2) as u32);
+        let trim = self.detect_trim_from_src(sx, sy, sw, sh, ratio)?;
+        Some((raw_size, trim))
+    }
+
+    /// 以 1:1 原始像素抓取窗口裁剪区域到 BGRA DIB，由 GPU Shader 负责缩放到目标槽位，不再在 CPU 做 HALFTONE StretchBlt。
+    fn capture_1to1(
+        &mut self,
+        window_id: u64,
+        hwnd: HWND,
+        is_popup: bool,
+        cached_trim: Option<((u32, u32), PopupTrim)>,
+    ) -> Option<(&[u8], u32, u32, u64, (u32, u32), Option<PopupTrim>)> {
+        unsafe {
+            let (mut src_crop_x, mut src_crop_y, mut src_crop_w, mut src_crop_h, ratio, printed) =
+                self.render_to_src(window_id, hwnd)?;
+            let raw_size = (src_crop_w.max(2) as u32, src_crop_h.max(2) as u32);
+            let mut detected_trim = None;
+            let active_trim = if is_popup && printed {
+                if let Some((sz, t)) = cached_trim.filter(|(sz, _)| *sz == raw_size) {
+                    Some(t)
+                } else {
+                    let probed = self.detect_trim_from_src(
+                        src_crop_x, src_crop_y, src_crop_w, src_crop_h, ratio,
+                    );
+                    detected_trim = probed;
+                    probed
+                }
+            } else {
+                None
+            };
+
+            if let Some(trim) = active_trim
+                && trim.has_trim()
+            {
+                let tl = ((f64::from(trim.left) * ratio).round() as i32).max(0);
+                let tt = ((f64::from(trim.top) * ratio).round() as i32).max(0);
+                let tr = ((f64::from(trim.right) * ratio).round() as i32).max(0);
+                let tb = ((f64::from(trim.bottom) * ratio).round() as i32).max(0);
+                if tl + tr <= (src_crop_w - 16).max(0) && tt + tb <= (src_crop_h - 16).max(0) {
+                    src_crop_x += tl;
+                    src_crop_y += tt;
+                    src_crop_w -= tl + tr;
+                    src_crop_h -= tt + tb;
+                }
             }
 
             let out_w = src_crop_w.max(2);
@@ -261,7 +396,14 @@ impl GdiFallback {
             let len = (out_w as usize) * (out_h as usize) * 4;
             let slice = std::slice::from_raw_parts(self.dib_bits.cast::<u8>(), len);
             let hash = fast_bgra_hash(slice, out_w as usize, out_h as usize);
-            Some((slice, out_w as u32, out_h as u32, hash))
+            Some((
+                slice,
+                out_w as u32,
+                out_h as u32,
+                hash,
+                raw_size,
+                detected_trim,
+            ))
         }
     }
 }
@@ -446,6 +588,7 @@ pub(crate) struct AtlasCapturer {
     wgc_fail_counts: HashMap<u64, (Instant, u32)>,
     gdi: GdiFallback,
     fallback_surfaces: HashMap<u64, Option<FallbackGpuSurface>>,
+    popup_trims: HashMap<u64, ((u32, u32), PopupTrim)>,
 }
 
 // `GdiFallback` 中的 GDI 句柄、`WgcContext` 与 `ID3D11*` 仅由宿主采集工作线程独占访问。
@@ -525,6 +668,7 @@ impl AtlasCapturer {
             wgc_fail_counts: HashMap::new(),
             gdi: GdiFallback::new()?,
             fallback_surfaces: HashMap::new(),
+            popup_trims: HashMap::new(),
         })
     }
 
@@ -747,9 +891,31 @@ impl AtlasCapturer {
             }
 
             if !handled_by_wgc {
-                if let Some((pixels, out_w, out_h, hash)) =
-                    self.gdi.capture_1to1(slot.window_id, hwnd)
+                let is_popup = slot.kind != WindowKind::Main;
+                let cached_trim = self.popup_trims.get(&slot.window_id).copied();
+                if let Some((pixels, out_w, out_h, hash, raw_size, detected_trim)) =
+                    self.gdi
+                        .capture_1to1(slot.window_id, hwnd, is_popup, cached_trim)
                 {
+                    if is_popup && let Some(trim) = detected_trim {
+                        let changed_trim = self
+                            .popup_trims
+                            .get(&slot.window_id)
+                            .is_none_or(|(sz, prev)| *sz != raw_size || *prev != trim);
+                        if changed_trim {
+                            self.popup_trims.insert(slot.window_id, (raw_size, trim));
+                            self.bridge.set_popup_inset(
+                                slot.window_id,
+                                (
+                                    trim.left as i32,
+                                    trim.top as i32,
+                                    trim.right as i32,
+                                    trim.bottom as i32,
+                                ),
+                            );
+                            self.bridge.request_wake();
+                        }
+                    }
                     let slot_entry = self.fallback_surfaces.entry(slot.window_id).or_default();
                     if let Ok((changed, srv)) = FallbackGpuSurface::ensure_and_upload(
                         &self.device,
@@ -926,6 +1092,7 @@ impl AtlasCapturer {
                 dpi_scale: m.dpi_scale,
                 rel_x: 0,
                 rel_y: 0,
+                corner_radius: 0,
                 icon_png_b64,
             });
         }
@@ -935,7 +1102,52 @@ impl AtlasCapturer {
             return Ok(false);
         }
 
-        for popup in catalog::list_popups_for_pids(&shared_pids, &shared_main) {
+        for mut popup in catalog::list_popups_for_pids(&shared_pids, &shared_main) {
+            let popup_hwnd = catalog::id_to_hwnd(popup.window_id);
+            if !self.popup_trims.contains_key(&popup.window_id)
+                && let Some((raw_size, probed)) =
+                    self.gdi.probe_popup_trim(popup.window_id, popup_hwnd)
+            {
+                self.popup_trims.insert(popup.window_id, (raw_size, probed));
+            }
+            let trim = self
+                .popup_trims
+                .get(&popup.window_id)
+                .map(|(_, t)| *t)
+                .unwrap_or_default();
+            if trim.has_trim() {
+                let w = popup.bounds.right - popup.bounds.left;
+                let h = popup.bounds.bottom - popup.bounds.top;
+                let tl = trim.left as i32;
+                let tt = trim.top as i32;
+                let tr = trim.right as i32;
+                let tb = trim.bottom as i32;
+                if tl + tr <= (w - 16).max(0) && tt + tb <= (h - 16).max(0) {
+                    popup.bounds.left += tl;
+                    popup.bounds.top += tt;
+                    popup.bounds.right -= tr;
+                    popup.bounds.bottom -= tb;
+                    if let Some((_, _, parent_rect, _)) = shared_main
+                        .iter()
+                        .find(|(id, ..)| *id == popup.parent_window_id)
+                        .or_else(|| shared_main.first())
+                    {
+                        popup.rel_x = ((popup.bounds.left - parent_rect.left) as f32
+                            / popup.dpi_scale)
+                            .round() as i32;
+                        popup.rel_y = ((popup.bounds.top - parent_rect.top) as f32
+                            / popup.dpi_scale)
+                            .round() as i32;
+                    }
+                    self.bridge
+                        .set_popup_inset(popup.window_id, (tl, tt, tr, tb));
+                } else {
+                    self.bridge.set_popup_inset(popup.window_id, (0, 0, 0, 0));
+                }
+            } else {
+                self.bridge.set_popup_inset(popup.window_id, (0, 0, 0, 0));
+            }
+
             let phys_w = (popup.bounds.right - popup.bounds.left).max(2) as u32;
             let phys_h = (popup.bounds.bottom - popup.bounds.top).max(2) as u32;
             let log_w = ((phys_w as f32) / popup.dpi_scale).round().max(1.0) as u32;
@@ -958,6 +1170,7 @@ impl AtlasCapturer {
                 dpi_scale: popup.dpi_scale,
                 rel_x: popup.rel_x,
                 rel_y: popup.rel_y,
+                corner_radius: trim.corner_radius,
                 icon_png_b64: None,
             });
         }
@@ -1004,10 +1217,20 @@ impl AtlasCapturer {
         if layout_changed {
             let now = Instant::now();
             for slot in &packed.slots {
+                let prev = self.slots.iter().find(|s| s.window_id == slot.window_id);
+                if prev.is_some_and(|p| {
+                    p.atlas_x != slot.atlas_x
+                        || p.atlas_y != slot.atlas_y
+                        || p.atlas_w != slot.atlas_w
+                        || p.atlas_h != slot.atlas_h
+                }) && let Some(Some(entry)) = self.fallback_surfaces.get_mut(&slot.window_id)
+                {
+                    entry.last_hash = None;
+                }
                 if slot.kind != WindowKind::Main {
                     continue;
                 }
-                if let Some(prev) = self.slots.iter().find(|s| s.window_id == slot.window_id) {
+                if let Some(prev) = prev {
                     if prev.title != slot.title {
                         self.wgc_title_changed_at.insert(slot.window_id, now);
                         self.bridge.mark_window_activity(slot.window_id);
@@ -1032,6 +1255,7 @@ impl AtlasCapturer {
                 .retain(|id, _| active_ids.contains(id));
             self.fallback_surfaces
                 .retain(|id, _| active_ids.contains(id));
+            self.popup_trims.retain(|id, _| active_ids.contains(id));
             self.gdi.alive_cache.retain(|id, _| active_ids.contains(id));
             tracing::info!(
                 selected_len = selected.len(),
