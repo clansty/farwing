@@ -488,7 +488,28 @@ pub(super) fn capture_loop(
             // 画面不在采集线程合成光标，指针通道必须继续喂；否则内嵌光标关掉
             // 时主控的光标位置会停住。
             *lock(&pointer) = capture_state.cursor.clone();
-            let Some(raw) = raw? else {
+            let raw = match raw {
+                Ok(raw) => raw,
+                #[cfg(windows)]
+                Err(error)
+                    if error.is::<crate::platform::windows::transfer::pipeline::Unavailable>() =>
+                {
+                    tracing::warn!(%error, "capture sharing unavailable; retaining DXGI with serial encoding");
+                    pipeline = None;
+                    pipeline_key = None;
+                    pipeline_unavailable = true;
+                    cached = None;
+                    last_frame = None;
+                    next_frame_at = None;
+                    encoder = None;
+                    current = None;
+                    transfer = None;
+                    need_keyframe(&keyframe, "pipeline_sharing_unavailable");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(raw) = raw else {
                 continue;
             };
             metrics.new_frames += u64::from(raw.is_new);
