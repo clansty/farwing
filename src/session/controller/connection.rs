@@ -30,6 +30,7 @@ pub(super) struct ResolvedConnection {
     pub(super) refresh_after_upgrade: bool,
     pub(super) background: Option<crate::application::wallpaper::Source>,
     pub(super) takeover: Option<takeover::Approval>,
+    pub(super) power_epoch: u64,
 }
 
 impl ResolvedConnection {
@@ -87,8 +88,16 @@ impl ResolvedConnection {
         cancel: &CancellationToken,
         retries: &mut u32,
     ) -> Result<ControllerConnection> {
+        anyhow::ensure!(
+            crate::platform::suspend::valid(self.power_epoch),
+            "系统休眠已取消本次连接"
+        );
         let key = shared::key(&self.controller_device_id, &self.target_device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
+        anyhow::ensure!(
+            crate::platform::suspend::valid(self.power_epoch),
+            "系统休眠已取消本次连接"
+        );
         if self.refresh_after_upgrade && self.assist.is_none() {
             self.wait_for_updated_target(reporter, cancel).await?;
         }
@@ -559,6 +568,7 @@ pub(super) async fn resolve_connection_with_client(
         codec: profile.codec.label(),
         display_detection_warning,
     };
+    let power = crate::platform::suspend::Bound::new()?;
     Ok(ResolvedConnection {
         client,
         target_device_id,
@@ -575,5 +585,6 @@ pub(super) async fn resolve_connection_with_client(
         refresh_after_upgrade: false,
         background: Some(background),
         takeover,
+        power_epoch: power.epoch(),
     })
 }

@@ -22,6 +22,7 @@ const BUTTONS: [(u8, u8, u8); 5] = [
 ];
 
 pub(crate) struct Engine {
+    power_epoch: u64,
     injector: Injector,
     keys: BTreeSet<u16>,
     /// Keys released by an interruption, owed nothing further but still
@@ -109,6 +110,7 @@ impl Engine {
     ) -> Result<Self> {
         let now = Instant::now();
         Ok(Self {
+            power_epoch: crate::platform::suspend::Bound::new()?.epoch(),
             injector: Injector::open()?,
             keys: BTreeSet::new(),
             parked: BTreeSet::new(),
@@ -225,6 +227,10 @@ impl Engine {
     }
 
     pub fn synchronize(&mut self, geometry: Geometry) -> Result<()> {
+        if !crate::platform::suspend::valid(self.power_epoch) {
+            self.release()?;
+            anyhow::bail!("系统休眠使本次输入会话失效");
+        }
         if geometry != self.geometry {
             self.release()?;
             self.geometry = geometry;

@@ -27,14 +27,16 @@ pub(crate) enum Command {
 #[derive(Clone)]
 pub(crate) struct Handle {
     state: Arc<Mutex<Snapshot>>,
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::Sender<(u64, Command)>,
     enabled: tokio::sync::watch::Sender<bool>,
     stop: CancellationToken,
 }
 impl Handle {
     pub(crate) fn send(&self, command: Command) -> Result<()> {
+        let power = crate::platform::suspend::state();
+        ensure!(!power.suspended, "系统正在休眠，请稍后再试");
         self.commands
-            .try_send(command)
+            .try_send((power.epoch, command))
             .context("请等待当前操作完成")
     }
     pub(crate) fn set_enabled(&self, enabled: bool) {
@@ -162,6 +164,7 @@ async fn connect(
     stop: &CancellationToken,
     takeover: Option<crate::session::controller::takeover::Approval>,
 ) -> Result<ControllerConnection> {
+    let _power = crate::platform::suspend::Cancellation::new(stop)?;
     let list = tokio::select! {biased;_=stop.cancelled()=>anyhow::bail!("已取消连接"),result=client.list_devices()=>result?};
     let current = list
         .my_binded_devices
@@ -193,11 +196,13 @@ async fn run(
     client: Arc<AuthenticatedClient>,
     device: crate::account::api::DeviceInfo,
     network: crate::media::ConnectionMediaOptions,
-    mut commands: mpsc::Receiver<Command>,
+    mut commands: mpsc::Receiver<(u64, Command)>,
     mut enabled: tokio::sync::watch::Receiver<bool>,
     stop: CancellationToken,
     state: Arc<Mutex<Snapshot>>,
 ) -> Result<()> {
+    let mut power = crate::platform::suspend::subscribe()?;
+    let mut power_state = crate::platform::suspend::state();
     let store = client.port_mapping_store(&device.device_id)?;
     let mut rules = store.load()?;
     let mut totals = HashMap::<u64, (u64, u64)>::new();
@@ -212,7 +217,11 @@ async fn run(
     let mut takeover = None;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     loop {
-        if !active || stop.is_cancelled() {
+        let now = *power.borrow_and_update();
+        let transitioned = now.epoch != power_state.epoch;
+        power_state = now;
+        let suspended = power_state.suspended;
+        if !active || stop.is_cancelled() || suspended || transitioned {
             for r in running.values() {
                 r.stop.cancel();
             }
@@ -233,7 +242,7 @@ async fn run(
                 let _ = task.await;
             }
             connection = None;
-            retry = false;
+            retry = active && !suspended && transitioned && !stop.is_cancelled();
             takeover = None;
             lock(&state).takeover = None;
             lock(&state).busy = false;
@@ -241,7 +250,7 @@ async fn run(
                 break;
             }
         }
-        if retry && active && pending.is_none() && connection.is_none() {
+        if retry && active && !suspended && pending.is_none() && connection.is_none() {
             retry = false;
             attempt = stop.child_token();
             let cancel = attempt.clone();
@@ -397,15 +406,19 @@ async fn run(
         tokio::select! {
             biased;
             _=stop.cancelled()=>{},
+            _=power.changed()=>{},
             changed=enabled.changed()=>{
                 if changed.is_err(){stop.cancel();continue;}
                 active=*enabled.borrow_and_update();
-                retry=active && connection.is_none();
+                retry=active && !suspended && connection.is_none();
                 if !active {lock(&state).error=None;}
             },
             _=tick.tick()=>{},
             command=commands.recv()=>{
-                let Some(command)=command else {stop.cancel();continue;};
+                let Some((command_epoch, command))=command else {stop.cancel();continue;};
+                if !crate::platform::suspend::valid(command_epoch) {
+                    continue;
+                }
                 if let Command::Takeover(id, approval) = command {
                     if active && *enabled.borrow() && pending.is_none() && connection.is_none() {
                         let mut snapshot = lock(&state);

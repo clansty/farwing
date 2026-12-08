@@ -23,6 +23,7 @@ pub(super) struct Session {
     owner: Mutex<Option<CancellationToken>>,
     /// 房间只有这一个 socket，终端之类的第二路会话要交给它去开。
     side: tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
+    power_epoch: u64,
 }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,6 +40,7 @@ pub(super) fn get(key: &str) -> Option<Arc<Session>> {
     pool.retain(|_, s| s.strong_count() > 0);
     pool.get(key).and_then(Weak::upgrade).filter(|s| {
         s.ended.borrow().is_none()
+            && crate::platform::suspend::valid(s.power_epoch)
             && lock(&s.owner)
                 .as_ref()
                 .is_none_or(|owner| !owner.is_cancelled())
@@ -136,6 +138,7 @@ impl Session {
         shutdown: Option<oneshot::Sender<()>>,
         task: Option<tokio::task::JoinHandle<Result<()>>>,
         side: tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
+        power_epoch: u64,
     ) -> Arc<Self> {
         let (tx, ended) = watch::channel(None);
         let ended_sender = Mutex::new(Some(tx.clone()));
@@ -165,6 +168,7 @@ impl Session {
             viewing: AtomicBool::new(false),
             owner: Mutex::new(None),
             side,
+            power_epoch,
         });
         {
             let mut jobs = lock(jobs());
@@ -174,6 +178,10 @@ impl Session {
         session
     }
     pub fn lease(self: &Arc<Self>, viewing: bool) -> Result<ForwarderLease> {
+        anyhow::ensure!(
+            crate::platform::suspend::valid(self.power_epoch),
+            "设备会话已因系统休眠结束"
+        );
         let forwarder = if viewing {
             anyhow::ensure!(
                 self.viewing

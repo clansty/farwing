@@ -47,7 +47,6 @@ struct Route {
     fault: Arc<Mutex<Option<String>>>,
     stop: CancellationToken,
 }
-#[derive(Default)]
 pub(crate) struct Transport {
     text: Mutex<Weak<RTCDataChannel>>,
     file: Mutex<Weak<RTCDataChannel>>,
@@ -58,6 +57,23 @@ pub(crate) struct Transport {
     permission: AtomicI32,
     changed: Notify,
     send_lock: tokio::sync::Mutex<()>,
+    power_epoch: u64,
+}
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            text: Mutex::new(Weak::new()),
+            file: Mutex::new(Weak::new()),
+            routes: Mutex::new(HashMap::new()),
+            budget: std::sync::OnceLock::new(),
+            capabilities: Mutex::new((0, 0)),
+            serial: AtomicI32::new(0),
+            permission: AtomicI32::new(0),
+            changed: Notify::new(),
+            send_lock: tokio::sync::Mutex::new(()),
+            power_epoch: crate::platform::suspend::state().epoch,
+        }
+    }
 }
 pub(crate) struct RouteGuard {
     id: i32,
@@ -69,8 +85,12 @@ impl Drop for RouteGuard {
     }
 }
 impl Transport {
+    pub(crate) fn power_epoch(&self) -> u64 {
+        self.power_epoch
+    }
     pub(crate) fn allowed(&self) -> bool {
         self.permission.load(Ordering::Acquire) != 1
+            && crate::platform::suspend::valid(self.power_epoch)
     }
     pub(crate) fn metrics(&self, bytes: &[u8]) -> Result<()> {
         #[derive(prost::Message)]
@@ -111,7 +131,7 @@ impl Transport {
     }
     pub(crate) fn supported(&self) -> bool {
         let (a, b) = *lock(&self.capabilities);
-        a >= 2 && b >= 2
+        a >= 2 && b >= 2 && crate::platform::suspend::valid(self.power_epoch)
     }
     pub(crate) fn wake(&self) {
         self.changed.notify_waiters();

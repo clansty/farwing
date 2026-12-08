@@ -124,6 +124,10 @@ impl Local {
             request.scope == self.scope && request.packets.len() <= 4,
             "文件代理请求无效"
         );
+        if self.engine.as_ref().is_some_and(|engine| !engine.current()) {
+            self.runtime.block_on(self.engine.take().unwrap().close());
+            anyhow::bail!("系统休眠使原文件执行会话失效");
+        }
         if (!request.enabled || request.close || request.revision != self.revision)
             && self.engine.is_some()
         {

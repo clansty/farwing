@@ -1143,7 +1143,9 @@ impl Handle {
     }
     pub(crate) fn requested(&self) -> bool {
         let state = lock(&self.ownership);
-        want_online(&state) && !state.power_executing
+        want_online(&state)
+            && !state.power_executing
+            && !crate::platform::suspend::state().suspended
     }
     /// 同账号远程控制这一路是否开着。远程协助、被单独放行的设备都不算在这里，
     /// 唤醒协助、关机这些能力只跟这一路走。
@@ -1185,6 +1187,7 @@ impl Handle {
             stream_generation: None,
             stop: None,
             assistance: None,
+            power_epoch: None,
         }
     }
     pub(crate) fn last_controlled_interval(&self) -> i64 {
@@ -1205,6 +1208,7 @@ pub(crate) struct Lease {
     stream_generation: Option<u64>,
     stop: Option<tokio_util::sync::CancellationToken>,
     assistance: Option<tokio_util::sync::CancellationToken>,
+    power_epoch: Option<u64>,
 }
 
 /// Unique connection owner. Callback clones only hold the checked lease.
@@ -1321,6 +1325,8 @@ impl Lease {
     }
     fn current(&self, state: &Ownership) -> bool {
         self.current_owner(state)
+            && !crate::platform::suspend::state().suspended
+            && self.power_epoch.is_none_or(crate::platform::suspend::valid)
             && self.stop.as_ref().is_none_or(|stop| !stop.is_cancelled())
             && self
                 .assistance
@@ -1362,6 +1368,7 @@ impl Lease {
         Ok(lease)
     }
     pub(crate) fn peer_lease(&self) -> anyhow::Result<SessionLease> {
+        let power = crate::platform::suspend::Bound::new()?;
         let mut state = lock(&self.handle.ownership);
         anyhow::ensure!(self.current(&state), "本次被控许可已失效");
         anyhow::ensure!(!state.updating, "被控端正在更新，请稍后重新连接");
@@ -1384,6 +1391,7 @@ impl Lease {
             stream_generation: None,
             stop: None,
             assistance: self.assistance.clone(),
+            power_epoch: Some(power.epoch()),
         }))
     }
     pub(crate) fn finish(&self) {

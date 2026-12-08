@@ -423,7 +423,12 @@ pub(super) fn open_source(root: &Path, item: &FileInfo) -> Result<File> {
 }
 // Hold ancestor directory handles without FILE_SHARE_DELETE until finalization.
 // This prevents a selected parent being swapped for a junction during a write.
-pub(super) fn parents(root: &Path, relative: &Path, create: bool) -> Result<Vec<File>> {
+pub(super) fn parents(
+    root: &Path,
+    relative: &Path,
+    create: bool,
+    permitted: &impl Fn() -> bool,
+) -> Result<Vec<File>> {
     let mut locks = Vec::new();
     let mut p = root.to_path_buf();
     let lock_dir = |p: &Path| -> Result<File> {
@@ -437,6 +442,7 @@ pub(super) fn parents(root: &Path, relative: &Path, create: bool) -> Result<Vec<
         for c in parent.components() {
             p.push(c);
             if create && !p.exists() {
+                ensure!(permitted(), "文件操作已撤销");
                 std::fs::create_dir(&p)?;
             }
             locks.push(lock_dir(&p)?);
@@ -456,17 +462,19 @@ pub(super) fn prepare(
     item: &FileInfo,
     policy: i32,
     old: Option<&PartialFile>,
+    permitted: impl Fn() -> bool,
 ) -> Result<Option<Receiving>> {
+    ensure!(permitted(), "文件接收已暂停");
     ensure!(uuid::Uuid::parse_str(key).is_ok(), "续传任务身份无效");
     let rel = safe_relative(&item.rel_path)?;
-    let mut locks = parents(root, &rel, true)?;
+    let mut locks = parents(root, &rel, true, &permitted)?;
     if let Some(old) = old {
         ensure!(old.info == *item, "源文件已变化，不能续传");
         if old.done || old.skipped {
             return Ok(None);
         }
         let target_rel = safe_relative(&old.target)?;
-        locks.extend(parents(root, &target_rel, false)?);
+        locks.extend(parents(root, &target_rel, false, &permitted)?);
         let temp = temp_path(root, &target_rel, key);
         let file = no_follow(OpenOptions::new().read(true).write(true))
             .open(temp)
@@ -511,6 +519,7 @@ pub(super) fn prepare(
         }
     }
     let temp = temp_path(root, &target, key);
+    ensure!(permitted(), "文件接收已暂停");
     let file = no_follow(OpenOptions::new().read(true).write(true).create_new(true)).open(temp)?;
     check_handle(&file, root)?;
     Ok(Some(Receiving {
@@ -536,6 +545,7 @@ pub(super) async fn finish(
     root: &Path,
     key: &str,
     policy: i32,
+    permitted: impl Fn() -> bool,
 ) -> Result<PartialFile> {
     ensure!(
         v.position == v.partial.info.size,
@@ -543,6 +553,7 @@ pub(super) async fn finish(
     );
     v.file.sync_all().await?;
     let file = v.file.into_std().await;
+    ensure!(permitted(), "文件接收已暂停，保留临时文件");
     if let Some(time) = local_time(v.partial.info.modified_time) {
         file.set_modified(time)?;
     }
@@ -566,6 +577,7 @@ pub(super) async fn finish(
             .encode_wide()
             .chain(Some(0))
             .collect::<Vec<_>>();
+        ensure!(permitted(), "文件接收已暂停，保留临时文件");
         unsafe {
             windows::Win32::Storage::FileSystem::MoveFileExW(
                 windows::core::PCWSTR(from.as_ptr()),
@@ -588,6 +600,7 @@ pub(super) async fn finish(
                 "目标文件已存在"
             );
         }
+        ensure!(permitted(), "文件接收已暂停，保留临时文件");
         std::fs::rename(&source, &target).context("无法完成目标文件保存")?;
     }
     v.partial.done = true;
@@ -597,7 +610,7 @@ pub(super) fn cleanup(root: &Path, key: &str, items: &[PartialFile]) -> Result<(
     ensure!(uuid::Uuid::parse_str(key).is_ok(), "续传任务身份无效");
     for item in items.iter().filter(|i| !i.done && !i.skipped) {
         let rel = safe_relative(&item.target)?;
-        let _locks = parents(root, &rel, false)?;
+        let _locks = parents(root, &rel, false, &|| true)?;
         let p = temp_path(root, &rel, key);
         match std::fs::symlink_metadata(&p) {
             Ok(m) => {

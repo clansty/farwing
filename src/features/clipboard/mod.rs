@@ -85,6 +85,7 @@ pub(crate) struct Snapshot {
     pub error: Option<String>,
 }
 struct Inner {
+    power_epoch: u64,
     id: u64,
     permitted: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     enabled: AtomicBool,
@@ -230,6 +231,7 @@ impl Clipboard {
             incoming_drops: AtomicU32::new(0),
             drop_pointer: AtomicU32::new(0),
             host_role: AtomicBool::new(false),
+            power_epoch: crate::platform::suspend::state().epoch,
         }))
     }
     pub(crate) async fn publish_files(
@@ -306,6 +308,11 @@ impl Clipboard {
     }
     pub fn set_enabled(&self, enabled: bool) -> Result<()> {
         if enabled {
+            let power = crate::platform::suspend::Bound::new()?;
+            ensure!(
+                power.epoch() == self.0.power_epoch,
+                "系统休眠使原剪贴板会话失效"
+            );
             native::start()?;
         }
         self.0.enabled.store(enabled, Ordering::Release);
@@ -541,7 +548,8 @@ impl Inner {
         self.serial.fetch_add(1, Ordering::Relaxed) as i64
     }
     fn valid(&self, epoch: u64) -> bool {
-        self.active.load(Ordering::Acquire)
+        crate::platform::suspend::valid(self.power_epoch)
+            && self.active.load(Ordering::Acquire)
             && self.epoch.load(Ordering::Acquire) == epoch
             && self.permitted.as_ref().is_none_or(|p| p())
     }

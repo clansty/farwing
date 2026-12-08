@@ -114,6 +114,7 @@ pub(super) async fn resolve(
             Some(format!("本机显示器探测失败：{error}")),
         ),
     };
+    let power = crate::platform::suspend::Bound::new()?;
     let profile = options.resolve(display)?;
     Ok(ResolvedConnection {
         client,
@@ -138,6 +139,7 @@ pub(super) async fn resolve(
         target_version: String::new(),
         refresh_after_upgrade: false,
         background: None,
+        power_epoch: power.epoch(),
         takeover: None,
     })
 }

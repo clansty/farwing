@@ -296,12 +296,16 @@ pub(super) async fn run(
         } else {
             TaskState::Done
         }
-    } else if stop.is_cancelled() {
+    } else if stop.is_cancelled() || !crate::platform::suspend::valid(wire.power_epoch()) {
         TaskState::Paused
     } else {
         TaskState::Failed
     };
-    record.error = if stop.is_cancelled() && wire.supported() && wire.allowed() {
+    record.error = if (stop.is_cancelled()
+        || !crate::platform::suspend::valid(wire.power_epoch()))
+        && wire.supported()
+        && wire.allowed()
+    {
         None
     } else {
         outcome.err().map(|e| format!("{e:#}"))
@@ -594,8 +598,12 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
         let dest = PathBuf::from(&r.destination);
         let folder = r.folder.clone();
         let policy = r.policy;
+        let stop = rpc.stop.clone();
+        let wire = rpc.wire.clone();
         r.local_root = Some(
             tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                let permitted = || !stop.is_cancelled() && wire.allowed() && wire.supported();
+                ensure!(permitted(), "文件接收已暂停");
                 let root = storage::canonical_dir(&dest)?;
                 if folder.is_empty() {
                     return Ok(root);
@@ -613,6 +621,7 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
                     ensure!(!target.exists(), "无法分配目标目录");
                 }
                 if !target.exists() {
+                    ensure!(permitted(), "文件接收已暂停");
                     std::fs::create_dir(&target)?;
                 }
                 storage::canonical_dir(&target)
@@ -651,8 +660,12 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
                 let key = r.key.clone();
                 let policy = r.policy;
                 let item = info.clone();
+                let stop = rpc.stop.clone();
+                let wire = rpc.wire.clone();
                 let prepared = tokio::task::spawn_blocking(move || {
-                    storage::prepare(&dir, &key, &item, policy, old.as_ref())
+                    storage::prepare(&dir, &key, &item, policy, old.as_ref(), || {
+                        !stop.is_cancelled() && wire.allowed() && wire.supported()
+                    })
                 })
                 .await??;
                 let skip = prepared.is_none();
@@ -721,7 +734,10 @@ async fn download(rpc: &mut Rpc, r: &mut Record, repo: &Repository) -> Result<()
                 }
                 let (active, file) = open.take().context("远端完成了未打开的文件")?;
                 ensure!(index == active, "完成文件序号不符");
-                let partial = storage::finish(file, &root, &r.key, r.policy).await?;
+                let partial = storage::finish(file, &root, &r.key, r.policy, || {
+                    !rpc.stop.is_cancelled() && rpc.wire.allowed() && rpc.wire.supported()
+                })
+                .await?;
                 upsert(r, partial);
                 repo.save(r)?;
                 completed.insert(index);

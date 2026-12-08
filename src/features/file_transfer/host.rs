@@ -209,6 +209,7 @@ pub(crate) struct Engine {
     // 主控声明的下载源路径，供随后不带 path 的 send_request 使用；
     // 与传输任务共享，因为两个通道的到达顺序不保证。
     download_path: Arc<Mutex<Option<String>>>,
+    power_epoch: u64,
 }
 struct Task {
     generation: u64,
@@ -224,6 +225,7 @@ impl Engine {
         output: mpsc::Sender<Packet>,
         journal: notices::Journal,
     ) -> Result<Self> {
+        let power = crate::platform::suspend::Bound::new()?;
         Ok(Self {
             journal,
             store: Arc::new(filesystem::Store::new(scope)?),
@@ -235,9 +237,14 @@ impl Engine {
             seen_requests: Default::default(),
             retired_tasks: Default::default(),
             download_path: Default::default(),
+            power_epoch: power.epoch(),
         })
     }
+    pub fn current(&self) -> bool {
+        crate::platform::suspend::valid(self.power_epoch) && !self.stop.is_cancelled()
+    }
     pub async fn receive(&mut self, bytes: &[u8], capabilities: Capabilities) -> Result<()> {
+        ensure!(self.current(), "系统休眠使文件会话失效");
         if let Some(path) = download_path(bytes)? {
             // 一次会话只来一条，而且它到底指什么还没定论（见 send() 里的判断），
             // 所以留在 info 上：这条是查「官方主控的下载请求没有源路径」唯一的线索。
@@ -365,6 +372,7 @@ impl Engine {
         let stop = self.stop.child_token();
         let journal = self.journal.clone();
         let download_path = self.download_path.clone();
+        let power_epoch = self.power_epoch;
         if initial {
             ensure!(self.tasks.len() < 8, "同时传输的文件任务过多");
             let id = message.payload.task().context("文件任务缺少编号")?.task_id;
@@ -404,6 +412,7 @@ impl Engine {
                     capabilities,
                     journal,
                     download_path,
+                    power_epoch,
                 )
                 .await;
                 Some((id, generation))
@@ -413,7 +422,7 @@ impl Engine {
                 let header = message.header;
                 let sending = stop.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    filesystem::operation(message, &store, &stop, capabilities)
+                    filesystem::operation(message, &store, &stop, capabilities, power_epoch)
                 })
                 .await;
                 match result {

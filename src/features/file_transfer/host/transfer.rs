@@ -15,6 +15,7 @@ struct Rpc {
     capabilities: Capabilities,
     progress: notices::Progress,
     download_path: Arc<Mutex<Option<String>>>,
+    power_epoch: u64,
 }
 impl Rpc {
     fn id(&self, index: i32) -> Option<TaskId> {
@@ -25,6 +26,10 @@ impl Rpc {
     }
     async fn send(&self, packet: Packet) -> Result<()> {
         ensure!(packet.data.len() < PAYLOAD_LIMIT, "文件响应过大");
+        ensure!(
+            crate::platform::suspend::valid(self.power_epoch),
+            "系统休眠已中断文件传输"
+        );
         tokio::select! {biased;_=self.stop.cancelled()=>anyhow::bail!("文件任务已暂停"),r=tokio::time::timeout(Duration::from_secs(30),self.output.send(packet))=>{r.context("文件发送队列超时")??;Ok(())}}
     }
     async fn res(&self, value: Res) -> Result<()> {
@@ -90,6 +95,7 @@ pub(super) async fn run(
     capabilities: Capabilities,
     journal: notices::Journal,
     download_path: Arc<Mutex<Option<String>>>,
+    power_epoch: u64,
 ) {
     let task = first.payload.task().expect("checked initial task").task_id;
     let mut rpc = Rpc {
@@ -112,6 +118,7 @@ pub(super) async fn run(
             Payload::Request(Req::ReceiveRequest(_))
         )),
         download_path,
+        power_epoch,
     };
     let key = match &first.payload {
         Payload::Request(Req::ReceiveRequest(v)) => Some(v.task_unique_id.clone()),
@@ -132,18 +139,18 @@ pub(super) async fn run(
     }
     match &result {
         Ok(()) => rpc.progress.terminal(notices::COMPLETE, String::new()),
-        Err(_) if rpc.stop.is_cancelled() => {
+        Err(_) if rpc.stop.is_cancelled() || !crate::platform::suspend::valid(power_epoch) => {
             rpc.progress.terminal(notices::INTERRUPTED, String::new())
         }
         Err(e) => rpc.progress.terminal(notices::FAILED, e.to_string()),
     }
     if let Err(e) = result {
-        if rpc.stop.is_cancelled() {
+        if rpc.stop.is_cancelled() || !crate::platform::suspend::valid(power_epoch) {
             tracing::debug!(task, error=%e,"host file task stopped");
         } else {
             tracing::warn!(task, request=?rpc.reply_header, error=%e,"host file task failed");
         }
-        if !rpc.stop.is_cancelled() {
+        if !rpc.stop.is_cancelled() && crate::platform::suspend::valid(power_epoch) {
             let _ = rpc.result(-1, failure(&e)).await;
         }
     }
@@ -180,6 +187,8 @@ async fn receive(
     );
     let id = v.id.clone();
     let init_store = store.clone();
+    let init_stop = rpc.stop.clone();
+    let power_epoch = rpc.power_epoch;
     let initialized =
         tokio::task::spawn_blocking(move || -> Result<(Record, Vec<Reservation>, Reservation)> {
             v.file_op_strategy = contract::collision_policy(v.file_op_strategy)?;
@@ -208,8 +217,12 @@ async fn receive(
                     init_store.load(&v.task_unique_id)?.is_none(),
                     "任务标识已有记录，请继续原任务或先取消"
                 );
-                let root =
-                    filesystem::receiving_root(&destination, &v.folder_name, v.file_op_strategy)?;
+                let root = filesystem::receiving_root(
+                    &destination,
+                    &v.folder_name,
+                    v.file_op_strategy,
+                    || !init_stop.is_cancelled() && crate::platform::suspend::valid(power_epoch),
+                )?;
                 Record {
                     key: uuid::Uuid::new_v4().to_string(),
                     remote_key: v.task_unique_id,
@@ -285,8 +298,12 @@ async fn receive(
                     let key = record.key.clone();
                     let policy = record.policy;
                     let item = info.clone();
+                    let prepare_stop = rpc.stop.clone();
                     let prepared = tokio::task::spawn_blocking(move || {
-                        storage::prepare(&root, &key, &item, policy, old.as_ref())
+                        storage::prepare(&root, &key, &item, policy, old.as_ref(), || {
+                            !prepare_stop.is_cancelled()
+                                && crate::platform::suspend::valid(power_epoch)
+                        })
                     })
                     .await?;
                     let prepared = match prepared {
@@ -400,7 +417,11 @@ async fn receive(
                     }
                     let (current, p) = open.take().context("未打开的文件不能完成")?;
                     ensure!(current == index, "完成文件编号不符");
-                    let item = storage::finish(p, &record.root, &record.key, record.policy).await?;
+                    let finish_stop = rpc.stop.clone();
+                    let item = storage::finish(p, &record.root, &record.key, record.policy, || {
+                        !finish_stop.is_cancelled() && crate::platform::suspend::valid(power_epoch)
+                    })
+                    .await?;
                     rpc.progress.saved();
                     upsert(&mut record, item);
                     persist(&store, &record).await?;

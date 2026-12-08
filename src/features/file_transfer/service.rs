@@ -137,7 +137,7 @@ pub(crate) enum Command {
 }
 struct Service {
     state: Arc<Mutex<Snapshot>>,
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::Sender<(u64, Command)>,
     stop: CancellationToken,
     windows: tokio::sync::watch::Sender<usize>,
 }
@@ -167,9 +167,11 @@ impl Handle {
         lock(&self.service.state).clone()
     }
     pub fn send(&self, c: Command) -> Result<()> {
+        let power = crate::platform::suspend::state();
+        ensure!(!power.suspended, "系统正在休眠，操作未发送");
         self.service
             .commands
-            .try_send(c)
+            .try_send((power.epoch, c))
             .map_err(|_| anyhow::anyhow!("操作队列已满，请稍后再试"))
     }
 }
@@ -347,7 +349,8 @@ async fn connect(
     stop: &CancellationToken,
     approval: Option<crate::session::controller::takeover::Approval>,
 ) -> Result<ControllerConnection> {
-    let list = tokio::select! {biased;_=stop.cancelled()=>anyhow::bail!("已取消"),v=client.list_devices()=>v?};
+    let _power = crate::platform::suspend::Cancellation::new(stop)?;
+    let list = tokio::select! {biased;_=stop.cancelled()=>anyhow::bail!("已取消连接"),v=client.list_devices()=>v?};
     let d = list
         .my_binded_devices
         .iter()
@@ -369,10 +372,12 @@ async fn run(
     device: crate::account::api::DeviceInfo,
     options: crate::media::ConnectionMediaOptions,
     state: Arc<Mutex<Snapshot>>,
-    mut commands: mpsc::Receiver<Command>,
+    mut commands: mpsc::Receiver<(u64, Command)>,
     mut windows: tokio::sync::watch::Receiver<usize>,
     stop: CancellationToken,
 ) -> Result<()> {
+    let mut power = crate::platform::suspend::subscribe()?;
+    let mut power_state = crate::platform::suspend::state();
     let gate = service_gate(format!("{}:{}", client.device_id(), device.device_id));
     let _owner = tokio::select! {biased;_=stop.cancelled()=>return Ok(()),g=gate.lock()=>g};
     let store = client.file_transfer_store(&device.device_id)?;
@@ -401,8 +406,38 @@ async fn run(
     let mut remote_query = stop.child_token();
     let mut local_query = stop.child_token();
     loop {
+        let now = *power.borrow_and_update();
+        if now != power_state {
+            let asleep = now.suspended || now.epoch != power_state.epoch;
+            power_state = now;
+            if asleep {
+                remote_query.cancel();
+                local_query.cancel();
+                if let Err(error) = pause_all(&repo, &mut running).await {
+                    repo.report(error.to_string());
+                }
+                if let Some(tx) = end.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(task) = alive.take() {
+                    let _ = task.await;
+                }
+                wire = None;
+                connecting = false;
+                approval = None;
+                let mut s = lock(&state);
+                s.connected = false;
+                s.connecting = false;
+                s.remote.busy = false;
+                s.local.busy = false;
+                s.takeover = None;
+                if power_state.suspended {
+                    s.error = Some("系统正在休眠，传输已暂停".into());
+                }
+            }
+        }
         let visible = *windows.borrow_and_update() > 0;
-        if visible && !had_window && wire.is_none() {
+        if visible && !had_window && wire.is_none() && !power_state.suspended {
             connecting = true;
         }
         if !visible && had_window {
@@ -423,7 +458,7 @@ async fn run(
             connecting = false;
             approval = None;
         }
-        if connecting && !stop.is_cancelled() {
+        if connecting && !stop.is_cancelled() && !power_state.suspended {
             {
                 let mut s = lock(&state);
                 s.connecting = true;
@@ -450,6 +485,11 @@ async fn run(
                     result=&mut attempt_future=>break result,
                     changed=windows.changed()=>{
                         if changed.is_err() || *windows.borrow() == 0 {attempt_stop.cancel();}
+                    }
+                    changed=power.changed()=>{
+                        if changed.is_err() || power.borrow().suspended || power.borrow().epoch != power_state.epoch {
+                            attempt_stop.cancel();
+                        }
                     }
                 }
             };
@@ -478,7 +518,10 @@ async fn run(
                 Err(_) => {}
             }
             lock(&state).connecting = false;
-            connecting = cancelled && *windows.borrow() > 0 && !stop.is_cancelled();
+            connecting = cancelled
+                && *windows.borrow() > 0
+                && !stop.is_cancelled()
+                && !power_state.suspended;
         }
         if wire.as_ref().is_some_and(|w| !w.allowed()) {
             for (c, _) in running.values() {
@@ -591,9 +634,10 @@ async fn run(
         }
         let ticking =
             attached || wire.is_some() || !running.is_empty() || !queries.is_empty() || connecting;
-        let command = tokio::select! {
+        let (command_epoch, command) = tokio::select! {
             biased;
             _=stop.cancelled()=>continue,
+            _=power.changed()=>continue,
             _=windows.changed()=>continue,
             _=tick.tick(),if ticking=>continue,
             Some(result)=queries.join_next(),if !queries.is_empty()=>{if let Err(e)=result{repo.report(e.to_string());}continue;},
@@ -609,6 +653,10 @@ async fn run(
         }
 
         let result: Result<()> = async {
+            ensure!(
+                crate::platform::suspend::valid(command_epoch),
+                "系统休眠已取消该操作"
+            );
             match command {
                 Command::PauseAll => {
                     pause_all(&repo, &mut running).await?;
@@ -820,7 +868,7 @@ async fn run(
                     let w = wire.clone();
                     let token = stop.child_token();
                     queries.spawn(async move {
-                        let result = manage(c, w, token).await;
+                        let result = manage(c, w, token, command_epoch).await;
                         let mut s = lock(&repo.view);
                         s.operation_busy = false;
                         s.mutation = s.mutation.wrapping_add(1);
@@ -887,13 +935,14 @@ async fn pause_all(
     let mut records = lock(&repo.records);
     let mut next = records.clone();
     for r in &mut next {
-        if r.state == TaskState::Queued {
+        if matches!(r.state, TaskState::Queued | TaskState::Running) {
             r.state = TaskState::Paused;
         }
     }
-    repo.store.save(&next)?;
+    let saved = repo.store.save(&next);
     *records = next;
     lock(&repo.view).records = records.iter().cloned().map(Arc::new).collect();
+    saved?;
     // An error from one worker must not detach the remainder,
     // otherwise ResumeAll can overlap their unfinished cleanup.
     if let Some(error) = failure {
@@ -990,7 +1039,14 @@ pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
     });
     Ok(entries)
 }
-async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToken) -> Result<()> {
+async fn manage(
+    c: Command,
+    wire: Option<Arc<Transport>>,
+    stop: CancellationToken,
+    power_epoch: u64,
+) -> Result<()> {
+    let mut power = crate::platform::suspend::Bound::new()?;
+    ensure!(power.epoch() == power_epoch, "系统休眠已取消该操作");
     let (remote, path, name, kind) = match c {
         Command::Create(r, p, n) => (r, p, n, 0),
         Command::Rename(r, p, n) => (r, p, n, 1),
@@ -1010,37 +1066,45 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
         );
     }
     if remote {
-        if kind == 0 {
-            tasks::create_directory(wire.context("文件连接未就绪")?, path, name, stop).await?;
-            return Ok(());
-        }
-        let req = match kind {
-            0 => Req::DirCreate(FileDirCreate {
-                path: join_remote(&path, &name),
-            }),
-            1 => {
-                let parent = path
-                    .rsplit_once(['\\', '/'])
-                    .context("不能重命名远端根目录")?
-                    .0;
-                Req::Rename(FileRename {
-                    new_name: join_remote(parent, &name),
-                    path,
-                })
+        let work = async {
+            if kind == 0 {
+                tasks::create_directory(wire.context("文件连接未就绪")?, path, name, stop).await?;
+                return Ok(());
             }
-            2 => Req::RemoveFile(FileRemoveFile { path }),
-            _ => Req::RemoveDir(FileRemoveDir {
-                id: None,
-                path,
-                recursive: true,
-            }),
+            let req = match kind {
+                0 => Req::DirCreate(FileDirCreate {
+                    path: join_remote(&path, &name),
+                }),
+                1 => {
+                    let parent = path
+                        .rsplit_once(['\\', '/'])
+                        .context("不能重命名远端根目录")?
+                        .0;
+                    Req::Rename(FileRename {
+                        new_name: join_remote(parent, &name),
+                        path,
+                    })
+                }
+                2 => Req::RemoveFile(FileRemoveFile { path }),
+                _ => Req::RemoveDir(FileRemoveDir {
+                    id: None,
+                    path,
+                    recursive: true,
+                }),
+            };
+            tasks::operation(wire.context("文件连接未就绪")?, req, stop)
+                .await
+                .map(|_| ())
         };
-        tasks::operation(wire.context("文件连接未就绪")?, req, stop)
-            .await
-            .map(|_| ())
+        tokio::select! {
+            biased;
+            _ = power.interrupted() => anyhow::bail!("系统休眠已取消该操作"),
+            result = work => result,
+        }
     } else {
         tokio::task::spawn_blocking(move || -> Result<()> {
-            ensure!(!stop.is_cancelled(), "文件操作已取消，未执行");
+            let permitted = || !stop.is_cancelled() && crate::platform::suspend::valid(power_epoch);
+            ensure!(permitted(), "文件操作已取消，未执行");
             let p = PathBuf::from(path);
             let parent = storage::canonical_dir(if kind == 0 {
                 &p
@@ -1056,20 +1120,20 @@ async fn manage(c: Command, wire: Option<Arc<Transport>>, stop: CancellationToke
                         .context("文件名无效")?,
                 )?
             };
-            let _locks = storage::parents(&parent, &relative, false)?;
+            let _locks = storage::parents(&parent, &relative, false, &permitted)?;
             let target = parent.join(&relative);
-            ensure!(!stop.is_cancelled(), "文件操作已取消，未执行");
+            ensure!(permitted(), "文件操作已取消，未执行");
             match kind {
                 0 => std::fs::create_dir(target)?,
                 1 => {
                     ensure!(!parent.join(&name).exists(), "目标名称已经存在");
-                    ensure!(!stop.is_cancelled(), "文件操作已取消，未执行");
+                    ensure!(permitted(), "文件操作已取消，未执行");
                     std::fs::rename(target, parent.join(name))?;
                 }
                 2 => std::fs::remove_file(target)?,
                 _ => {
                     let _ = storage::scan(&target, &stop)?;
-                    ensure!(!stop.is_cancelled(), "已取消");
+                    ensure!(permitted(), "已取消");
                     std::fs::remove_dir_all(target)?;
                 }
             }

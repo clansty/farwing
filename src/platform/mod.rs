@@ -91,4 +91,5 @@ impl CompositorLayout {
 }
 
 pub(crate) mod paths;
+pub(crate) mod suspend;
 pub(crate) mod wallpaper;

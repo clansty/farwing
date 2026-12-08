@@ -540,6 +540,11 @@ impl ControllerConnection {
         purpose: crate::session::negotiation::ControlPurpose,
     ) -> Result<Self> {
         let saved_preferences = preferences;
+        let mut awake = crate::platform::suspend::Bound::new()?;
+        let power_epoch = awake.epoch();
+        let power_cancel = cancel.child_token();
+        let _power_guard = crate::platform::suspend::Cancellation::new(&power_cancel)?;
+        let cancel = &power_cancel;
         let _membership_slot = cancellable(cancel, async {
             Ok(account.membership.connecting.lock().await)
         })
@@ -700,13 +705,16 @@ impl ControllerConnection {
             signal_shutdown,
             signal_task,
             requests.clone(),
+            power_epoch,
         );
         let sync = session.peer.stream_control_handle();
         let ended = session.end_waiter();
+        let close_on_sleep = Arc::clone(&session);
         tokio::spawn(async move {
             tokio::select! {
                 _ = ended => {}
                 _ = sync.synchronize_entitlements() => {}
+                _ = awake.interrupted() => close_on_sleep.request_close(),
             }
         });
         let mut connection = Self::from_shared(
