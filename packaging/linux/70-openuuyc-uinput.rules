@@ -14,3 +14,6 @@
 # there would instead let every process in the session read every keystroke the
 # controller sends, passwords included.
 KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"
+# Wayland 登录界面由专用系统用户 openuuyc 运行，logind 不会对它套用 uaccess ACL；
+# 仅放行 openuuyc 用户的写 ACL，避免扩大到整个 input 组。
+KERNEL=="uinput", SUBSYSTEM=="misc", ACTION=="add|change", TEST=="/usr/bin/setfacl", RUN+="/usr/bin/setfacl -m u:openuuyc:rw /dev/uinput"

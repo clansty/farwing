@@ -15,14 +15,24 @@ _openuuyc_virtual_display_note() {
 NOTE
 }
 
+# KMS 采屏辅助程序按需启动，可在缺少 wlr-screencopy、锁屏或 Wayland 登录界面时兜底采集。
+_openuuyc_kms_note() {
+  cat <<'NOTE'
+>>> 要启用 KMS 备用采屏与 Wayland 登录界面被控，请启用：
+    sudo systemctl enable --now openuuyc-kms.socket
+NOTE
+}
+
 post_install() {
   _openuuyc_service_note
   _openuuyc_virtual_display_note
+  _openuuyc_kms_note
   echo
 }
 
 post_upgrade() {
   _openuuyc_service_note
   _openuuyc_virtual_display_note
+  _openuuyc_kms_note
   echo
 }

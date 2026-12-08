@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenUUYC DRM/KMS 采屏辅助程序套接字
+
+[Socket]
+# 路径与 crates/kms/src/protocol.rs 的 DEFAULT_SOCKET 一致。
+ListenStream=/run/openuuyc-kms/control.sock
+# 访问控制不靠文件权限，而是连接后由 SO_PEERCRED + logind 核对对端是否为当前座位
+# 的活动图形用户或处于登录界面的 openuuyc 服务进程（见 crates/kms/src/bin/openuuyc-kms/peer.rs）。
+SocketMode=0666
+
+[Install]
+WantedBy=sockets.target

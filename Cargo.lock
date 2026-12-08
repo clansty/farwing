@@ -3694,6 +3694,7 @@ dependencies = [
  "openuuyc-bootstrap",
  "openuuyc-codec",
  "openuuyc-h264",
+ "openuuyc-kms",
  "openuuyc-nvenc-sys",
  "openuuyc-plugin-api",
  "openuuyc-vkms",
@@ -3799,6 +3800,17 @@ dependencies = [
 [[package]]
 name = "openuuyc-h265-syntax"
 version = "0.1.0"
+
+[[package]]
+name = "openuuyc-kms"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "zbus",
+]
 
 [[package]]
 name = "openuuyc-nvenc-sys"

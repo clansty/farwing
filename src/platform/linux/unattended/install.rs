@@ -10,18 +10,24 @@ use std::path::Path;
 use std::process::Command;
 
 /// 包里程序的位置，服务单元与 pkexec 都按这个路径执行。
+/// 包里程序的位置，服务单元与 pkexec 都按这个路径执行。
 pub(crate) const EXECUTABLE: &str = "/usr/bin/OpenUUYC";
 const PACKAGED_UNIT: &str = "/usr/lib/systemd/system/openuuyc-host.service";
 const SYSUSERS: &str = "/usr/lib/sysusers.d/openuuyc-sysusers.conf";
 const GREETER_ENTRY: &str = "/usr/share/gdm/greeter/autostart/openuuyc-greeter.desktop";
+const KMS_SOCKET_UNITS: [&str; 2] = [
+    "/usr/lib/systemd/system/openuuyc-kms.socket",
+    "/lib/systemd/system/openuuyc-kms.socket",
+];
 
 /// 这台机器上为什么装不了，能装时为 `None`。
 pub(crate) fn unsupported() -> Option<String> {
     if !Path::new(PACKAGED_UNIT).exists() || !Path::new(EXECUTABLE).exists() {
         return Some("需要用 deb 或 AUR 包安装 OpenUUYC（便携运行不提供登录界面被控）".into());
     }
-    if !Path::new(GREETER_ENTRY).exists() {
-        return Some("目前只支持 GDM 登录界面".into());
+    let has_kms = KMS_SOCKET_UNITS.iter().any(|unit| Path::new(unit).exists());
+    if !Path::new(GREETER_ENTRY).exists() && !has_kms {
+        return Some("需要安装 GDM 登录界面自启动条目或 openuuyc-kms.socket".into());
     }
     None
 }
@@ -81,6 +87,29 @@ pub(crate) fn install() -> Result<()> {
     }
     write_owner(owner)?;
     run("systemctl", &["daemon-reload"])?;
+    // 若系统里装着 KMS 采屏套接字单元，顺手启用以便 Wayland 登录界面可直接走 KMS 采集；
+    // 如果还没安装或启用失败（例如只跑 X11 GDM），不阻断安装本身。
+    if KMS_SOCKET_UNITS.iter().any(|unit| Path::new(unit).exists()) {
+        let _ = run("systemctl", &["enable", "--now", "openuuyc-kms.socket"]);
+    }
+    // 给 `/dev/uinput` 触发一次 udev 规则或即时补上 `openuuyc` 用户的 ACL，使服务在
+    // Wayland 登录界面无需重启即可注入输入。
+    if Path::new("/dev/uinput").exists() {
+        let _ = run(
+            "udevadm",
+            &[
+                "trigger",
+                "--subsystem-match=misc",
+                "--sysname-match=uinput",
+            ],
+        );
+        if Path::new("/usr/bin/setfacl").exists() {
+            let _ = run(
+                "setfacl",
+                &["-m", &format!("u:{USER}:rw"), "/dev/uinput"],
+            );
+        }
+    }
     run("systemctl", &["enable", UNIT])?;
     // 更新与修复都重启一次，用上新的程序与属主。
     run("systemctl", &["restart", UNIT])?;

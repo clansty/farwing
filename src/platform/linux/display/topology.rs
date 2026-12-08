@@ -118,7 +118,7 @@ pub(crate) fn output_name(identity: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{identity, output_name};
+    use super::{Backend, Topology, build_drm_outputs, identity, output_name};
 
     #[test]
     fn an_identity_can_be_turned_back_into_the_output_name() {
@@ -127,15 +127,82 @@ mod tests {
         // 已经是不带前缀的名字时原样返回，免得把别的写法弄坏。
         assert_eq!(output_name("eDP-1"), "eDP-1");
     }
+
+    #[test]
+    fn builds_drm_topology_without_display_env() {
+        let raw = vec![
+            openuuyc_kms::drm::ConnectorInfo {
+                card: "/dev/dri/card1".into(),
+                connector_id: 10,
+                name: "DP-1".into(),
+                connected: true,
+                crtc_id: 40,
+                crtc_index: Some(0),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                hz: Some(60),
+                modes: vec![openuuyc_kms::drm::DrmMode {
+                    width: 1920,
+                    height: 1080,
+                    hz: 60,
+                }],
+            },
+            openuuyc_kms::drm::ConnectorInfo {
+                card: "/dev/dri/card1".into(),
+                connector_id: 11,
+                name: "HDMI-A-1".into(),
+                connected: true,
+                crtc_id: 41,
+                crtc_index: Some(1),
+                width: 1280,
+                height: 720,
+                x: 0,
+                y: 0,
+                hz: Some(75),
+                modes: vec![],
+            },
+            openuuyc_kms::drm::ConnectorInfo {
+                card: "/dev/dri/card1".into(),
+                connector_id: 12,
+                name: "DP-2".into(),
+                connected: false,
+                crtc_id: 0,
+                crtc_index: None,
+                width: 0,
+                height: 0,
+                x: 0,
+                y: 0,
+                hz: None,
+                modes: vec![],
+            },
+        ];
+        let topology = Topology {
+            backend: Backend::Drm {
+                outputs: build_drm_outputs(raw),
+                active_only: true,
+            },
+        };
+        let monitors = topology.monitors();
+        assert_eq!(monitors.len(), 2);
+        assert!(monitors[0].primary);
+        assert_eq!((monitors[0].left, monitors[0].width), (0, 1920));
+        assert!(!monitors[1].primary);
+        assert_eq!((monitors[1].left, monitors[1].width), (1920, 1280));
+        let targets = topology.targets().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(topology.xwayland());
+    }
 }
 
-struct Output {
+struct X11Output {
     id: randr::Output,
     name: String,
     info: GetOutputInfoReply,
     crtc: Option<GetCrtcInfoReply>,
 }
-impl Output {
+impl X11Output {
     fn identity(&self) -> String {
         identity(&self.name)
     }
@@ -150,16 +217,36 @@ impl Output {
     }
 }
 
-/// One consistent read of the server's RandR state.
-pub(crate) struct Topology {
+struct X11Topology {
     connection: RustConnection,
     root: Window,
     config_timestamp: u32,
     crtcs: Vec<randr::Crtc>,
     modes: Vec<ModeInfo>,
-    outputs: Vec<Output>,
+    outputs: Vec<X11Output>,
     primary: randr::Output,
     active_only: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DrmOutput {
+    info: openuuyc_kms::drm::ConnectorInfo,
+    left: i32,
+    top: i32,
+    primary: bool,
+}
+
+enum Backend {
+    X11(X11Topology),
+    Drm {
+        outputs: Vec<DrmOutput>,
+        active_only: bool,
+    },
+}
+
+/// One consistent read of the server's RandR (or DRM fallback) state.
+pub(crate) struct Topology {
+    backend: Backend,
 }
 
 fn connect() -> Result<(RustConnection, Window)> {
@@ -203,21 +290,180 @@ fn sideways(rotation: Rotation) -> bool {
     rotation & (Rotation::ROTATE90 | Rotation::ROTATE270) != Rotation::from(0u16)
 }
 
+fn build_drm_outputs(raw: Vec<openuuyc_kms::drm::ConnectorInfo>) -> Vec<DrmOutput> {
+    let mut next_left = 0i32;
+    let mut assigned_primary = false;
+    raw.into_iter()
+        .map(|info| {
+            let active = info.connected && info.crtc_id != 0 && info.width > 0 && info.height > 0;
+            let (left, primary) = if active {
+                let left = next_left;
+                next_left = next_left.saturating_add(info.width as i32);
+                let primary = !assigned_primary;
+                assigned_primary = true;
+                (left, primary)
+            } else {
+                (0, false)
+            };
+            DrmOutput {
+                info,
+                left,
+                top: 0,
+                primary,
+            }
+        })
+        .collect()
+}
+
 impl Topology {
-    /// Whether the X server is Xwayland rather than a real X server.
+    /// Whether the X server is Xwayland rather than a real X server (or read-only DRM).
     ///
     /// Xwayland advertises itself through an extension of the same name. Its
     /// RandR is a shim over the Wayland compositor, whose modes cannot be
     /// changed from X, so callers must not treat a refused mode as fatal.
     pub(crate) fn xwayland(&self) -> bool {
-        self.connection
-            .query_extension(b"XWAYLAND")
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .is_some_and(|reply| reply.present)
+        match &self.backend {
+            Backend::X11(x11) => x11
+                .connection
+                .query_extension(b"XWAYLAND")
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.present),
+            Backend::Drm { .. } => true,
+        }
     }
 
     pub(crate) fn query(active_only: bool) -> Result<Self> {
+        if std::env::var_os("DISPLAY").is_none() {
+            let outputs = openuuyc_kms::enumerate_outputs().context("无 DISPLAY 且枚举 DRM 显示输出失败")?;
+            return Ok(Self {
+                backend: Backend::Drm {
+                    outputs: build_drm_outputs(outputs),
+                    active_only,
+                },
+            });
+        }
+        Ok(Self {
+            backend: Backend::X11(X11Topology::query(active_only)?),
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<SavedTopology> {
+        match &self.backend {
+            Backend::X11(x11) => x11.snapshot(),
+            Backend::Drm { outputs, .. } => {
+                let mut result = SavedTopology::default();
+                for output in outputs {
+                    if !(output.info.connected
+                        && output.info.crtc_id != 0
+                        && output.info.width > 0
+                        && output.info.height > 0)
+                    {
+                        continue;
+                    }
+                    result.targets.push(SavedTarget {
+                        identity: identity(&output.info.name),
+                        source_group: format!("crtc/{}", output.info.crtc_id),
+                        left: output.left,
+                        top: output.top,
+                        width: output.info.width,
+                        height: output.info.height,
+                        rotation: 1,
+                        refresh_numerator: output.info.hz.unwrap_or(60),
+                        refresh_denominator: 1,
+                        scan_line_ordering: 1,
+                    });
+                }
+                Ok(result)
+            }
+        }
+    }
+
+    /// The targets without the Windows split between cheap metadata and the
+    /// mode list: RandR/DRM reports modes with the outputs at no extra cost.
+    pub(crate) fn metadata(&self) -> Result<Vec<Target>> {
+        self.targets()
+    }
+
+    pub(crate) fn targets(&self) -> Result<Vec<Target>> {
+        match &self.backend {
+            Backend::X11(x11) => x11.targets(),
+            Backend::Drm {
+                outputs,
+                active_only,
+            } => Ok(outputs
+                .iter()
+                .filter(|output| {
+                    output.info.connected
+                        && (!*active_only
+                            || (output.info.crtc_id != 0
+                                && output.info.width > 0
+                                && output.info.height > 0))
+                })
+                .map(|output| {
+                    let active = output.info.crtc_id != 0
+                        && output.info.width > 0
+                        && output.info.height > 0;
+                    let modes = output
+                        .info
+                        .modes
+                        .iter()
+                        .map(|m| Mode {
+                            width: m.width,
+                            height: m.height,
+                            hz: m.hz,
+                        })
+                        .collect();
+                    Target {
+                        identity: identity(&output.info.name),
+                        name: output.info.name.clone(),
+                        source: output.info.name.clone(),
+                        adapter: 0,
+                        adapter_path: String::new(),
+                        target: output.info.connector_id,
+                        source_adapter: 0,
+                        source_id: output.info.crtc_id,
+                        preferred_mode: None,
+                        active,
+                        available: output.info.connected,
+                        virtual_provider: None,
+                        modes,
+                        dpi: None,
+                    }
+                })
+                .collect()),
+        }
+    }
+
+    /// The active outputs, in the capture's terms.
+    pub(crate) fn monitors(&self) -> Vec<Monitor> {
+        match &self.backend {
+            Backend::X11(x11) => x11.monitors(),
+            Backend::Drm { outputs, .. } => outputs
+                .iter()
+                .filter(|output| {
+                    output.info.connected
+                        && output.info.crtc_id != 0
+                        && output.info.width > 0
+                        && output.info.height > 0
+                })
+                .map(|output| Monitor {
+                    identity: identity(&output.info.name),
+                    name: output.info.name.clone(),
+                    left: output.left,
+                    top: output.top,
+                    width: output.info.width,
+                    height: output.info.height,
+                    hz: output.info.hz,
+                    primary: output.primary,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl X11Topology {
+    fn query(active_only: bool) -> Result<Self> {
         let (connection, root) = connect()?;
         let resources = connection
             .randr_get_screen_resources_current(root)?
@@ -243,7 +489,7 @@ impl Topology {
                         .context("读取显示控制器失败")?,
                 )
             };
-            outputs.push(Output {
+            outputs.push(X11Output {
                 id,
                 name: String::from_utf8_lossy(&info.name).into_owned(),
                 info,
@@ -264,12 +510,12 @@ impl Topology {
     fn mode(&self, id: randr::Mode) -> Option<&ModeInfo> {
         self.modes.iter().find(|mode| mode.id == id)
     }
-    fn visible(&self) -> impl Iterator<Item = &Output> {
+    fn visible(&self) -> impl Iterator<Item = &X11Output> {
         self.outputs
             .iter()
             .filter(|output| output.connected() && (!self.active_only || output.active().is_some()))
     }
-    pub(crate) fn snapshot(&self) -> Result<SavedTopology> {
+    fn snapshot(&self) -> Result<SavedTopology> {
         let mut result = SavedTopology::default();
         for output in &self.outputs {
             let Some(crtc) = output.active() else {
@@ -292,12 +538,7 @@ impl Topology {
         }
         Ok(result)
     }
-    /// The targets without the Windows split between cheap metadata and the
-    /// mode list: RandR reports modes with the outputs at no extra cost.
-    pub(crate) fn metadata(&self) -> Result<Vec<Target>> {
-        self.targets()
-    }
-    pub(crate) fn targets(&self) -> Result<Vec<Target>> {
+    fn targets(&self) -> Result<Vec<Target>> {
         Ok(self
             .visible()
             .map(|output| {
@@ -346,7 +587,7 @@ impl Topology {
             .collect())
     }
     /// The active outputs, in the capture's terms.
-    pub(crate) fn monitors(&self) -> Vec<Monitor> {
+    fn monitors(&self) -> Vec<Monitor> {
         self.outputs
             .iter()
             .filter_map(|output| {
@@ -381,10 +622,16 @@ impl SavedTopology {
     /// Outputs that are no longer connected are returned to the caller.
     pub(crate) fn apply(&self) -> Result<Vec<String>> {
         ensure!(
+            std::env::var_os("DISPLAY").is_some(),
+            "DRM 只读模式不支持修改显示布局"
+        );
+        ensure!(
             !self.targets.is_empty() && self.targets.len() <= 64,
             "无效的目标显示布局"
         );
-        let current = Topology::query(false)?;
+        let Backend::X11(current) = Topology::query(false)?.backend else {
+            bail!("DRM 只读模式不支持修改显示布局");
+        };
         let mut missing = Vec::new();
         let mut plan: Vec<(randr::Crtc, Config)> = Vec::new();
         for saved in &self.targets {
@@ -453,7 +700,7 @@ impl SavedTopology {
     }
 }
 
-impl Topology {
+impl X11Topology {
     /// Send `plan` as the complete CRTC configuration: CRTCs it leaves out are
     /// switched off. The root window is resized around the result.
     fn commit(&self, plan: &[(randr::Crtc, Config)]) -> Result<()> {

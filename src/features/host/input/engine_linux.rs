@@ -281,6 +281,16 @@ impl Engine {
             let (px, py) = point_in(logical, x, y);
             return self.injector.aim(px, py, bounds);
         }
+        // 无 DISPLAY 的会话（如 Wayland 登录界面或纯 KMS 终端桌面）拿不到 xdg-output，
+        // 若不走虚拟绝对指针就会用上一次位置算相对位移从而明显漂移，这里用主机屏
+        // 外接矩形配合 uinput 绝对轴精准定位。
+        if std::env::var_os("DISPLAY").is_none()
+            && self.injector.has_absolute_pointer()
+            && let Some(bounds) = drm_screen_bounds(&self.geometry.screens)
+        {
+            let (px, py) = point_in(rect?, x, y);
+            return self.injector.aim(px, py, bounds);
+        }
         let (px, py) = point_in(rect?, x, y);
         self.injector.move_to(px, py)
     }
@@ -633,6 +643,39 @@ fn compositor_bounds(
     Ok(bounds)
 }
 
+/// 当没有 `DISPLAY` 也没有合成器 `xdg-output` 布局时，按主机屏集合的外接矩形估算绝对指针范围。
+fn drm_screen_bounds(screens: &[Screen]) -> Option<native::Desktop> {
+    let mut left = i32::MAX;
+    let mut top = i32::MAX;
+    let mut right = i32::MIN;
+    let mut bottom = i32::MIN;
+    let mut any = false;
+    for screen in screens {
+        let Ok(rect) = screen.rect() else {
+            continue;
+        };
+        if rect.left >= rect.right || rect.top >= rect.bottom {
+            continue;
+        }
+        left = left.min(rect.left);
+        top = top.min(rect.top);
+        right = right.max(rect.right);
+        bottom = bottom.max(rect.bottom);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    let width = u32::try_from(i64::from(right) - i64::from(left)).ok()?;
+    let height = u32::try_from(i64::from(bottom) - i64::from(top)).ok()?;
+    (width > 0 && height > 0).then_some(native::Desktop {
+        left,
+        top,
+        width,
+        height,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,5 +840,23 @@ mod tests {
                 height: 1080
             }
         );
+    }
+
+    #[test]
+    fn computes_drm_screen_bounds_from_monitor_rectangles() {
+        let screens = [
+            screen(1, (0, 0, 1920, 1080), None),
+            screen(2, (1920, 0, 1280, 720), None),
+        ];
+        assert_eq!(
+            drm_screen_bounds(&screens),
+            Some(native::Desktop {
+                left: 0,
+                top: 0,
+                width: 3200,
+                height: 1080,
+            })
+        );
+        assert_eq!(drm_screen_bounds(&[]), None);
     }
 }

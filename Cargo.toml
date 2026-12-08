@@ -33,13 +33,15 @@ libvulkan1 | libegl1, \
 fonts-noto-cjk | fonts-wqy-microhei | fonts-arphic-uming"""
 # gio（libglib2.0-bin）与 rsvg-convert（librsvg2-bin）用来拼被控端的拖动预览图，
 # 缺了它们拖出去就没有预览图。libsdl2-2.0-0 给主控读手柄，缺了就是「本机没有手柄」。
-recommends = "libpulse0, libpipewire-0.3-0, gnome-keyring | kwalletmanager, libglib2.0-bin, librsvg2-bin, libsdl2-2.0-0"
+recommends = "libpulse0, libpipewire-0.3-0, gnome-keyring | kwalletmanager, libglib2.0-bin, librsvg2-bin, libsdl2-2.0-0, acl"
 suggests = "ethtool"
 assets = [
     ["target/release/OpenUUYC", "usr/bin/", "755"],
     # 被控端加虚拟屏要写 configfs，只有 root 能写，所以另有一个按需启动的系统服务。
     # 它的两个单元由下面的 systemd-units 装进 /usr/lib/systemd/system。
     ["target/release/openuuyc-vkms", "usr/bin/", "755"],
+    # KMS 采屏辅助程序：需要 CAP_SYS_ADMIN 导出合成器主平面的 DMA-BUF，同样按需启动。
+    ["target/release/openuuyc-kms", "usr/bin/", "755"],
     ["packaging/linux/openuuyc.desktop", "usr/share/applications/", "644"],
     ["packaging/linux/70-openuuyc-uinput.rules", "usr/lib/udev/rules.d/", "644"],
     ["packaging/linux/openuuyc.service", "usr/lib/systemd/user/", "644"],
@@ -60,6 +62,7 @@ assets = [
 maintainer-scripts = "packaging/linux"
 systemd-units = [
     { unit-name = "openuuyc-vkms", enable = false, start = false },
+    { unit-name = "openuuyc-kms", enable = false, start = false },
     { unit-name = "openuuyc-host", enable = false, start = false },
 ]
 
@@ -211,6 +214,8 @@ display-info = "0.5.9"
 # 被控端加虚拟屏要写 configfs，只有 root 能写，中间隔一个专用的辅助程序
 # （crates/vkms）。这里用的是它的客户端部分。
 openuuyc-vkms = { path = "crates/vkms" }
+# KMS 采屏辅助程序（crates/kms）：导出主平面 DMA-BUF 并枚举 DRM 输出拓扑。
+openuuyc-kms = { path = "crates/kms" }
 cros-libva = { path = "vendor/cros-libva" }
 # The H.264 syntax and its error kinds for the VA-API slice parameters; the
 # software session itself goes through openuuyc-codec like on Windows.

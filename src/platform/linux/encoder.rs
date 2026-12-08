@@ -6,7 +6,6 @@ use super::capture::{Desktop, Device, Image};
 use super::cuda;
 use crate::media::encoding::{Backend, Capability, Codec, Color, Format, QualityTarget, Rate};
 use anyhow::{Context, Result, bail, ensure};
-use std::os::fd::AsFd;
 
 pub(crate) use crate::media::encoding::{Encoded, FrameTiming};
 
@@ -251,18 +250,10 @@ impl Encoder {
         };
         let rotation = super::capture::rotation_of(transform)
             .context("这块屏的旋转没法在 GPU 上还原")?;
-        let node = super::capture::dmabuf::card_path()?;
+        let node = super::capture::dmabuf::card_path_or_render()?;
         let scaler = super::ffmpeg::drm::Scaler::new(
             &node,
-            &super::ffmpeg::drm::Frame {
-                fd: buffer.prime.as_fd(),
-                // 滤镜图的输入是合成器自己的画布，尺寸得按缓冲自己的来，
-                // 「这块屏看到的尺寸」是旋转之后的事。
-                width: buffer.width,
-                height: buffer.height,
-                stride: buffer.stride,
-                format: buffer.format,
-            },
+            &super::ffmpeg::drm::Frame::from_buffer(buffer),
             rotation,
             size,
         )?;
@@ -381,13 +372,7 @@ impl Encoder {
                     _ => bail!("零拷贝编码器只吃显存帧"),
                 };
                 let scaled = scaler.scale(
-                    &super::ffmpeg::drm::Frame {
-                        fd: buffer.prime.as_fd(),
-                        width: buffer.width,
-                        height: buffer.height,
-                        stride: buffer.stride,
-                        format: buffer.format,
-                    },
+                    &super::ffmpeg::drm::Frame::from_buffer(buffer),
                     timestamp,
                 )?;
                 encoder.encode_hardware(scaled, timestamp, keyframe)

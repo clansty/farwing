@@ -507,15 +507,7 @@ impl Delivered {
                 pixels,
             }),
             Delivered::Dmabuf(buffer) => {
-                let raw = buffer.read_back()?;
-                let row = buffer.width as usize * 4;
-                let mut pixels = Vec::with_capacity(row * buffer.height as usize);
-                for line in raw
-                    .chunks_exact(buffer.stride as usize)
-                    .take(buffer.height as usize)
-                {
-                    pixels.extend_from_slice(&line[..row]);
-                }
+                let pixels = buffer.read_back_bgra()?;
                 Ok(Picture {
                     width: buffer.width,
                     height: buffer.height,

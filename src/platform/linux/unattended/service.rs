@@ -27,11 +27,27 @@ struct Config {
     login_screen: bool,
 }
 
-/// 报到过、已授权的登录界面。
+/// 登录界面采用的显示协议与接入方式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GreeterMode {
+    X11 { display: String },
+    Wayland,
+}
+
+impl std::fmt::Display for GreeterMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::X11 { display } => formatter.write_str(display),
+            Self::Wayland => formatter.write_str("wayland-kms"),
+        }
+    }
+}
+
+/// 报到或自动接管的登录界面。
 #[derive(Clone)]
 struct Greeter {
     session: String,
-    display: String,
+    mode: GreeterMode,
 }
 
 #[derive(Default)]
@@ -309,7 +325,7 @@ fn serve_greeter(channel: &mut Channel, state: &State, credentials: libc::ucred)
         ensure!(inner.synced, "服务还没有可用的账号");
         Ok(Greeter {
             session: session.path,
-            display,
+            mode: GreeterMode::X11 { display },
         })
     })();
     let greeter = match checked {
@@ -322,7 +338,7 @@ fn serve_greeter(channel: &mut Channel, state: &State, credentials: libc::ucred)
     channel.send(&Reply::Grant)?;
     match channel.receive::<Request>()? {
         Some(Request::Granted) => {
-            tracing::info!(display = %greeter.display, session = %greeter.session, "登录界面已授权");
+            tracing::info!(mode = %greeter.mode, session = %greeter.session, "登录界面已授权");
             state.lock().greeter = Some(greeter);
             state.changed.notify_all();
             channel.send(&Reply::Done)
@@ -345,7 +361,7 @@ fn display_belongs(display: &str, uid: u32) -> Result<bool> {
 }
 
 fn supervise(state: &State) -> Result<()> {
-    let mut child: Option<(Child, String)> = None;
+    let mut child: Option<(Child, GreeterMode)> = None;
     let mut next_start = Instant::now();
     let mut next_adopt = Instant::now();
     loop {
@@ -365,7 +381,10 @@ fn supervise(state: &State) -> Result<()> {
         }
         // 登录界面结束（有人登录了）或不在前台了，就作废它的授权。
         let greeter = greeter.filter(|greeter| {
-            let current = logind::session(&greeter.session).is_ok_and(|s| s.is_local_greeter());
+            let current = logind::session(&greeter.session).is_ok_and(|s| match greeter.mode {
+                GreeterMode::X11 { .. } => s.is_local_greeter(),
+                GreeterMode::Wayland => s.is_wayland_greeter(),
+            });
             if !current {
                 tracing::info!(session = %greeter.session, "登录界面已不在前台");
                 let mut inner = state.lock();
@@ -379,9 +398,8 @@ fn supervise(state: &State) -> Result<()> {
             }
             current
         });
-        // 服务重启过（升级）时，前台的登录界面早就报到过了，不会再报到一次；
-        // 授权还在（连得上它的 X）就直接接手。顺便记下前台登录界面是不是
-        // Wayland，那种登录界面不会来报到，要告诉用户原因。
+        // 服务重启过或纯 Wayland 登录界面（不会发 X11 greeter 报到）出现时，
+        // 定期探测是否可以接手；同时更新 `wayland_greeter` 提示状态。
         let greeter = match greeter {
             Some(greeter) => Some(greeter),
             None if enabled && Instant::now() >= next_adopt => {
@@ -397,7 +415,7 @@ fn supervise(state: &State) -> Result<()> {
                     .filter(|_| desired)
                     .and_then(adopt)
                     .inspect(|found| {
-                        tracing::info!(display = %found.display, session = %found.session, "接手了已授权的登录界面");
+                        tracing::info!(mode = %found.mode, session = %found.session, "接手了登录界面");
                         state.lock().greeter = Some(found.clone());
                     })
             }
@@ -410,20 +428,19 @@ fn supervise(state: &State) -> Result<()> {
             child = None;
             next_start = Instant::now() + RESTART_DELAY;
         }
-        let wanted = greeter.clone().filter(|_| desired).map(|g| g.display);
+        let wanted = greeter.clone().filter(|_| desired).map(|g| g.mode);
         match (&child, &wanted) {
-            (Some((_, running)), Some(display)) if running == display => (),
+            (Some((_, running)), Some(mode)) if running == mode => (),
             (Some(_), _) => {
                 if let Some((process, running)) = child.take() {
-                    tracing::info!(display = %running, "让登录界面被控子进程下线");
+                    tracing::info!(mode = %running, "让登录界面被控子进程下线");
                     stop_child(process);
                 }
             }
-            (None, Some(display)) if Instant::now() >= next_start => match spawn_child(display) {
+            (None, Some(mode)) if Instant::now() >= next_start => match spawn_child(mode) {
                 Ok(process) => {
-                    let shown: &str = display;
-                    tracing::info!(display = shown, pid = process.id(), "登录界面开始被控");
-                    child = Some((process, display.clone()));
+                    tracing::info!(mode = %mode, pid = process.id(), "登录界面开始被控");
+                    child = Some((process, mode.clone()));
                 }
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "登录界面被控子进程没能启动");
@@ -432,16 +449,17 @@ fn supervise(state: &State) -> Result<()> {
             },
             (None, _) => (),
         }
-        // 属主关掉了这项功能：子进程已经下线，撤销登录界面给的授权，忘掉这个
-        // 登录界面。控制中心暂时接管、服务重启时授权留着，回来还能接着被控。
+        // 属主关掉了这项功能：子进程已经下线，撤销登录界面给的 X11 授权并忘掉这个登录界面。
         if !enabled
             && child.is_none()
             && let Some(greeter) = greeter
         {
-            match super::greeter::revoke(&greeter.display) {
-                Ok(()) => tracing::info!(display = %greeter.display, "已撤销登录界面给的授权"),
-                Err(error) => {
-                    tracing::debug!(error = %format!("{error:#}"), "撤销登录界面授权失败")
+            if let GreeterMode::X11 { display: shown } = &greeter.mode {
+                match super::greeter::revoke(shown) {
+                    Ok(()) => tracing::info!(display = %shown, "已撤销登录界面给的授权"),
+                    Err(error) => {
+                        tracing::debug!(error = %format!("{error:#}"), "撤销登录界面授权失败")
+                    }
                 }
             }
             let mut inner = state.lock();
@@ -472,20 +490,45 @@ fn supervise(state: &State) -> Result<()> {
 /// 多久找一次可以接手的登录界面。
 const ADOPT_INTERVAL: Duration = Duration::from_secs(5);
 
-/// 记下 seat0 前台登录界面的类型；变成 Wayland 时记一条警告。
+fn uinput_writable() -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok()
+}
+
+/// 记下 seat0 前台登录界面的类型；仅在 Wayland 登录界面缺少 KMS 或 `/dev/uinput` 时置提示。
 fn observe_greeter(state: &State, session: &logind::Session) {
-    let wayland = session.kind == "wayland";
+    let blocked = session.kind == "wayland"
+        && (openuuyc_kms::ping().is_err() || !uinput_writable());
     let mut inner = state.lock();
-    if inner.wayland_greeter != wayland {
-        inner.wayland_greeter = wayland;
-        if wayland {
+    if inner.wayland_greeter != blocked {
+        inner.wayland_greeter = blocked;
+        if blocked {
             tracing::warn!(session = %session.path, "{}", super::WAYLAND_GREETER);
         }
     }
 }
 
-/// seat0 前台是本地 X11 登录界面，而且它的某个 X 显示已经让本服务连得上。
+/// seat0 前台是可接管的登录界面：Wayland 登录界面靠 KMS + uinput，X11 登录界面连其 X 显示。
 fn adopt(session: logind::Session) -> Option<Greeter> {
+    if session.is_wayland_greeter() {
+        let kms_ok = openuuyc_kms::ping().is_ok();
+        let uinput_ok = uinput_writable();
+        if kms_ok && uinput_ok {
+            return Some(Greeter {
+                session: session.path,
+                mode: GreeterMode::Wayland,
+            });
+        }
+        tracing::debug!(
+            kms_ok,
+            uinput_ok,
+            session = %session.path,
+            "Wayland 登录界面暂不具备被控条件"
+        );
+        return None;
+    }
     use std::os::unix::fs::MetadataExt as _;
     if !session.is_local_greeter() {
         return None;
@@ -507,14 +550,14 @@ fn adopt(session: logind::Session) -> Option<Greeter> {
         {
             return Some(Greeter {
                 session: session.path,
-                display,
+                mode: GreeterMode::X11 { display },
             });
         }
     }
     None
 }
 
-fn spawn_child(display: &str) -> Result<Child> {
+fn spawn_child(mode: &GreeterMode) -> Result<Child> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable);
     command
@@ -526,12 +569,20 @@ fn spawn_child(display: &str) -> Result<Child> {
             "LANG",
             std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into()),
         )
-        .env("DISPLAY", display)
-        .env("XDG_SESSION_TYPE", "x11")
         .env("XDG_SEAT", "seat0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    match mode {
+        GreeterMode::X11 { display } => {
+            command
+                .env("DISPLAY", display)
+                .env("XDG_SESSION_TYPE", "x11");
+        }
+        GreeterMode::Wayland => {
+            command.env("XDG_SESSION_TYPE", "wayland");
+        }
+    }
     // SAFETY: pre_exec 里只调用异步信号安全的 prctl。服务进程被杀时子进程跟着退出。
     unsafe {
         command.pre_exec(|| {

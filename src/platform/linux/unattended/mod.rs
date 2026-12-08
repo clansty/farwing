@@ -109,10 +109,9 @@ pub(crate) struct Status {
     pub wayland_greeter: bool,
 }
 
-/// 登录界面是 Wayland 时给用户看的说明。
-pub(crate) const WAYLAND_GREETER: &str = "登录界面是 Wayland，目前只能在 X11 登录界面上被控：\
-     在 /etc/gdm3/custom.conf（Arch 为 /etc/gdm/custom.conf）的 [daemon] 下设置 \
-     WaylandEnable=false 后重启";
+/// 登录界面是 Wayland 但尚未具备 KMS + uinput 条件时给用户看的说明。
+pub(crate) const WAYLAND_GREETER: &str = "登录界面是 Wayland，需要启用 KMS 采屏服务与 /dev/uinput 写权限：\
+     请重新安装后台服务，或执行 sudo systemctl enable --now openuuyc-kms.socket 并确认 udev 规则已生效";
 
 /// 一行一条 JSON，两端都按行读写。
 struct Channel {

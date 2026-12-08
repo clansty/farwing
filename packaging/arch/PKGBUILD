@@ -142,6 +142,7 @@ build() {
   local target_dir
   target_dir=$(realpath "${CARGO_TARGET_DIR:-target}")
   ( cd crates/vkms && CARGO_TARGET_DIR="$target_dir" cargo build --release --locked )
+  ( cd crates/kms && CARGO_TARGET_DIR="$target_dir" cargo build --release --locked )
 }
 
 package() {
@@ -174,6 +175,14 @@ package() {
     "$pkgdir/usr/lib/systemd/system/openuuyc-vkms.socket"
   install -Dm644 packaging/linux/openuuyc-vkms.service \
     "$pkgdir/usr/lib/systemd/system/openuuyc-vkms.service"
+
+  # DRM/KMS 采屏辅助程序：需要 CAP_SYS_ADMIN 导出主平面 DMA-BUF，同样按需启动。
+  install -Dm755 "$target_dir/release/openuuyc-kms" \
+    "$pkgdir/usr/bin/openuuyc-kms"
+  install -Dm644 packaging/linux/openuuyc-kms.socket \
+    "$pkgdir/usr/lib/systemd/system/openuuyc-kms.socket"
+  install -Dm644 packaging/linux/openuuyc-kms.service \
+    "$pkgdir/usr/lib/systemd/system/openuuyc-kms.service"
 
   # 登录界面被控服务：装包不启用，在控制中心里安装时才启用。
   install -Dm644 packaging/linux/openuuyc-host.service \

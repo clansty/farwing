@@ -1,19 +1,14 @@
-//! 零拷贝：合成器画进显存的那块 dma-buf 直接进编码器。
+//! 零拷贝：合成器或 KMS 留在显存里的那块 dma-buf 直接进编码器，或者经 VPP 解 tile 回读。
 //!
-//! 链路是 `buffer(DRM PRIME) → hwmap(derive_device=vaapi) → scale_vaapi → buffersink`：
-//! 导入、缩放、BGRA→NV12 全在 GPU 上，CPU 只递一个 fd 和若干结构体。缩放走 VPP
-//! 是必须的——编码器最大 4096 宽，而这块屏是 5120。
-//!
-//! 之所以这里用 libavfilter 而 CPU 那条路不用：没有 GPU 缩放就没有零拷贝，
-//! 而 VPP 的输入必须是 VA-API surface，把这步接起来是 FFmpeg 的强项。
-//!
-//! 输出自己的旋转也在这里做（`transpose_vaapi`）：合成器画的是它自己的画布，
-//! 竖屏的屏上那是一张躺着的画面，而 VPP 转得动它，于是旋转屏也能零拷贝。
+//! 链路是 `buffer(DRM PRIME) → hwmap(derive_device=vaapi) → [transpose_vaapi] → scale_vaapi → buffersink`：
+//! 导入、解 tile、旋转、缩放、色彩转换全在 GPU 上，CPU 只递一组 fd 和 plane 描述。
+//! 缩放走 VPP 是必须的——编码器最大 4096 宽，而 5K 屏是 5120；同时 KMS 主平面通常是
+//! 硬件 tiled/DCC 排布，不能直接 CPU mmap，也靠这一步在 GPU 里就地摊平。
+use crate::platform::linux::capture::{Rotation, dmabuf};
 use anyhow::{Context as _, Result, bail, ensure};
-use crate::platform::linux::capture::Rotation;
 use ffmpeg_sys_next as ff;
 use std::ffi::CString;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::AsRawFd;
 use std::ptr;
 
 /// `AVERROR(EAGAIN)`。
@@ -26,17 +21,18 @@ fn check(code: i32, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// 一帧 dma-buf 的描述：合成器画进去的那块缓冲。
+/// 一帧 dma-buf 的描述：直接引用采集侧的多对象、多平面缓冲。
 pub(crate) struct Frame<'a> {
-    pub fd: BorrowedFd<'a>,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    /// DRM fourcc，和合成器报价的那个一致。
-    pub format: u32,
+    pub buffer: &'a dmabuf::Buffer,
 }
 
-/// 把 dma-buf 导入、缩放并转成 NV12 的一幕。
+impl<'a> Frame<'a> {
+    pub(crate) fn from_buffer(buffer: &'a dmabuf::Buffer) -> Self {
+        Self { buffer }
+    }
+}
+
+/// 把 dma-buf 导入、摆正、缩放并转成目标像素格式（`"nv12"` 或 `"bgra"`）的一幕。
 pub(crate) struct Scaler {
     graph: *mut ff::AVFilterGraph,
     source: *mut ff::AVFilterContext,
@@ -49,24 +45,33 @@ pub(crate) struct Scaler {
     source_size: (u32, u32),
     target_size: (u32, u32),
     format: u32,
-    /// 推进滤镜图的那张帧。它 `buf[0]` 上挂着当前这块 dma-buf 的描述符，每帧
-    /// 换缓冲时换掉——采集那边是两块缓冲轮着用的。
+    /// 推进滤镜图的那张帧。它 `buf[0]` 上挂着当前这块 dma-buf 的描述符，每帧换缓冲时换掉。
     frame: *mut ff::AVFrame,
     output: *mut ff::AVFrame,
 }
 
 impl Scaler {
-    /// `node` 是驱动显示器的 `card` 节点（dma-buf 就是在它上面分配的）。
-    /// `rotation` 是这块屏的旋转：画面进缩放之前先在这里摆正，出来的就是这块屏
-    /// 看到的形状，后面按显示尺寸算出来的目标尺寸才对得上。
-    /// `target_size` 是摆正之后要缩到的尺寸。
+    /// 构建零拷贝缩放/转 NV12 滤镜图，输出帧直接交给 VA-API 编码器。
     pub(crate) fn new(
         node: &str,
         frame: &Frame,
         rotation: Rotation,
         target_size: (u32, u32),
     ) -> Result<Self> {
-        let (source_size, format) = ((frame.width, frame.height), frame.format);
+        Self::with_output_format(node, frame, rotation, target_size, "nv12")
+    }
+
+    /// 构建可指定 `scale_vaapi` 输出像素格式的滤镜图（`"nv12"` 用于硬编，`"bgra"` 用于解 tile 回读）。
+    pub(crate) fn with_output_format(
+        node: &str,
+        frame: &Frame,
+        rotation: Rotation,
+        target_size: (u32, u32),
+        output_format: &str,
+    ) -> Result<Self> {
+        let buffer = frame.buffer;
+        let source_size = (buffer.width, buffer.height);
+        let format = buffer.format;
         let node = CString::new(node)?;
         // Safe because libavcodec owns everything it creates here.
         unsafe {
@@ -87,7 +92,7 @@ impl Scaler {
                 let context = (*drm_frames).data as *mut ff::AVHWFramesContext;
                 (*context).format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME;
                 (*context).sw_format =
-                    software_format(format).context("合成器报的这个像素格式没有对应的软件格式")?;
+                    software_format(format).context("显存缓冲的像素格式没有对应的软件格式")?;
                 (*context).width = source_size.0 as i32;
                 (*context).height = source_size.1 as i32;
                 (*context).initial_pool_size = 0;
@@ -97,8 +102,7 @@ impl Scaler {
             let graph = ff::avfilter_graph_alloc();
             ensure!(!graph.is_null(), "分配滤镜图失败");
             // 输入必须「先设参数、后初始化」：buffer 的 init 会检查硬件格式有没有
-            // 配套的 hw_frames_ctx，而 avfilter_graph_create_filter 是边建边 init 的，
-            // 那样这个检查永远过不去。
+            // 配套的 hw_frames_ctx，而 avfilter_graph_create_filter 是边建边 init 的。
             let source = ff::avfilter_graph_alloc_filter(
                 graph,
                 ff::avfilter_get_by_name(c"buffer".as_ptr()),
@@ -119,10 +123,7 @@ impl Scaler {
                 "设置输入参数",
             )?;
             ff::av_free(parameters.cast());
-            check(
-                ff::avfilter_init_str(source, ptr::null()),
-                "初始化输入",
-            )?;
+            check(ff::avfilter_init_str(source, ptr::null()), "初始化输入")?;
 
             let mut map = ptr::null_mut();
             let args = CString::new("derive_device=vaapi:mode=read")?;
@@ -137,8 +138,7 @@ impl Scaler {
                 ),
                 "建立硬件映射",
             )?;
-            // VPP 上先摆正再缩放：转的是原始画布，缩放的输入已经是这块屏看到的
-            // 那张画面，于是 `target_size` 可以直接按显示尺寸来算。
+            // VPP 上先摆正再缩放：转的是原始画布，缩放的输入已经是这块屏看到的形状。
             let mut rotate = ptr::null_mut();
             let rotated = match rotation {
                 Rotation::None => false,
@@ -164,7 +164,7 @@ impl Scaler {
             }
             let mut scale = ptr::null_mut();
             let args = CString::new(format!(
-                "w={}:h={}:format=nv12",
+                "w={}:h={}:format={output_format}",
                 target_size.0, target_size.1
             ))?;
             check(
@@ -228,52 +228,53 @@ impl Scaler {
         self.frames
     }
 
-    /// 推一块 dma-buf 进去（内容由合成器写在里面），取出对应的一帧 NV12 硬件帧。
-    /// 返回的帧由本结构体持有，下一次调用会被覆盖；编码器在返回之前已经读过它，
-    /// 所以采集那边可以放心把这块缓冲交给合成器画下一帧。
+    /// 推一块 dma-buf 进去，取出处理好的一帧硬件帧（`nv12` 或 `bgra`）。
+    /// 返回的帧由本结构体持有，下一次调用会被覆盖。
     pub(crate) fn scale(&mut self, frame: &Frame, pts: i64) -> Result<*mut ff::AVFrame> {
+        let buffer = frame.buffer;
         ensure!(
-            (frame.width, frame.height, frame.stride, frame.format)
-                == (
-                    self.source_size.0,
-                    self.source_size.1,
-                    frame.stride,
-                    self.format
-                ),
-            "换上来的是另一块形状不同的缓冲"
+            (buffer.width, buffer.height, buffer.format)
+                == (self.source_size.0, self.source_size.1, self.format),
+            "换上来的是另一块形状或格式不同的缓冲"
+        );
+        ensure!(
+            !buffer.objects.is_empty()
+                && buffer.objects.len() <= 4
+                && !buffer.planes.is_empty()
+                && buffer.planes.len() <= 4,
+            "dma-buf 对象或平面数量超出 DRM 描述符上限"
         );
         // Safe because every pointer below belongs to this scaler and stays
         // valid until it is dropped.
         unsafe {
-            // 描述符挂在帧自己身上：换缓冲就是把旧的放掉、照新的再写一份。
-            // 里面存的是借来的 fd——缓冲归采集那边所有，寿命比这个编码器长。
             ff::av_buffer_unref(&mut (*self.frame).buf[0]);
             let descriptor = ff::av_mallocz(size_of::<ff::AVDRMFrameDescriptor>())
                 as *mut ff::AVDRMFrameDescriptor;
             ensure!(!descriptor.is_null(), "分配帧描述符失败");
-            (*descriptor).nb_objects = 1;
-            (*descriptor).objects[0].fd = frame.fd.as_raw_fd();
-            (*descriptor).objects[0].size = frame.stride as usize * frame.height as usize;
-            (*descriptor).objects[0].format_modifier = 0;
+            (*descriptor).nb_objects = buffer.objects.len() as i32;
+            for (index, object) in buffer.objects.iter().enumerate() {
+                (*descriptor).objects[index].fd = object.fd.as_raw_fd();
+                (*descriptor).objects[index].size = object.size as usize;
+                (*descriptor).objects[index].format_modifier = object.modifier;
+            }
             (*descriptor).nb_layers = 1;
-            (*descriptor).layers[0].format = frame.format;
-            (*descriptor).layers[0].nb_planes = 1;
-            (*descriptor).layers[0].planes[0].object_index = 0;
-            (*descriptor).layers[0].planes[0].offset = 0;
-            (*descriptor).layers[0].planes[0].pitch = frame.stride as isize;
+            (*descriptor).layers[0].format = buffer.format;
+            (*descriptor).layers[0].nb_planes = buffer.planes.len() as i32;
+            for (index, plane) in buffer.planes.iter().enumerate() {
+                (*descriptor).layers[0].planes[index].object_index = plane.object_index as i32;
+                (*descriptor).layers[0].planes[index].offset = plane.offset as isize;
+                (*descriptor).layers[0].planes[index].pitch = plane.pitch as isize;
+            }
             (*self.frame).data[0] = descriptor.cast();
             (*self.frame).buf[0] = ff::av_buffer_create(
                 descriptor.cast(),
-                // FFmpeg 6.1 起这个参数从 `int` 改成了 `size_t`，写死成哪个类型都会在
-                // 另一侧编不过，交给推断跟着绑定走。
+                // FFmpeg 6.1 起这个参数从 `int` 改成了 `size_t`，交给推断跟着绑定走。
                 size_of::<ff::AVDRMFrameDescriptor>() as _,
                 Some(free_descriptor),
                 ptr::null_mut(),
                 0,
             );
             (*self.frame).pts = pts;
-            // 同一块 dma-buf 每帧都推同一个 AVFrame，所以让滤镜图自己留引用，
-            // 别把我们的帧取走（否则下一次推的就是一张空帧）。
             check(
                 ff::av_buffersrc_add_frame_flags(
                     self.source,
@@ -282,12 +283,7 @@ impl Scaler {
                 ),
                 "提交 dma-buf",
             )?;
-            // `av_buffersink_get_frame` 不会先放掉传进去的那张帧，而这里从头到尾
-            // 用同一张 `output` 接结果：不显式放开，上一帧那块 VA surface 的引用
-            // 就被覆盖掉了，永远回不到池子里。实测每帧漏 20 MB 显存——这块屏
-            // 30 fps 下十几秒就能把 16 GB 显存吃干净，剩下的全溢出到系统内存，
-            // 整台机器跟着卡死。编码器那边 `avcodec_send_frame` 自己留了引用，
-            // 所以这里放掉不影响它已经拿去的那一帧。
+            // `av_buffersink_get_frame` 不会先放掉传进去的帧：必须显式 unref，防止显存泄漏。
             ff::av_frame_unref(self.output);
             let result = ff::av_buffersink_get_frame(self.sink, self.output);
             if result == EAGAIN || result == EOF {
@@ -317,20 +313,125 @@ impl Drop for Scaler {
     }
 }
 
+/// 经 VA-API VPP 将 tiled / 多平面 DMA-BUF 解包、摆正并缩放到指定 BGRA 尺寸后下载到系统内存。
+/// 仅供软编、`probe()` 等不得不读取 CPU 像素的场景使用。
+pub(crate) struct Downloader {
+    scaler: Scaler,
+    sw_frame: *mut ff::AVFrame,
+    source_size: (u32, u32),
+    target_size: (u32, u32),
+    format: u32,
+    rotation: Rotation,
+    pts: i64,
+}
+
+// SAFETY: FFmpeg 上下文与 AVFrame 由单一采集线程独占拥有，通过互斥锁或单线程调用保证无并发访问。
+unsafe impl Send for Downloader {}
+
+impl Downloader {
+    pub(crate) fn new(
+        node: &str,
+        buffer: &dmabuf::Buffer,
+        rotation: Rotation,
+        target_size: (u32, u32),
+    ) -> Result<Self> {
+        let scaler = Scaler::with_output_format(
+            node,
+            &Frame::from_buffer(buffer),
+            rotation,
+            target_size,
+            "bgra",
+        )?;
+        // SAFETY: `av_frame_alloc` 分配单个空的软件接收帧，生命周期由 Drop 释放。
+        let sw_frame = unsafe { ff::av_frame_alloc() };
+        ensure!(!sw_frame.is_null(), "分配回读软件帧失败");
+        Ok(Self {
+            scaler,
+            sw_frame,
+            source_size: (buffer.width, buffer.height),
+            target_size,
+            format: buffer.format,
+            rotation,
+            pts: 0,
+        })
+    }
+
+    pub(crate) fn matches(
+        &self,
+        buffer: &dmabuf::Buffer,
+        rotation: Rotation,
+        target_size: (u32, u32),
+    ) -> bool {
+        (buffer.width, buffer.height) == self.source_size
+            && buffer.format == self.format
+            && self.rotation == rotation
+            && self.target_size == target_size
+    }
+
+    pub(crate) fn download(&mut self, buffer: &dmabuf::Buffer) -> Result<Vec<u8>> {
+        let pts = self.pts;
+        self.pts += 1;
+        let hw_frame = self.scaler.scale(&Frame::from_buffer(buffer), pts)?;
+        // SAFETY: `hw_frame` 归 `scaler` 所有且有效，`sw_frame` 为本实例独占。
+        unsafe {
+            ff::av_frame_unref(self.sw_frame);
+            (*self.sw_frame).format = ff::AVPixelFormat::AV_PIX_FMT_BGRA as i32;
+            (*self.sw_frame).width = self.target_size.0 as i32;
+            (*self.sw_frame).height = self.target_size.1 as i32;
+            check(
+                ff::av_hwframe_transfer_data(self.sw_frame, hw_frame, 0),
+                "从 GPU 下载解包后的 BGRA 画面",
+            )?;
+            let width = self.target_size.0 as usize;
+            let height = self.target_size.1 as usize;
+            let stride = (*self.sw_frame).linesize[0] as usize;
+            let plane = (*self.sw_frame).data[0];
+            ensure!(!plane.is_null() && stride >= width * 4, "下载到的 BGRA 平面无效");
+            let mut pixels = vec![0u8; width * height * 4];
+            let row_bytes = width * 4;
+            for y in 0..height {
+                let src = std::slice::from_raw_parts(plane.add(y * stride), row_bytes);
+                pixels[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+            }
+            ff::av_frame_unref(self.sw_frame);
+            Ok(pixels)
+        }
+    }
+}
+
+impl Drop for Downloader {
+    fn drop(&mut self) {
+        // SAFETY: `sw_frame` 由本结构体在 `new` 中分配。
+        unsafe {
+            ff::av_frame_free(&mut self.sw_frame);
+        }
+    }
+}
+
+/// 一次性经 GPU 解 tile 并下载为紧密打包的原始朝向 BGRA 像素。
+pub(crate) fn download_bgra(node: &str, buffer: &dmabuf::Buffer) -> Result<Vec<u8>> {
+    let target = (buffer.width, buffer.height);
+    let mut downloader = Downloader::new(node, buffer, Rotation::None, target)?;
+    downloader.download(buffer)
+}
+
 /// 帧释放时回调：`av_buffer_create` 要求我们给出释放函数。
 unsafe extern "C" fn free_descriptor(_opaque: *mut libc::c_void, data: *mut u8) {
     // Safe because the buffer was created over an `av_mallocz`ed descriptor.
     unsafe { ff::av_free(data.cast()) };
 }
 
-/// DRM fourcc 对应的软件像素格式（ffmpeg 的 DRM 帧上下文认这一组配对）。
+/// DRM fourcc 对应的软件像素格式（DRM 为小端字节序，按像素内存中字节排布匹配 FFmpeg 格式）。
 fn software_format(format: u32) -> Option<ff::AVPixelFormat> {
-    // DRM_FORMAT_XRGB8888 / ARGB8888 / XBGR8888 / ABGR8888
     let pairs = [
-        (0x3432_5258u32, ff::AVPixelFormat::AV_PIX_FMT_BGR0),
-        (0x3432_5241, ff::AVPixelFormat::AV_PIX_FMT_BGRA),
-        (0x3432_4258, ff::AVPixelFormat::AV_PIX_FMT_0BGR),
-        (0x3432_4241, ff::AVPixelFormat::AV_PIX_FMT_ABGR),
+        (0x3432_5258u32, ff::AVPixelFormat::AV_PIX_FMT_BGR0),     // XRGB8888
+        (0x3432_5241, ff::AVPixelFormat::AV_PIX_FMT_BGRA),        // ARGB8888
+        (0x3432_4258, ff::AVPixelFormat::AV_PIX_FMT_RGB0),        // XBGR8888
+        (0x3432_4241, ff::AVPixelFormat::AV_PIX_FMT_RGBA),        // ABGR8888
+        (0x3033_5258, ff::AVPixelFormat::AV_PIX_FMT_X2RGB10LE),   // XRGB2101010
+        (0x3033_5241, ff::AVPixelFormat::AV_PIX_FMT_X2RGB10LE),   // ARGB2101010
+        (0x3033_4258, ff::AVPixelFormat::AV_PIX_FMT_X2BGR10LE),   // XBGR2101010
+        (0x3033_4241, ff::AVPixelFormat::AV_PIX_FMT_X2BGR10LE),   // ABGR2101010
     ];
     pairs
         .into_iter()
@@ -341,8 +442,7 @@ fn software_format(format: u32) -> Option<ff::AVPixelFormat> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::linux::capture::dmabuf::{card_path, Buffer};
-    use std::os::fd::AsFd;
+    use crate::platform::linux::capture::dmabuf::{Buffer, card_path};
 
     /// 测试图案：平坦底子 + 一块方块 + 一段锯齿。与别处的探针一致。
     fn pattern(size: (u32, u32)) -> Vec<u8> {
@@ -359,6 +459,26 @@ mod tests {
         pixels
     }
 
+    #[test]
+    fn maps_drm_fourcc_to_little_endian_ffmpeg_pixfmt() {
+        assert_eq!(
+            software_format(0x3432_5258),
+            Some(ff::AVPixelFormat::AV_PIX_FMT_BGR0)
+        );
+        assert_eq!(
+            software_format(0x3432_4258),
+            Some(ff::AVPixelFormat::AV_PIX_FMT_RGB0)
+        );
+        assert_eq!(
+            software_format(0x3033_5258),
+            Some(ff::AVPixelFormat::AV_PIX_FMT_X2RGB10LE)
+        );
+        assert_eq!(
+            software_format(0x3033_4258),
+            Some(ff::AVPixelFormat::AV_PIX_FMT_X2BGR10LE)
+        );
+    }
+
     /// 整条零拷贝链路：dma-buf → 导入 → GPU 缩放转 NV12 → **直接编码**，
     /// 全程 CPU 不碰像素。码流留在 /tmp 供 ffmpeg 复核。
     /// `cargo test --release --lib -- --ignored encodes_a_dmabuf_without_the_cpu --nocapture`
@@ -372,13 +492,7 @@ mod tests {
             Buffer::allocate_format(source.0, source.1, 0x3432_5258).expect("分配显存缓冲失败");
         buffer.write_pattern(&pattern(source)).expect("写入图案失败");
         let node = card_path().unwrap();
-        let frame = Frame {
-            fd: buffer.prime.as_fd(),
-            width: buffer.width,
-            height: buffer.height,
-            stride: buffer.stride,
-            format: buffer.format,
-        };
+        let frame = Frame::from_buffer(&buffer);
         let mut scaler = Scaler::new(&node, &frame, Rotation::None, target).expect("建立零拷贝链路失败");
         let format = Format {
             codec: Codec::H264,
@@ -440,8 +554,6 @@ mod tests {
         }
         buffer.write_pattern(&pattern).unwrap();
 
-        // 顺时针之后画面变成 H×W：左下的象限转到左上，左上的转到右上。
-        // `orient` 的表就是这么写的（`_90 => (y, last_y - x)`），这里要它一致。
         let clockwise = [2usize, 0, 3, 1];
         let counter = [1usize, 3, 0, 2];
         for (rotation, order) in [
@@ -449,19 +561,11 @@ mod tests {
             (Rotation::CounterClockwise, counter),
         ] {
             let target = (height / 2 * 2, width / 2 * 2);
-            let frame = Frame {
-                fd: buffer.prime.as_fd(),
-                width,
-                height,
-                stride: buffer.stride,
-                format: buffer.format,
-            };
+            let frame = Frame::from_buffer(&buffer);
             let node = card_path().unwrap();
             let mut scaler = Scaler::new(&node, &frame, rotation, target).unwrap();
             let scaled = scaler.scale(&frame, 0).unwrap();
             let mut sampled = [0u8; 4];
-            // Safe because the frame belongs to the scaler and this software
-            // frame is allocated right here.
             unsafe {
                 let software = ff::av_frame_alloc();
                 (*software).format = ff::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
@@ -484,8 +588,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 {
-                    sampled[quadrant] =
-                        *plane.add(y as usize * stride + x as usize);
+                    sampled[quadrant] = *plane.add(y as usize * stride + x as usize);
                 }
                 ff::av_frame_free(&mut { software });
             }
@@ -502,7 +605,6 @@ mod tests {
     }
 
     /// 零拷贝核心：dma-buf → 导入 → GPU 缩放 → NV12，全程不碰 CPU 像素。
-    /// 用自己写进显存的确定图案与 CPU 那条路对照（两者都在同一份内容上跑）。
     /// `cargo test --release --lib -- --ignored scales_a_dmabuf_without_the_cpu --nocapture`
     #[test]
     #[ignore]
@@ -511,7 +613,6 @@ mod tests {
         let target = (3840u32, 1620u32);
         let buffer = Buffer::allocate_format(source.0, source.1, 0x3432_5258)
             .expect("分配显存缓冲失败");
-        // 确定图案：平坦底子 + 移动的方块 + 渐变，与别处的探针一致。
         let mut pattern = vec![0u8; source.0 as usize * source.1 as usize * 4];
         for (index, pixel) in pattern.chunks_exact_mut(4).enumerate() {
             let (x, y) = (index as u32 % source.0, index as u32 / source.0);
@@ -525,13 +626,7 @@ mod tests {
         buffer.write_pattern(&pattern).expect("写入图案失败");
 
         let node = card_path().unwrap();
-        let frame = Frame {
-            fd: buffer.prime.as_fd(),
-            width: buffer.width,
-            height: buffer.height,
-            stride: buffer.stride,
-            format: buffer.format,
-        };
+        let frame = Frame::from_buffer(&buffer);
         let mut scaler = Scaler::new(&node, &frame, Rotation::None, target).expect("建立零拷贝链路失败");
         println!("滤镜图建立成功，输出帧上下文 {:?}", scaler.frames());
 
@@ -543,9 +638,6 @@ mod tests {
                 continue;
             };
             luma.clear();
-            // 只为验证：下载回内存看一眼（真实路径不需要这一步）。
-            // Safe because the frame belongs to the scaler and this software
-            // frame is allocated right here.
             unsafe {
                 let software = ff::av_frame_alloc();
                 (*software).format = ff::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
@@ -571,7 +663,6 @@ mod tests {
         }
         println!("{frames} 帧（含每帧下载），耗时 {:?}", started.elapsed());
 
-        // CPU 那条路：同一份图案，先缩放再转 NV12。
         let started = std::time::Instant::now();
         let scaled_cpu = crate::platform::linux::capture::scale_for_probe(&pattern, source, target);
         println!("CPU 缩放一次 {:?}", started.elapsed());
@@ -618,12 +709,6 @@ mod tests {
     }
 
     /// 显存不许漏：同一块 dma-buf 一直过滤镜图（可选再喂编码器），显存必须是平的。
-    ///
-    /// 这条以前真的漏过：`av_buffersink_get_frame` 不会先放掉传进去的帧，而这里
-    /// 从头到尾用同一张 `output` 接结果，于是每帧漏 20 MB——这块屏 30 fps 下十几秒
-    /// 就把 16 GB 显存吃干净，剩下的溢出到系统内存，整台机器卡死。
-    ///
-    /// 上限是硬的：超了就直接失败退出，绝不会像上次那样把显存吃光。
     /// `cargo test --release --lib -- --ignored the_zerocopy_path_leaks_no_vram --nocapture`
     #[test]
     #[ignore]
@@ -635,7 +720,6 @@ mod tests {
         let target = (3840u32, 1620u32);
         let buffer =
             Buffer::allocate_format(source.0, source.1, 0x3432_5258).expect("分配显存缓冲失败");
-        // 有点内容的图案：编码器真出码流，不是一屏纯色。
         let mut pattern = vec![0u8; source.0 as usize * source.1 as usize * 4];
         for (index, pixel) in pattern.chunks_exact_mut(4).enumerate() {
             let (x, y) = (index as u32 % source.0, index as u32 / source.0);
@@ -644,13 +728,7 @@ mod tests {
         }
         buffer.write_pattern(&pattern).expect("写入图案失败");
 
-        let frame = Frame {
-            fd: buffer.prime.as_fd(),
-            width: buffer.width,
-            height: buffer.height,
-            stride: buffer.stride,
-            format: buffer.format,
-        };
+        let frame = Frame::from_buffer(&buffer);
         let node = card_path().unwrap();
         let mut scaler =
             Scaler::new(&node, &frame, Rotation::None, target).expect("建立零拷贝链路失败");
@@ -679,7 +757,6 @@ mod tests {
         });
 
         let start = vram_mb();
-        // 池子、滤镜图、编码器自己的 surface 都在最初几帧里建起来，那部分不算漏。
         let mut run = |round: u32, scaler: &mut Scaler, encoder: &mut Option<Encoder>| {
             let scaled = scaler.scale(&frame, i64::from(round) * 333_333).unwrap();
             if let Some(encoder) = encoder.as_mut() {
@@ -687,7 +764,6 @@ mod tests {
                     .encode_hardware(scaled, i64::from(round) * 333_333, round == 0)
                     .unwrap();
             }
-            // 真的漏起来是每秒几百 MB，别等它把机器拖垮。
             assert!(vram_mb() < start + 600, "显存涨过头了，停下来");
         };
         for round in 0..10 {
@@ -703,7 +779,6 @@ mod tests {
             if encoding { "缩放+编码" } else { "只缩放  " },
             after as i64 - settled as i64,
         );
-        // 60 帧里漏 20 MB/帧就是 1 GB，阈值 32 MB 足够灵敏也不会误报。
         assert!(
             after < settled + 32,
             "50 帧里显存涨了 {} MB，又在漏",
@@ -726,5 +801,4 @@ mod tests {
         }
         total / 1_048_576
     }
-
 }

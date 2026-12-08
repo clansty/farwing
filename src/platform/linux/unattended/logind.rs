@@ -33,6 +33,11 @@ impl Session {
     pub fn is_local_greeter(&self) -> bool {
         self.is_shown_greeter() && self.kind == "x11"
     }
+
+    /// seat0 上本地的 Wayland 登录界面，并且正在显示。
+    pub fn is_wayland_greeter(&self) -> bool {
+        self.is_shown_greeter() && self.kind == "wayland"
+    }
 }
 
 /// `pid` 所在的会话。

@@ -1221,8 +1221,8 @@ pub(crate) mod dmabuf_tests {
                 (screen.width, screen.height),
                 buffer.width,
                 buffer.height,
-                buffer.stride,
-                buffer.size,
+                buffer.stride(),
+                buffer.size(),
                 buffer.format,
             );
             let pixels = buffer.read_back().expect("读回显存缓冲失败");
@@ -1270,7 +1270,7 @@ pub(crate) mod dmabuf_tests {
             // dma-buf 里是合成器的原始画布：先按输出自己的尺寸裁掉行距，再解旋转。
             let mut tight = Vec::with_capacity(buffer.width as usize * buffer.height as usize * 4);
             for line in raw
-                .chunks_exact(buffer.stride as usize)
+                .chunks_exact(buffer.stride() as usize)
                 .take(buffer.height as usize)
             {
                 tight.extend_from_slice(&line[..buffer.width as usize * 4]);

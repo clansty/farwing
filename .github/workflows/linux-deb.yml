@@ -75,6 +75,7 @@ jobs:
           # 虚拟显示器辅助程序是独立的 crate（自己的 workspace 与 Cargo.lock），
           # 产物落到同一个 target/ 里，打包时只认一处。
           (cd crates/vkms && CARGO_TARGET_DIR=../../target cargo build --release --locked)
+          (cd crates/kms && CARGO_TARGET_DIR=../../target cargo build --release --locked)
 
       - name: Package
         run: |

@@ -1,0 +1,41 @@
+[Unit]
+Description=OpenUUYC DRM/KMS 采屏辅助程序
+Requires=openuuyc-kms.socket
+After=openuuyc-kms.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/openuuyc-kms
+Restart=on-failure
+
+# 只允许访问 DRM 字符设备（/dev/dri/card*）与通信必需的 Unix 套接字，其余设备一律屏蔽。
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+# DRM_IOCTL_MODE_GETFB2 在合成器持有 DRM master 时必须每次检查 CAP_SYS_ADMIN 才能导出 GEM 句柄。
+CapabilityBoundingSet=CAP_SYS_ADMIN
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+TasksMax=64
+MemoryMax=64M
+LimitNOFILE=256
+
+# 按需由 openuuyc-kms.socket 激活，不常驻开机。

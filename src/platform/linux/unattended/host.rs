@@ -26,7 +26,11 @@ pub(crate) fn run() -> Result<()> {
         "登录界面被控子进程只能以 {} 用户运行",
         super::USER
     );
-    std::env::var("DISPLAY").context("没有登录界面的 DISPLAY")?;
+    let wayland_session = std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland");
+    ensure!(
+        std::env::var_os("DISPLAY").is_some() || wayland_session,
+        "缺少登录界面的显示环境（既无 DISPLAY 也非 Wayland 登录界面）"
+    );
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(serve());
     if let Err(error) = &result {

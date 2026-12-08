@@ -7,16 +7,18 @@
 //! - wlroots screencopy (`wlr`): Wayland sessions on wlroots, niri, Sway and
 //!   their relatives; frames come through the compositor itself, and nobody is
 //!   asked for consent.
+//! - DRM/KMS (`kms`): kernel primary-plane DMA-BUF export via `openuuyc-kms` (or
+//!   in-process with `CAP_SYS_ADMIN`), used when `wlr` is unavailable/refused
+//!   (GNOME/KDE, lock screens, or Wayland login greeters).
 //! - XDG ScreenCast portal + PipeWire (`portal`): Wayland sessions, and any
 //!   desktop whose portal offers it; asks the local user once.
 //!
-//! Sunshine puts KMS first; on this driver stack it finds no scanout buffer
-//! under Xorg (the NVIDIA X driver bypasses KMS), so it is not in the list
-//! yet. `OPENUUYC_CAPTURE` (for example `portal` or `nvfbc,x11`) overrides the
-//! order.
+//! `OPENUUYC_CAPTURE` (for example `portal`, `kms`, or `nvfbc,x11,kms`)
+//! overrides the order.
 //!
-//! Frames are BGRA, in system memory or, from NvFBC, in CUDA device memory.
+//! Frames are BGRA, in system memory, in CUDA device memory, or in DMA-BUF.
 pub(crate) mod dmabuf;
+mod kms;
 mod nvfbc;
 mod pipewire;
 mod portal;
@@ -110,15 +112,7 @@ impl Image {
             Self::DmaBuf {
                 buffer, transform, ..
             } => {
-                let raw = buffer.read_back()?;
-                let row = buffer.width as usize * 4;
-                let mut tight = Vec::with_capacity(row * buffer.height as usize);
-                for line in raw
-                    .chunks_exact(buffer.stride as usize)
-                    .take(buffer.height as usize)
-                {
-                    tight.extend_from_slice(&line[..row]);
-                }
+                let tight = buffer.read_back_bgra()?;
                 let (pixels, _, _) =
                     wlr_screencopy::orient(tight, buffer.width, buffer.height, *transform);
                 std::borrow::Cow::Owned(pixels)
@@ -198,14 +192,9 @@ impl Frame {
     }
 }
 
-/// The active RandR outputs, in the protocol's terms. The identity is the
-/// one the display topology uses, so screens and targets pair up exactly.
+/// The active outputs: X11 RandR when `DISPLAY` is set, or read-only DRM
+/// topology otherwise (such as Wayland login greeters).
 pub(crate) fn screens() -> Result<Vec<Screen>> {
-    // Monitors come from RandR, which XWayland also provides on Wayland.
-    ensure!(
-        std::env::var_os("DISPLAY").is_some(),
-        "没有 X11 显示（DISPLAY 未设置），无法枚举显示器"
-    );
     let monitors = super::display::topology::Topology::query(true)?.monitors();
     ensure!(!monitors.is_empty(), "没有检测到显示器");
     monitors
@@ -253,6 +242,7 @@ enum Kind {
     NvFbc,
     X11,
     Wlr,
+    Kms,
     Portal,
 }
 impl Kind {
@@ -261,6 +251,7 @@ impl Kind {
             Self::NvFbc => "NvFBC",
             Self::X11 => "X11",
             Self::Wlr => "wlr-screencopy",
+            Self::Kms => "DRM/KMS",
             Self::Portal => "XDG 门户",
         }
     }
@@ -275,6 +266,7 @@ fn candidates() -> Result<Vec<Kind>> {
                 "nvfbc" => Ok(Kind::NvFbc),
                 "x11" => Ok(Kind::X11),
                 "wlr" => Ok(Kind::Wlr),
+                "kms" => Ok(Kind::Kms),
                 "portal" => Ok(Kind::Portal),
                 other => bail!("OPENUUYC_CAPTURE 中有未知的采集方式：{other}"),
             })
@@ -283,34 +275,43 @@ fn candidates() -> Result<Vec<Kind>> {
         return Ok(kinds);
     }
     Ok(if wayland_session() {
-        // The compositor's own protocol first: it is the only one that copies
-        // without asking, and the portal stays as the fallback for compositors
-        // that do not serve it.
-        vec![Kind::Wlr, Kind::Portal]
+        // 合成器自带的 wlr-screencopy 最优先；拿不到画面时依次落到内核 KMS 与门户。
+        vec![Kind::Wlr, Kind::Kms, Kind::Portal]
     } else {
-        vec![Kind::NvFbc, Kind::X11, Kind::Portal]
+        vec![Kind::NvFbc, Kind::X11, Kind::Kms, Kind::Portal]
     })
 }
 
-/// 这份候选表里真正开得起来的那些，顺序不变。合成器不提供协议时把 `Wlr` 摘掉，
-/// 挡在它后面的东西（Mutter 和 KWin 上就是门户）才能被看见。
-fn usable(kinds: &[Kind], wlr_available: bool) -> Vec<Kind> {
+/// 这份候选表里真正开得起来的那些，顺序不变。合成器或 KMS 辅助服务不可用时
+/// 把它们摘掉，挡在后面的后端（例如 Mutter/KWin 上没开 KMS 时的门户）才能被看见。
+fn usable(kinds: &[Kind], wlr_available: bool, kms_available: bool) -> Vec<Kind> {
     kinds
         .iter()
         .copied()
-        .filter(|kind| *kind != Kind::Wlr || wlr_available)
+        .filter(|kind| match kind {
+            Kind::Wlr => wlr_available,
+            Kind::Kms => kms_available,
+            _ => true,
+        })
         .collect()
 }
 
 /// 现在开采集会不会要求本机用户共享屏幕：门户排在最前、又没有记住的授权。
-/// 开不起来的 `Wlr` 会把门户顶到第一位，所以这道判断必须问真正会用上的那份
-/// 候选表，而不是 `candidates()` 的原样。
+/// 开不起来的 `Wlr` 与 `Kms` 会把门户顶到第一位，所以这道判断必须问真正会用上的
+/// 那份候选表，而不是 `candidates()` 的原样。
 pub(crate) fn needs_consent() -> bool {
     candidates().is_ok_and(|kinds| {
-        // 只有 `Wlr` 打头时它才可能把门户挡在后面，而探测要连一次合成器，
-        // 其它顺序就省掉这次连接。
-        let wlr = kinds.first() == Some(&Kind::Wlr) && wlr_screencopy::available();
-        consent_needed(&usable(&kinds, wlr), portal::remembered())
+        let Some(portal_at) = kinds.iter().position(|k| *k == Kind::Portal) else {
+            return false;
+        };
+        let before_portal = &kinds[..portal_at];
+        let wlr = before_portal.contains(&Kind::Wlr) && wlr_screencopy::available();
+        // 只有当 `Wlr` 没把 `Kms` 挡在前面且没有更靠前的非探测后端时，才去 ping `openuuyc-kms`。
+        let blocked_by_earlier = before_portal
+            .iter()
+            .any(|k| (*k == Kind::Wlr && wlr) || matches!(k, Kind::NvFbc | Kind::X11));
+        let kms = before_portal.contains(&Kind::Kms) && !blocked_by_earlier && kms::available();
+        consent_needed(&usable(&kinds, wlr, kms), portal::remembered())
     })
 }
 
@@ -322,6 +323,7 @@ enum Backend {
     NvFbc(nvfbc::Grab),
     X11(x11::Grab),
     Wlr(wlr_screencopy::Grab),
+    Kms(kms::Grab),
     Portal(portal::Grab),
 }
 impl Backend {
@@ -331,6 +333,7 @@ impl Backend {
             Kind::NvFbc => Self::NvFbc(nvfbc::Grab::open(screen, cursor, size)?),
             Kind::X11 => Self::X11(x11::Grab::open(screen)?),
             Kind::Wlr => Self::Wlr(wlr_screencopy::Grab::open(screen, cursor)?),
+            Kind::Kms => Self::Kms(kms::Grab::open(screen)?),
             Kind::Portal => Self::Portal(portal::Grab::open(screen, cursor)?),
         })
     }
@@ -339,13 +342,45 @@ impl Backend {
             Self::NvFbc(_) => Kind::NvFbc,
             Self::X11(_) => Kind::X11,
             Self::Wlr(_) => Kind::Wlr,
+            Self::Kms(_) => Kind::Kms,
             Self::Portal(_) => Kind::Portal,
         }
     }
     /// Open the first capture method that works for `screen`.
     fn select(screen: &Screen, cursor: bool, size: (u32, u32)) -> Result<Self> {
+        Self::select_from(&candidates()?, screen, cursor, size)
+    }
+
+    /// 运行时当前后端出错时按候选顺序向后寻找备用后端；为免打扰本地用户，
+    /// 运行时自动回退只会在已有持久化授权时才尝试门户。
+    fn select_after(
+        failed: Kind,
+        screen: &Screen,
+        cursor: bool,
+        size: (u32, u32),
+    ) -> Result<Self> {
+        let all = candidates()?;
+        let pos = all
+            .iter()
+            .position(|kind| *kind == failed)
+            .map_or(all.len(), |idx| idx + 1);
+        let remaining: Vec<Kind> = all[pos..]
+            .iter()
+            .copied()
+            .filter(|kind| *kind != Kind::Portal || portal::remembered())
+            .collect();
+        ensure!(!remaining.is_empty(), "没有排在后面的备用采集后端");
+        Self::select_from(&remaining, screen, cursor, size)
+    }
+
+    fn select_from(
+        kinds: &[Kind],
+        screen: &Screen,
+        cursor: bool,
+        size: (u32, u32),
+    ) -> Result<Self> {
         let mut failures = Vec::new();
-        for kind in candidates()? {
+        for &kind in kinds {
             match Self::open(kind, screen, cursor, size) {
                 Ok(backend) => {
                     tracing::info!(
@@ -368,10 +403,14 @@ impl Backend {
             Self::NvFbc(grab) => grab.name(),
             Self::X11(grab) => grab.name(),
             Self::Wlr(grab) => grab.name(),
+            Self::Kms(grab) => grab.name(),
             Self::Portal(grab) => grab.name(),
         }
     }
 }
+
+/// 运行时降级到备用后端后，隔多久试着切回原先更优的后端（如解锁后恢复 `wlr-screencopy`）。
+const FALLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A capture of one monitor, kept open between frames.
 pub(crate) struct Desktop {
@@ -390,6 +429,10 @@ pub(crate) struct Desktop {
     /// 调用方想让画面留在显存里。后端换了（换屏、换光标设置）要按它再切回来：
     /// 编码器是照着显存帧建起来的，采集这边不能悄悄换回系统内存。
     hardware: bool,
+    /// 当前因出错暂时降级到了备用后端，记录最初那个首选后端以便恢复后切回。
+    fallback_from: Option<Kind>,
+    /// 处于降级状态时，下一次探测首选后端的时间点。
+    retry_preferred_at: Option<Instant>,
     /// 采集期间点亮屏幕、挡住自动息屏与空闲休眠。放最后，让它比采集资源活得久，
     /// 与 Windows 侧一致。
     _power: Option<super::power_request::Request>,
@@ -425,6 +468,8 @@ impl Desktop {
             last_size: (0, 0),
             refreshed: Instant::now(),
             hardware: false,
+            fallback_from: None,
+            retry_preferred_at: None,
             _power: power,
         })
     }
@@ -463,6 +508,7 @@ impl Desktop {
     pub fn hardware_active(&self) -> bool {
         match &self.backend {
             Backend::Wlr(grab) => grab.hardware(),
+            Backend::Kms(grab) => grab.hardware(),
             Backend::Portal(grab) => grab.hardware(),
             _ => false,
         }
@@ -472,6 +518,7 @@ impl Desktop {
         let active = self.hardware
             && match &mut self.backend {
                 Backend::Wlr(grab) => grab.set_hardware(true),
+                Backend::Kms(grab) => grab.set_hardware(true),
                 // 门户的协商连上就定了，切不了；它只是把「现在是不是显存」报回来。
                 Backend::Portal(grab) => grab.set_hardware(true),
                 _ => false,
@@ -480,6 +527,41 @@ impl Desktop {
             self.hardware = false;
         }
         active
+    }
+
+    /// 运行时当前后端出错时切换到候选表里排在后面的备用后端；切换后递增 `generation`
+    /// 让编码线程平滑重建。只有实在没有备用后端时才把原始错误交还上层。
+    fn fallback_on_error(
+        &mut self,
+        error: anyhow::Error,
+        cursor: bool,
+        wanted: (u32, u32),
+    ) -> Result<Option<Frame>> {
+        let current_kind = self.backend.kind();
+        let current_name = self.backend.name();
+        match Backend::select_after(current_kind, &self.screen, cursor, wanted) {
+            Ok(next_backend) => {
+                let preferred = self.fallback_from.unwrap_or(current_kind);
+                tracing::warn!(
+                    from = current_name,
+                    to = next_backend.name(),
+                    error = %format!("{error:#}"),
+                    "host capture backend failed at runtime; falling back"
+                );
+                self.backend = next_backend;
+                self.fallback_from = Some(preferred);
+                self.retry_preferred_at = Some(Instant::now() + FALLBACK_RETRY_INTERVAL);
+                self.generation = self.generation.wrapping_add(1);
+                self.last = None;
+                self.available = true;
+                self.apply_hardware();
+                Ok(None)
+            }
+            Err(_) => {
+                self.available = false;
+                Err(error)
+            }
+        }
     }
 
     /// The next picture, or `None` when nothing changed before `timeout` ms.
@@ -497,10 +579,39 @@ impl Desktop {
             self.screen.display_name.clone_from(&current.display_name);
             if current != self.screen {
                 let size = output(current.width, current.height, quality, maximum);
-                let backend = Backend::open(self.backend.kind(), &current, cursor, size)
-                    .or_else(|_| Backend::select(&current, cursor, size))?;
+                let target_kind = self.fallback_from.unwrap_or_else(|| self.backend.kind());
+                let backend = match Backend::open(target_kind, &current, cursor, size) {
+                    Ok(backend) => {
+                        self.fallback_from = None;
+                        self.retry_preferred_at = None;
+                        backend
+                    }
+                    Err(_) => Backend::select(&current, cursor, size)?,
+                };
                 self.backend = backend;
                 self.screen = current;
+                self.generation = self.generation.wrapping_add(1);
+                self.last = None;
+                self.apply_hardware();
+            }
+        }
+        let wanted = output(self.screen.width, self.screen.height, quality, maximum);
+        if let Some(preferred) = self.fallback_from
+            && preferred != Kind::Portal
+            && self
+                .retry_preferred_at
+                .is_some_and(|at| Instant::now() >= at)
+        {
+            self.retry_preferred_at = Some(Instant::now() + FALLBACK_RETRY_INTERVAL);
+            if let Ok(recovered) = Backend::open(preferred, &self.screen, cursor, wanted) {
+                tracing::info!(
+                    from = self.backend.name(),
+                    to = recovered.name(),
+                    "preferred host capture backend recovered"
+                );
+                self.backend = recovered;
+                self.fallback_from = None;
+                self.retry_preferred_at = None;
                 self.generation = self.generation.wrapping_add(1);
                 self.last = None;
                 self.apply_hardware();
@@ -527,18 +638,20 @@ impl Desktop {
         }
         // NvFBC scales and draws the cursor as it captures; both are fixed
         // per session, so a different request opens a new one.
-        let wanted = output(self.screen.width, self.screen.height, quality, maximum);
         if let Backend::NvFbc(grab) = &self.backend
             && !grab.matches(cursor, wanted)
         {
             self.backend = Backend::NvFbc(nvfbc::Grab::open(&self.screen, cursor, wanted)?);
         }
-        // 采样失败只是这一次读不到，不是「光标不见了」：当成隐藏会让主控的光标一闪
-        // 一闪，而 smart mouse 会照着每一次「又出现了」去挪它的本地光标。上一次的
-        // 样子留着，下一次采样（几十毫秒后）会补上。
-        match self.sampler.sample() {
-            Ok(pointer) => self.cursor = Some(pointer),
-            Err(error) => tracing::debug!(%error, "host cursor sampling failed"),
+        // 无 X11 显示（例如纯 Wayland 登录界面）时不连 XFixes 采样光标，免得每帧记日志。
+        if std::env::var_os("DISPLAY").is_some() {
+            // 采样失败只是这一次读不到，不是「光标不见了」：当成隐藏会让主控的光标一闪
+            // 一闪，而 smart mouse 会照着每一次「又出现了」去挪它的本地光标。上一次的
+            // 样子留着，下一次采样（几十毫秒后）会补上。
+            match self.sampler.sample() {
+                Ok(pointer) => self.cursor = Some(pointer),
+                Err(error) => tracing::debug!(%error, "host cursor sampling failed"),
+            }
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout));
         // 零拷贝那条路：不缩放、也不在 CPU 上解旋转，画面原样留在显存里，
@@ -549,6 +662,7 @@ impl Desktop {
         if self.hardware
             && match &self.backend {
                 Backend::Wlr(grab) => grab.hardware(),
+                Backend::Kms(grab) => grab.hardware(),
                 Backend::Portal(grab) => grab.hardware(),
                 _ => false,
             }
@@ -556,14 +670,16 @@ impl Desktop {
             let waiting = deadline.saturating_duration_since(Instant::now());
             let result = match &mut self.backend {
                 Backend::Wlr(grab) => grab.next_hardware(waiting).map(|ready| ready.map(|done| done.buffer)),
+                Backend::Kms(grab) => grab.next_hardware(waiting),
                 Backend::Portal(grab) => grab.next_hardware(waiting),
                 _ => unreachable!(),
             };
             // 门户给的画面已经是摆正后的（Monitor 采集按显示器所见方向交付），
-            // 所以它的旋转恒为 `Normal`；wlr 那边 `transform` 说的是缓冲自己的
-            // 排布，是另一回事，照旧报它自己那个。
+            // 所以它的旋转恒为 `Normal`；wlr 与 KMS 那边 `transform` 说的是缓冲自己的
+            // 排布，照旧报它自己那个。
             let (transform, displayed) = match &self.backend {
                 Backend::Wlr(grab) => (grab.transform(), grab.displayed_size()),
+                Backend::Kms(grab) => (grab.transform(), grab.displayed_size()),
                 Backend::Portal(grab) => (
                     wayland_client::protocol::wl_output::Transform::Normal,
                     grab.displayed_size(),
@@ -591,10 +707,7 @@ impl Desktop {
                     self.available = true;
                     Ok(None)
                 }
-                Err(error) => {
-                    self.available = false;
-                    Err(error)
-                }
+                Err(error) => self.fallback_on_error(error, cursor, wanted),
             };
         }
         let result = match &mut self.backend {
@@ -612,10 +725,7 @@ impl Desktop {
                             hdr_metadata: None,
                         }))
                     }
-                    Err(error) => {
-                        self.available = false;
-                        Err(error)
-                    }
+                    Err(error) => self.fallback_on_error(error, cursor, wanted),
                 };
             }
             Backend::X11(grab) => loop {
@@ -655,6 +765,19 @@ impl Desktop {
                             scale(&picture.pixels, (picture.width, picture.height), size)
                         };
                         (size, image)
+                    })
+                }),
+            // KMS 只在主平面翻页时返回新帧，并与编码目标尺寸 `wanted` 配合在 GPU 上直接解包缩放。
+            Backend::Kms(grab) => grab
+                .next(deadline.saturating_duration_since(Instant::now()), wanted)
+                .map(|picture| {
+                    picture.map(|picture| {
+                        let image = if wanted == (picture.width, picture.height) {
+                            picture.pixels
+                        } else {
+                            scale(&picture.pixels, (picture.width, picture.height), wanted)
+                        };
+                        (wanted, image)
                     })
                 }),
             // PipeWire only delivers a picture when the monitor changed.
@@ -697,10 +820,7 @@ impl Desktop {
                 self.available = true;
                 Ok(None)
             }
-            Err(error) => {
-                self.available = false;
-                Err(error)
-            }
+            Err(error) => self.fallback_on_error(error, cursor, wanted),
         }
     }
 }
@@ -970,33 +1090,37 @@ mod tests {
     fn only_an_unremembered_portal_asks_the_user() {
         assert!(consent_needed(&[Kind::Portal], false));
         assert!(!consent_needed(&[Kind::Portal], true));
-        // X11 会话要等 NvFBC 与 MIT-SHM 都失败才会落到门户。
+        // X11 会话要等 NvFBC、MIT-SHM 与 KMS 都失败才会落到门户。
         assert!(!consent_needed(
-            &[Kind::NvFbc, Kind::X11, Kind::Portal],
+            &[Kind::NvFbc, Kind::X11, Kind::Kms, Kind::Portal],
             false
         ));
     }
 
     #[test]
     fn a_wlr_that_cannot_open_leaves_the_portal_in_front() {
-        // Mutter 与 KWin 都不提供 `zwlr_screencopy_manager_v1`：登录时的探测
-        // 绝不能落到底下的门户去弹共享授权窗，这正是 needs_consent() 要拦的事。
+        // Mutter 与 KWin 都不提供 `zwlr_screencopy_manager_v1`：当 KMS 也不可用时，
+        // 门户会被顶到第一位；但只要 KMS 可用，就能免弹窗被控。
         assert!(consent_needed(
-            &usable(&[Kind::Wlr, Kind::Portal], false),
+            &usable(&[Kind::Wlr, Kind::Kms, Kind::Portal], false, false),
             false
         ));
         assert!(!consent_needed(
-            &usable(&[Kind::Wlr, Kind::Portal], true),
+            &usable(&[Kind::Wlr, Kind::Kms, Kind::Portal], false, true),
+            false
+        ));
+        assert!(!consent_needed(
+            &usable(&[Kind::Wlr, Kind::Kms, Kind::Portal], true, false),
             false
         ));
         // 已经记住的授权怎么样都不弹。
         assert!(!consent_needed(
-            &usable(&[Kind::Wlr, Kind::Portal], false),
+            &usable(&[Kind::Wlr, Kind::Kms, Kind::Portal], false, false),
             true
         ));
         // X11 的顺序里没有 wlr 可摘。
         assert!(!consent_needed(
-            &usable(&[Kind::NvFbc, Kind::X11, Kind::Portal], false),
+            &usable(&[Kind::NvFbc, Kind::X11, Kind::Kms, Kind::Portal], false, false),
             false
         ));
     }
