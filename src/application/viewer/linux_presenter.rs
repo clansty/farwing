@@ -2746,10 +2746,11 @@ impl Player {
             || context.any_popup_open()
             || context.text_edit_focused()
             || context.memory(|memory| memory.top_modal_layer().is_some())
-            // 全屏时指针在浮条上也一样：鼠标在操作栏上，按键不该落到远端。
+            // 全屏时指针在浮条上也一样：仅当本地鼠标实际被锁定给远端时才让控制栏避让，
+            // 否则鼠标在操作栏上时按键不该落到远端。
             || self
                 .fullscreen_chrome
-                .owns_pointer(context, self.input().relative_mode())
+                .owns_pointer(context, self.pointer_locked)
     }
 
     /// 本机界面开始接管输入的那一刻，把已经交给远端的键和指针收回来：否则菜单
