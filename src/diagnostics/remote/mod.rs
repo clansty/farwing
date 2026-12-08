@@ -7,14 +7,14 @@ use super::bundle;
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 pub(crate) use controller::{Controller, Phase, Snapshot};
-pub(crate) use host::bind as bind_host;
+pub(crate) use host::attach as attach_host;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::RTCDataChannel;
 
 pub(crate) const CHANNEL: &str = "BINARY_DATA_CHANNEL";
-const MAGIC: &[u8; 8] = b"OUDIAG01";
+pub(crate) const MAGIC: &[u8; 8] = b"OUDIAG01";
 const CHUNK: usize = 32 * 1024;
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 type Id = [u8; 16];

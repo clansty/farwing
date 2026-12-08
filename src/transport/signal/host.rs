@@ -454,6 +454,7 @@ impl Session {
                 if let Some(peer) = self.peer.take() {
                     peer.close().await;
                 }
+                self.terminal.close_peer().await;
                 tracing::info!("host incoming connection refused by local access policy");
             }
             return Ok(());
@@ -581,6 +582,7 @@ impl Session {
                             if let Some(peer) = self.peer.take() {
                                 peer.close().await;
                             }
+                            self.terminal.close_peer().await;
                             return Ok(());
                         }
                     }

@@ -1320,75 +1320,112 @@ fn next_connection() -> u64 {
 /// Protobuf requests (the environment check, rename) go through the shared
 /// session handler. `TERM` frames are handled here. Responses return on the
 /// channel the request arrived on.
+/// 挂载在 `BINARY_DATA_CHANNEL` 上的终端消息/输出泵句柄。
+#[derive(Clone)]
+pub(crate) struct ChannelBinding {
+    weak: std::sync::Weak<RTCDataChannel>,
+    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    stop: CancellationToken,
+    connection: u64,
+}
+
+impl ChannelBinding {
+    pub(crate) async fn handle_message(&self, data: &[u8]) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        let Some(channel) = self.weak.upgrade() else {
+            return;
+        };
+        if data.starts_with(MAGIC) {
+            handle_frame(&channel, &self.screens, data, self.connection, &self.stop).await;
+            return;
+        }
+        let responses = {
+            let mut state = self.screens.lock().await;
+            crate::features::stream_control::publisher::receive_session(&mut state, data, false)
+                .await
+        };
+        match responses {
+            Ok(responses) => {
+                for response in responses.messages {
+                    if self.stop.is_cancelled() {
+                        break;
+                    }
+                    // 和项目里其他业务回复一样走 text PPID。官方客户端
+                    // 在业务通道上按文本消息收 protobuf，binary 的那一
+                    // 份它不解析，环境检查就会一直等到超时。
+                    if let Err(error) = channel.send_text_bytes(&Bytes::from(response)).await {
+                        tracing::warn!(%error, "host terminal response failed");
+                        break;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    bytes = data.len(),
+                    "rejected host terminal message"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.stop.cancel();
+    }
+}
+
+/// 独占 `kind = 8` 终端通道的绑定入口。
 pub(crate) fn bind(
     channel: &Arc<RTCDataChannel>,
     screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
     cancel: CancellationToken,
 ) {
-    let connection = next_connection();
-    let stop = cancel.child_token();
-    let close = stop.clone();
-    channel.on_close(Box::new(move || {
-        close.cancel();
-        Box::pin(async {})
-    }));
-    // The message closure consumes the originals, so keep a handle for the
-    // output pump first.
-    let pump_screens = screens.clone();
-    let pump_stop = stop.clone();
-    let weak = Arc::downgrade(channel);
+    let binding = attach_inner(channel, screens, cancel, true);
+    let message_binding = binding.clone();
     channel.on_message(Box::new(move |message| {
-        let weak = weak.clone();
-        let screens = screens.clone();
-        let stop = stop.clone();
+        let binding = message_binding.clone();
+        let data = message.data.clone();
         Box::pin(async move {
-            if stop.is_cancelled() {
-                return;
-            }
-            let Some(channel) = weak.upgrade() else {
-                return;
-            };
-            let data = message.data.clone();
-            if data.starts_with(MAGIC) {
-                handle_frame(&channel, &screens, &data, connection, &stop).await;
-                return;
-            }
-            let responses = {
-                let mut state = screens.lock().await;
-                crate::features::stream_control::publisher::receive_session(
-                    &mut state, &data, false,
-                )
-                .await
-            };
-            match responses {
-                Ok(responses) => {
-                    for response in responses.messages {
-                        if stop.is_cancelled() {
-                            break;
-                        }
-                        // 和项目里其他业务回复一样走 text PPID。官方客户端
-                        // 在业务通道上按文本消息收 protobuf，binary 的那一
-                        // 份它不解析，环境检查就会一直等到超时。
-                        if let Err(error) = channel.send_text_bytes(&Bytes::from(response)).await {
-                            tracing::warn!(%error, "host terminal response failed");
-                            break;
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        bytes = data.len(),
-                        "rejected host terminal message"
-                    );
-                }
-            }
+            binding.handle_message(&data).await;
         })
     }));
+    channel.on_close(Box::new(move || {
+        binding.close();
+        Box::pin(async {})
+    }));
+}
+
+/// 复用主会话 `BINARY_DATA_CHANNEL` 时的绑定入口，由外部按魔数路由消息并通知关闭。
+pub(crate) fn attach_shared(
+    channel: &Arc<RTCDataChannel>,
+    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    cancel: CancellationToken,
+) -> ChannelBinding {
+    attach_inner(channel, screens, cancel, false)
+}
+
+fn attach_inner(
+    channel: &Arc<RTCDataChannel>,
+    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    cancel: CancellationToken,
+    dedicated: bool,
+) -> ChannelBinding {
+    let connection = next_connection();
+    let stop = cancel.child_token();
+    let binding = ChannelBinding {
+        weak: Arc::downgrade(channel),
+        screens: screens.clone(),
+        stop: stop.clone(),
+        connection,
+    };
 
     // Pump shell output. The read side is non-blocking, so poll on a short
     // interval; a shell that prints nothing costs one lock per tick.
     let pump_channel = Arc::downgrade(channel);
+    let pump_screens = screens;
+    let pump_stop = stop;
     let table = shared();
     tokio::spawn(async move {
         // 这条主控上一次看到的列表摘要；首 tick 只记录，连接本身不算变化。
@@ -1413,11 +1450,21 @@ pub(crate) fn bind(
                 state.authorization()
             };
             if !lease.terminal_allowed() {
-                tracing::info!("host terminal grant ended; closing the terminal connection");
-                pump_stop.cancel();
-                cancel.cancel();
-                let _ = channel.close().await;
-                break;
+                if dedicated {
+                    tracing::info!("host terminal grant ended; closing the terminal connection");
+                    pump_stop.cancel();
+                    cancel.cancel();
+                    let _ = channel.close().await;
+                    break;
+                }
+                // 复用观看通道时绝不能关闭整条通道或取消观看租约：只摘掉本连接上的终端附着并跳过推送。
+                lock_table(&table).release(connection);
+                if notice_on_local {
+                    lease.terminal_on_local(false);
+                    notice_on_local = false;
+                }
+                listed = None;
+                continue;
             }
             // 本机开的 shell 同理：主控不再获准接入时，它在下一个 tick 就
             // 放手，并把每个会话当作已结束告诉主控（先一条说明原因的
@@ -1483,6 +1530,7 @@ pub(crate) fn bind(
         }
         lock_table(&table).release(connection);
     });
+    binding
 }
 
 /// 回复与 `Error` 帧里 `code`/`message`/`session_id` 那个对象。

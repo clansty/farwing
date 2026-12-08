@@ -773,28 +773,59 @@ impl Peer {
                 );
                 return Box::pin(async {});
             }
-            if diagnostics_extension && channel.label() == crate::diagnostics::remote::CHANNEL {
+            if channel.label() == crate::diagnostics::remote::CHANNEL {
                 channel_kcp.bind_stream(channel.id(), false);
-                let token = crate::diagnostics::remote::bind_host(
-                    channel,
-                    diagnostics_lease.clone(),
-                    diagnostics_connected.clone(),
-                    channel_cancel.clone(),
-                );
-                if let Some(previous) = lock(&diagnostics_binding).replace(token) {
-                    previous.cancel();
+                if terminal && !diagnostics_extension {
+                    crate::features::host::terminal::bind(
+                        &channel,
+                        channel_screens.clone(),
+                        channel_cancel.clone(),
+                    );
+                    return Box::pin(async {});
                 }
-                return Box::pin(async {});
-            }
-            // The terminal rides the same low-priority BINARY channel the
-            // diagnostics transfer uses; when the controller did not ask for
-            // diagnostics, that channel carries the terminal requests.
-            if terminal && !diagnostics_extension && channel.label() == "BINARY_DATA_CHANNEL" {
-                crate::features::host::terminal::bind(
+                // 观看等主会话的 BINARY 通道按魔数分流：OUDIAG01 交诊断，其余交共享终端处理器。
+                let diagnostics = diagnostics_extension.then(|| {
+                    let binding = crate::diagnostics::remote::attach_host(
+                        Arc::clone(&channel),
+                        diagnostics_lease.clone(),
+                        diagnostics_connected.clone(),
+                        channel_cancel.clone(),
+                    );
+                    if let Some(previous) = lock(&diagnostics_binding).replace(binding.token()) {
+                        previous.cancel();
+                    }
+                    binding
+                });
+                let shared_terminal = crate::features::host::terminal::attach_shared(
                     &channel,
                     channel_screens.clone(),
                     channel_cancel.clone(),
                 );
+                let message_terminal = shared_terminal.clone();
+                let message_diagnostics = diagnostics.clone();
+                channel.on_message(Box::new(move |message| {
+                    let data = message.data.clone();
+                    let terminal = message_terminal.clone();
+                    let diagnostics = message_diagnostics.clone();
+                    Box::pin(async move {
+                        if data.starts_with(crate::diagnostics::remote::MAGIC) {
+                            if let Some(diagnostics) = &diagnostics {
+                                diagnostics.handle_message(&data);
+                            }
+                        } else {
+                            terminal.handle_message(&data).await;
+                        }
+                    })
+                }));
+                let close_terminal = shared_terminal;
+                let close_diagnostics = diagnostics;
+                channel.on_close(Box::new(move || {
+                    if let Some(diagnostics) = &close_diagnostics {
+                        diagnostics.token().cancel();
+                    }
+                    close_terminal.close();
+                    Box::pin(async {})
+                }));
                 return Box::pin(async {});
             }
             let screens = channel_screens.clone();

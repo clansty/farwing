@@ -57,11 +57,30 @@ impl DataChannels {
         for channel in &local_channels {
             if channel.label() == crate::diagnostics::remote::CHANNEL {
                 uu_kcp.bind_stream(channel.id(), false);
-                if terminal {
-                    terminal_transport.bind(channel);
-                } else {
-                    stream_control.diagnostics().bind(channel);
-                }
+                terminal_transport.attach_channel(channel);
+                let diagnostics_sink = (!terminal).then(|| stream_control.diagnostics().attach(channel));
+                let message_terminal = Arc::clone(&terminal_transport);
+                let message_diagnostics = diagnostics_sink.clone();
+                channel.on_message(Box::new(move |message| {
+                    // OUDIAG01 与 TERM / protobuf 头部互斥，可安全复用观看会话的同一条 BINARY 通道。
+                    if message.data.starts_with(crate::diagnostics::remote::MAGIC) {
+                        if let Some(sink) = &message_diagnostics {
+                            sink.handle_message(&message.data);
+                        }
+                    } else {
+                        message_terminal.handle_message(&message.data);
+                    }
+                    Box::pin(async {})
+                }));
+                let close_terminal = Arc::clone(&terminal_transport);
+                let close_diagnostics = diagnostics_sink;
+                channel.on_close(Box::new(move || {
+                    if let Some(sink) = &close_diagnostics {
+                        sink.handle_close();
+                    }
+                    close_terminal.handle_close();
+                    Box::pin(async {})
+                }));
                 continue;
             }
             stream_control.file_transfer().bind(channel);

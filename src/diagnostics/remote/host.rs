@@ -5,30 +5,41 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-pub(crate) fn bind(
+#[derive(Clone)]
+pub(crate) struct HostBinding {
+    tx: mpsc::Sender<Packet>,
+    cancel: CancellationToken,
+}
+
+impl HostBinding {
+    pub(crate) fn handle_message(&self, data: &[u8]) {
+        if let Ok(packet) = decode(data) {
+            if self.tx.try_send(packet).is_err() {
+                self.cancel.cancel();
+            }
+        } else {
+            self.cancel.cancel();
+        }
+    }
+
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+}
+
+/// 启动诊断数据导出服务，并返回供 `BINARY_DATA_CHANNEL` 路由使用的绑定句柄。
+pub(crate) fn attach(
     channel: Arc<RTCDataChannel>,
     lease: Lease,
     connected: Arc<AtomicBool>,
     stop: CancellationToken,
-) -> CancellationToken {
+) -> HostBinding {
     let cancel = stop.child_token();
     let (tx, mut rx) = mpsc::channel(8);
-    let input_cancel = cancel.clone();
-    channel.on_message(Box::new(move |message| {
-        if let Ok(packet) = decode(&message.data) {
-            if tx.try_send(packet).is_err() {
-                input_cancel.cancel();
-            }
-        } else {
-            input_cancel.cancel();
-        }
-        Box::pin(async {})
-    }));
-    let close = cancel.clone();
-    channel.on_close(Box::new(move || {
-        close.cancel();
-        Box::pin(async {})
-    }));
+    let binding = HostBinding {
+        tx,
+        cancel: cancel.clone(),
+    };
     let weak = Arc::downgrade(&channel);
     let worker_stop = cancel.clone();
     let activity = crate::platform::host_service::activity::Work::new();
@@ -93,7 +104,7 @@ pub(crate) fn bind(
             }
         }
     });
-    cancel
+    binding
 }
 fn allowed(lease: &Lease, connected: &AtomicBool) -> bool {
     lease.file_access() && connected.load(Ordering::Acquire)

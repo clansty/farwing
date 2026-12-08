@@ -189,8 +189,9 @@ impl ControllerConnection {
         )
         .await
     }
-    /// 终端专用连接。被控端只在 `kind = 8` 的会话上绑定 TERM 帧，所以这条
-    /// 连接不能复用观看会话；它也不进 shared 池，关掉时不会动别人的观看。
+    /// 终端连接：若当前已有活跃观看/音频会话则直接复用其 `BINARY_DATA_CHANNEL`，
+    /// 避免在单 Peer 互斥的官方被控端上顶掉观看通道；没有共享会话时再单独建连。
+    /// 同样不登记进 `shared` 池，关闭时只退订自身，不会动到观看会话。
     pub(crate) async fn connect_terminal(
         client: &AuthenticatedClient,
         device: &crate::account::api::DeviceInfo,
@@ -207,7 +208,7 @@ impl ControllerConnection {
             cancel,
             takeover,
             crate::session::negotiation::ControlPurpose::Terminal,
-            true,
+            false,
         )
         .await
     }

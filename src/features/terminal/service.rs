@@ -492,6 +492,12 @@ async fn request_list(
             FrameType::ListSessionsResp => {
                 return serde_json::from_slice(&frame.payload).context("终端会话列表不是 JSON");
             }
+            FrameType::Error
+                if frame.session == 0 || !attachments.contains_key(&frame.session) =>
+            {
+                let message = extract_error_message(&frame.payload);
+                bail!("对端拒绝获取终端列表: {message}");
+            }
             FrameType::Stdout | FrameType::Exit | FrameType::Error => {
                 route_frame(frame, attachments)
             }
@@ -555,6 +561,14 @@ async fn request_open(
                     .to_owned();
                 return Ok((handle, name, shell));
             }
+            FrameType::Error
+                if frame.session == requested
+                    || frame.session == 0
+                    || !attachments.contains_key(&frame.session) =>
+            {
+                let message = extract_error_message(&frame.payload);
+                bail!("对端拒绝打开终端: {message}");
+            }
             FrameType::Stdout | FrameType::Exit | FrameType::Error => {
                 route_frame(frame, attachments)
             }
@@ -577,19 +591,23 @@ fn route_frame(frame: Frame, attachments: &mut HashMap<u32, Attachment>) {
             }
         }
         FrameType::Error => {
-            let message = serde_json::from_slice::<serde_json::Value>(&frame.payload)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("message")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| String::from_utf8_lossy(&frame.payload).into_owned());
+            let message = extract_error_message(&frame.payload);
             if let Some(attachment) = attachments.get(&frame.session) {
                 let _ = attachment.output.send(ServiceOutput::Error(message));
             }
         }
         _ => {}
     }
+}
+
+fn extract_error_message(payload: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(payload).into_owned())
 }

@@ -22,52 +22,107 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// 终端连接的数据通道与帧队列。
+fn hex_prefix(data: &[u8], limit: usize) -> String {
+    data.iter()
+        .take(limit)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn control_payload_preview(kind: FrameType, payload: &[u8]) -> Option<String> {
+    if matches!(kind, FrameType::Stdout | FrameType::Stdin) || payload.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(payload);
+    let mut out: String = text.chars().take(256).collect();
+    if text.chars().count() > 256 {
+        out.push_str("...");
+    }
+    Some(out)
+}
+
+/// 终端连接的数据通道与帧订阅队列。
 ///
-/// `NativePeer` 在创建本地数据通道时把 BINARY 交过来；这里只接收以 `TERM`
-/// 开头的消息，其他 protobuf 回复（例如环境检查）与本功能无关。
+/// 既可接管独立 `kind = 8` 会话的 `BINARY_DATA_CHANNEL`，也可复用正在观看的
+/// 主会话 `BINARY_DATA_CHANNEL`；通过订阅 ID 进退，退订时不影响底层观看通道。
+#[derive(Default)]
+struct Subscriber {
+    next_id: u64,
+    active: Option<(u64, mpsc::UnboundedSender<Frame>)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Transport {
     channel: Mutex<Option<Weak<RTCDataChannel>>>,
-    sender: Arc<Mutex<Option<mpsc::UnboundedSender<Frame>>>>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<Frame>>>,
+    subscriber: Mutex<Subscriber>,
 }
 
 impl Transport {
-    pub(crate) fn bind(self: &Arc<Self>, channel: &Arc<RTCDataChannel>) {
+    pub(crate) fn attach_channel(&self, channel: &Arc<RTCDataChannel>) {
         *lock(&self.channel) = Some(Arc::downgrade(channel));
-        let (sender, receiver) = mpsc::unbounded_channel();
-        *lock(&self.sender) = Some(sender.clone());
-        *lock(&self.receiver) = Some(receiver);
-        let sender = Arc::clone(&self.sender);
-        channel.on_message(Box::new(move |message| {
-            if message.data.starts_with(MAGIC) {
-                if let Some(frame) = Frame::parse(&message.data) {
-                    let _ = lock(&sender).as_ref().map(|sender| sender.send(frame));
-                } else {
-                    tracing::warn!(bytes = message.data.len(), "terminal frame unparsed");
-                }
-            }
-            Box::pin(async {})
-        }));
-        let sender = Arc::clone(&self.sender);
-        channel.on_close(Box::new(move || {
-            // 丢掉发送端让接收方看到 None，服务据此结束，而不是一直等。
-            *lock(&sender) = None;
-            Box::pin(async {})
-        }));
     }
 
-    pub(crate) fn take_frames(&self) -> Option<mpsc::UnboundedReceiver<Frame>> {
-        lock(&self.receiver).take()
+    pub(crate) fn handle_message(&self, data: &[u8]) {
+        if data.starts_with(MAGIC) {
+            if let Some(frame) = Frame::parse(data) {
+                let preview = control_payload_preview(frame.kind, &frame.payload);
+                tracing::debug!(
+                    kind = ?frame.kind,
+                    session = frame.session,
+                    bytes = frame.payload.len(),
+                    preview = ?preview,
+                    "terminal frame received"
+                );
+                let mut sub = lock(&self.subscriber);
+                if let Some((_, sender)) = &sub.active
+                    && sender.send(frame).is_err()
+                {
+                    sub.active = None;
+                }
+            } else {
+                tracing::warn!(
+                    bytes = data.len(),
+                    head = %hex_prefix(data, 32),
+                    "terminal frame unparsed"
+                );
+            }
+        } else {
+            tracing::debug!(
+                bytes = data.len(),
+                head = %hex_prefix(data, 32),
+                "terminal non-TERM message received"
+            );
+        }
+    }
+
+    pub(crate) fn handle_close(&self) {
+        // 丢掉发送端让正在等帧的终端服务看到 None 并走退出/重连逻辑。
+        lock(&self.subscriber).active = None;
+    }
+
+    pub(crate) fn close(&self) {
+        self.handle_close();
+    }
+
+    pub(crate) fn subscribe(&self) -> (u64, mpsc::UnboundedReceiver<Frame>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut sub = lock(&self.subscriber);
+        sub.next_id = sub.next_id.wrapping_add(1).max(1);
+        let id = sub.next_id;
+        sub.active = Some((id, sender));
+        (id, receiver)
+    }
+
+    pub(crate) fn unsubscribe(&self, id: u64) {
+        let mut sub = lock(&self.subscriber);
+        if sub.active.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            sub.active = None;
+        }
     }
 
     pub(crate) fn channel(&self) -> Option<Arc<RTCDataChannel>> {
         lock(&self.channel).as_ref().and_then(Weak::upgrade)
-    }
-
-    pub(crate) fn close(&self) {
-        *lock(&self.sender) = None;
     }
 
     pub(crate) async fn wait_open(&self, cancel: &CancellationToken) -> Result<Arc<RTCDataChannel>> {
@@ -94,9 +149,16 @@ impl Transport {
 /// 统一经 `ControllerConnection::connect_terminal` 复用或创建设备房间，
 /// 关闭时通过共享会话只摘掉自己的那一路，房间里的其他会话不受影响。
 pub(crate) struct Connection {
-    inner: ControllerConnection,
+    inner: Option<ControllerConnection>,
     transport: Arc<Transport>,
+    subscription: u64,
     frames: mpsc::UnboundedReceiver<Frame>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.transport.unsubscribe(self.subscription);
+    }
 }
 
 impl Connection {
@@ -116,16 +178,16 @@ impl Connection {
         )
         .await?;
         let transport = inner.terminal_transport();
-        let frames = transport
-            .take_frames()
-            .context("终端通道已经绑定过另一条连接")?;
+        let (subscription, frames) = transport.subscribe();
         if let Err(error) = transport.wait_open(cancel).await {
+            transport.unsubscribe(subscription);
             let _ = inner.close().await;
             return Err(error);
         }
         Ok(Self {
-            inner,
+            inner: Some(inner),
             transport,
+            subscription,
             frames,
         })
     }
@@ -135,6 +197,14 @@ impl Connection {
         ensure!(
             channel.ready_state() == RTCDataChannelState::Open,
             "终端数据通道已关闭"
+        );
+        let preview = control_payload_preview(kind, payload);
+        tracing::debug!(
+            kind = ?kind,
+            session,
+            bytes = payload.len(),
+            preview = ?preview,
+            "terminal frame sending"
         );
         let bytes = Bytes::from(Frame::encode(kind, session, payload));
         tokio::time::timeout(Duration::from_secs(10), channel.send(&bytes))
@@ -148,12 +218,15 @@ impl Connection {
     }
 
     pub(crate) fn alive(&self) -> bool {
-        self.inner.alive()
+        self.inner.as_ref().is_some_and(ControllerConnection::alive)
     }
 
-    pub(crate) async fn close(self) -> Result<()> {
-        self.transport.close();
-        self.inner.close().await
+    pub(crate) async fn close(mut self) -> Result<()> {
+        self.transport.unsubscribe(self.subscription);
+        match self.inner.take() {
+            Some(inner) => inner.close().await,
+            None => Ok(()),
+        }
     }
 }
 

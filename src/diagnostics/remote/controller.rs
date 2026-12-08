@@ -34,6 +34,33 @@ struct State {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Controller(Arc<Mutex<State>>);
+
+#[derive(Clone)]
+pub(crate) struct ChannelSink {
+    tx: mpsc::Sender<Packet>,
+    stop: CancellationToken,
+}
+
+impl ChannelSink {
+    pub(crate) fn handle_message(&self, data: &[u8]) {
+        if !data.starts_with(MAGIC) {
+            return;
+        }
+        match decode(data) {
+            Ok(packet) => {
+                if self.tx.try_send(packet).is_err() {
+                    self.stop.cancel();
+                }
+            }
+            Err(_) => self.stop.cancel(),
+        }
+    }
+
+    pub(crate) fn handle_close(&self) {
+        self.stop.cancel();
+    }
+}
+
 impl Controller {
     pub fn snapshot(&self) -> Snapshot {
         lock(&self.0).view.clone()
@@ -77,7 +104,8 @@ impl Controller {
             f(&mut s.view)
         }
     }
-    pub fn bind(&self, channel: &Arc<RTCDataChannel>) {
+    /// 初始化诊断接收状态与下载任务，并返回供 `BINARY_DATA_CHANNEL` 路由使用的汇入口。
+    pub(crate) fn attach(&self, channel: &Arc<RTCDataChannel>) -> ChannelSink {
         let stop = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(8);
         let (commands, mut requests) = mpsc::channel(1);
@@ -90,26 +118,10 @@ impl Controller {
             s.stop = stop.clone();
             s.generation
         };
-        let input_stop = stop.clone();
-        channel.on_message(Box::new(move |message| {
-            // BINARY is otherwise unused; ignore unrelated/official packets.
-            if message.data.starts_with(MAGIC) {
-                match decode(&message.data) {
-                    Ok(packet) => {
-                        if tx.try_send(packet).is_err() {
-                            input_stop.cancel()
-                        }
-                    }
-                    Err(_) => input_stop.cancel(),
-                }
-            }
-            Box::pin(async {})
-        }));
-        let closing = stop.clone();
-        channel.on_close(Box::new(move || {
-            closing.cancel();
-            Box::pin(async {})
-        }));
+        let sink = ChannelSink {
+            tx,
+            stop: stop.clone(),
+        };
         let weak = Arc::downgrade(channel);
         let owner = self.clone();
         tokio::spawn(async move {
@@ -147,6 +159,7 @@ impl Controller {
                 }
             });
         });
+        sink
     }
 }
 struct Partial(PathBuf);
