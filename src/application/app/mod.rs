@@ -1413,6 +1413,16 @@ impl crate::ui::App for DeviceCenterApp {
     fn title_bar_alert(&self) -> Option<crate::ui::chrome::TitleBarAlert> {
         self.controlled_caption()
     }
+    fn can_disconnect_controlled(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.status().disconnect_target().is_some())
+    }
+    fn disconnect_controlled(&mut self) {
+        if let Some(host) = &self.host {
+            host.disconnect();
+        }
+    }
     fn exit_ready(&self) -> bool {
         self.exit_ready
     }

@@ -8,6 +8,11 @@ pub(crate) trait App {
     fn controlled(&self) -> bool {
         self.title_bar_alert().is_some()
     }
+    fn can_disconnect_controlled(&self) -> bool {
+        self.title_bar_alert()
+            .is_some_and(|alert| alert.can_disconnect)
+    }
+    fn disconnect_controlled(&mut self) {}
     fn uses_tray(&self) -> bool {
         true
     }

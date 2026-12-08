@@ -19,6 +19,7 @@ pub(crate) enum Event {
 }
 pub(crate) enum Request {
     ShowMain,
+    DisconnectControlled,
     /// Show the control center for a launch elsewhere (a second start), with
     /// the launcher's startup-notification tokens when it had any. Windows
     /// does this through its registered window message instead.

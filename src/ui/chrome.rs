@@ -23,6 +23,13 @@ pub(crate) use native::constrain_drag_position;
 pub(crate) struct TitleBarAlert {
     pub source: String,
     pub duration: String,
+    pub can_disconnect: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct TitleBarAction {
+    pub close: bool,
+    pub disconnect: bool,
 }
 
 fn title_bar_frame() -> egui::Frame {
@@ -87,7 +94,7 @@ pub(crate) fn window_title_bar(
     move_state: Option<&mut WindowMoveState>,
     tooltips: bool,
 ) -> bool {
-    window_title_bar_alert(ui, window, alias, move_state, tooltips, None)
+    window_title_bar_alert(ui, window, alias, move_state, tooltips, None).close
 }
 
 /// 同 [`window_title_bar`]，只是标题那一格让调用方自己画。
@@ -115,6 +122,7 @@ pub(crate) fn window_title_bar_with_identity(
         None,
         Some(identity),
     )
+    .close
 }
 
 pub(crate) fn window_title_bar_alert(
@@ -124,7 +132,7 @@ pub(crate) fn window_title_bar_alert(
     move_state: Option<&mut WindowMoveState>,
     tooltips: bool,
     alert: Option<&TitleBarAlert>,
-) -> bool {
+) -> TitleBarAction {
     window_title_bar_impl(ui, window, alias, move_state, tooltips, alert, None)
 }
 
@@ -136,7 +144,7 @@ fn window_title_bar_impl(
     tooltips: bool,
     alert: Option<&TitleBarAlert>,
     identity: Option<&mut dyn FnMut(&mut egui::Ui)>,
-) -> bool {
+) -> TitleBarAction {
     ui.set_min_height(crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT);
     let rect = egui::Rect::from_min_size(
         ui.available_rect_before_wrap().min,
@@ -151,13 +159,29 @@ fn window_title_bar_impl(
             .enabled_buttons()
             .contains(winit::window::WindowButtons::MAXIMIZE),
     );
+    let disconnect_button = (!identity.is_some() && alert.is_some_and(|a| a.can_disconnect))
+        .then(|| layout_title_disconnect_button(ui, rect, caption_rect, controls_rect));
+    let right_edge = disconnect_button
+        .as_ref()
+        .map_or(controls_rect.left(), |(button_rect, _)| {
+            (button_rect.left() - 4.0).max(caption_rect.left())
+        });
     // 调用方自己画标题那一格时（播放器的设备切换按钮），拖动区和 Windows 的
     // `player-title-drag` 一样从那一格右边开始，免得按住设备按钮一拖就拖动了窗口；
     // 那一格要先画出来才知道有多宽，所以拖动区放到后面登记（两者不重叠，先后无所谓）。
+    // 右侧的「断开当前被控」按钮同理留在拖动区之外，避免点击或误拖触发拖动窗口。
     let mut move_state = move_state;
     let has_identity = identity.is_some();
     if !has_identity {
-        title_drag(ui, window, caption_rect, move_state.take());
+        title_drag(
+            ui,
+            window,
+            egui::Rect::from_min_max(
+                caption_rect.min,
+                egui::pos2(right_edge, caption_rect.bottom()),
+            ),
+            move_state.take(),
+        );
     }
     let brand_rect = if alert.is_some() {
         egui::Rect::from_min_max(
@@ -165,7 +189,7 @@ fn window_title_bar_impl(
             egui::pos2(
                 (caption_rect.left()
                     + crate::ui::theme::CONTROLLED_TITLE_BRAND_MAX.min(rect.width() * 0.25))
-                .min(caption_rect.right()),
+                .min(right_edge),
                 caption_rect.bottom(),
             ),
         )
@@ -225,11 +249,24 @@ fn window_title_bar_impl(
             (f32::from(margin.right) - f32::from(margin.left)) * 0.5,
             0.0,
         ));
-        let inset = (brand_rect.right() - centered.left())
-            .max(centered.right() - controls_rect.left())
+        let inset = (brand_rect.right() - centered.left()).max(centered.right() - right_edge)
             + crate::ui::theme::CONTROLLED_TITLE_GAP;
         paint_title_alert(ui, alert, centered.shrink2(egui::vec2(inset, 0.0)));
     }
+    let disconnect = disconnect_button
+        .is_some_and(|(button_rect, text)| {
+            let sep_x = controls_rect.left() - 2.0;
+            if sep_x > button_rect.right() {
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(sep_x, rect.center().y - 8.0),
+                        egui::pos2(sep_x, rect.center().y + 8.0),
+                    ],
+                    egui::Stroke::new(1.0, crate::ui::theme::CONTROLLED_TITLE_LINE),
+                );
+            }
+            paint_title_disconnect_button(ui, button_rect, text, tooltips)
+        });
     let mut controls = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(controls_rect.shrink2(egui::vec2(4.0, 0.0)))
@@ -238,7 +275,84 @@ fn window_title_bar_impl(
     controls.spacing_mut().item_spacing.x = 4.0;
     let close = window_buttons_impl(&mut controls, window, tooltips);
     ui.allocate_rect(rect, egui::Sense::hover());
-    close
+    TitleBarAction { close, disconnect }
+}
+
+fn layout_title_disconnect_button(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    caption_rect: egui::Rect,
+    controls_rect: egui::Rect,
+) -> (egui::Rect, std::sync::Arc<egui::Galley>) {
+    let text = ui.painter().layout_no_wrap(
+        "断开当前被控".to_owned(),
+        egui::FontId::proportional(crate::ui::theme::SMALL),
+        crate::ui::theme::CONTROLLED_TITLE_TEXT,
+    );
+    let button_right = (controls_rect.left() - 10.0).max(caption_rect.left());
+    let max_width = (button_right - caption_rect.left()).max(0.0);
+    let button_width = (text.size().x + 20.0).min(max_width);
+    let button_rect = egui::Rect::from_center_size(
+        egui::pos2(button_right - button_width * 0.5, rect.center().y),
+        egui::vec2(button_width, crate::ui::theme::COMPACT_HEIGHT),
+    );
+    (button_rect, text)
+}
+
+fn paint_title_disconnect_button(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    text: std::sync::Arc<egui::Galley>,
+    tooltips: bool,
+) -> bool {
+    if rect.width() <= 0.0 {
+        return false;
+    }
+    let response = ui
+        .interact(
+            rect,
+            ui.id().with("title-bar-disconnect"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered() || response.has_focus();
+    let (fill, stroke_color) = if response.is_pointer_button_down_on() {
+        (
+            egui::Color32::from_rgb(138, 46, 58),
+            crate::ui::theme::CONTROLLED_TITLE_LINE,
+        )
+    } else if hovered {
+        (
+            crate::ui::theme::DANGER_FILL,
+            crate::ui::theme::RED.gamma_multiply(0.7),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(118, 42, 53),
+            crate::ui::theme::CONTROLLED_TITLE_LINE,
+        )
+    };
+    ui.painter().rect(
+        rect,
+        crate::ui::theme::CONTROL_RADIUS,
+        fill,
+        egui::Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.galley(
+        rect.center() - text.size() * 0.5,
+        text,
+        crate::ui::theme::CONTROLLED_TITLE_TEXT,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "断开当前被控")
+    });
+    if tooltips {
+        response.on_hover_text("断开当前远程控制连接").clicked()
+    } else {
+        response.clicked()
+    }
 }
 
 /// 标题栏上能拖动窗口的那一片。
@@ -498,4 +612,66 @@ pub(crate) fn title_bar_height_pixels(window: &Window) -> u32 {
 
 fn title_bar_height_at_scale(scale: f64) -> u32 {
     (f64::from(title_bar_height()) * scale).ceil().max(1.0) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_button_sits_right_before_window_controls_and_handles_clicks() {
+        let ctx = egui::Context::default();
+        crate::ui::fonts::install(&ctx);
+        let rect = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1180.0, crate::ui::theme::WINDOW_TITLE_CONTENT_HEIGHT),
+        );
+        let (caption_rect, controls_rect) = title_regions(rect, true);
+        let mut button_rect = egui::Rect::NOTHING;
+        let mut clicked = false;
+
+        // 第一帧先布局并拿到按钮位置，第二帧再往中心点注入点击。
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                let (r, text) = layout_title_disconnect_button(ui, rect, caption_rect, controls_rect);
+                button_rect = r;
+                clicked = paint_title_disconnect_button(ui, r, text, true);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(!clicked);
+        assert!(button_rect.width() >= 20.0);
+        assert!(button_rect.right() < controls_rect.left());
+        assert!(button_rect.left() > caption_rect.left());
+
+        let pos = button_rect.center();
+        for pressed in [true, false] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let (r, text) =
+                        layout_title_disconnect_button(ui, rect, caption_rect, controls_rect);
+                    clicked = paint_title_disconnect_button(ui, r, text, true);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(clicked);
+    }
 }

@@ -26,6 +26,7 @@ pub(super) fn caption(
             }
             .into(),
             duration: "已连接".into(),
+            can_disconnect: status.disconnect_target().is_some(),
         });
     };
     let seconds = connection.elapsed_seconds?;
@@ -89,6 +90,7 @@ pub(super) fn caption(
         } else {
             format!("已连接 {}", duration(seconds))
         },
+        can_disconnect: status.disconnect_target().is_some(),
     })
 }
 
@@ -113,5 +115,69 @@ pub(super) fn duration(seconds: u64) -> String {
         )
     } else {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::host::Status;
+
+    #[test]
+    fn controlled_caption_allows_disconnect_only_for_active_observed_session() {
+        let active: Status = serde_json::from_value(serde_json::json!({
+            "ready": true,
+            "connected": true,
+            "session_active": true,
+            "assistance": false,
+            "message": "",
+            "saving": false,
+            "encoder": null,
+            "capture": null,
+            "screen": null,
+            "video": null,
+            "streams": {},
+            "connection": {
+                "session_id": "sess-1",
+                "device_id": "123456789",
+                "client_id": "",
+                "elapsed_seconds": 12,
+                "observation_lost": false
+            }
+        }))
+        .expect("active status");
+        let alert = caption(&active, None, None).expect("active caption");
+        assert!(alert.can_disconnect);
+
+        let lost: Status = serde_json::from_value(serde_json::json!({
+            "ready": false,
+            "connected": false,
+            "session_active": false,
+            "assistance": false,
+            "message": "",
+            "saving": false,
+            "encoder": null,
+            "capture": null,
+            "screen": null,
+            "video": null,
+            "streams": {},
+            "connection": {
+                "session_id": "sess-1",
+                "device_id": "123456789",
+                "client_id": "",
+                "elapsed_seconds": 12,
+                "observation_lost": true
+            }
+        }))
+        .expect("lost status");
+        let lost_alert = caption(&lost, None, None).expect("observation-lost caption");
+        assert!(!lost_alert.can_disconnect);
+
+        let bare = Status {
+            connected: true,
+            ..Default::default()
+        };
+        let bare_alert = caption(&bare, None, None).expect("connected-without-info caption");
+        assert!(!bare_alert.can_disconnect);
     }
 }

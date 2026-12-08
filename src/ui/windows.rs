@@ -79,10 +79,10 @@ pub(super) fn run(config: WindowConfig, factory: AppFactory) -> Result<()> {
     Ok(())
 }
 
-/// 被控角标：托盘图标右上角那个红三角跟着应用报上来的被控状态走。
-fn sync_tray(tray: Option<&super::tray::Tray>, controlled: bool) {
+/// 被控角标与断开入口：托盘图标右上角那个红三角和「断开当前被控」菜单项跟着应用状态走。
+fn sync_tray(tray: Option<&super::tray::Tray>, controlled: bool, can_disconnect: bool) {
     if let Some(tray) = tray {
-        tray.set_controlled(controlled);
+        tray.set_controlled(controlled, can_disconnect);
     }
 }
 
@@ -213,7 +213,11 @@ impl Hidden {
             return HiddenPass::Wait(self.next_pass);
         }
         if retry_tray(&mut self.tray, self.wants_tray, &mut self.next_tray_attempt) {
-            sync_tray(self.tray.as_ref(), self.app.0.controlled());
+            sync_tray(
+                self.tray.as_ref(),
+                self.app.0.controlled(),
+                self.app.0.can_disconnect_controlled(),
+            );
             // 托盘来了，就不用再拿窗口当退路。
             self.tray_deadline = None;
         }
@@ -242,7 +246,11 @@ impl Hidden {
             super::controls::show_notices(ui.ctx());
         });
         // 窗口不呈现，托盘角标只能在这一趟 UI 里跟上。
-        sync_tray(self.tray.as_ref(), self.app.0.controlled());
+        sync_tray(
+            self.tray.as_ref(),
+            self.app.0.controlled(),
+            self.app.0.can_disconnect_controlled(),
+        );
         // Platform output (cursor, IME, clipboard, links) only follows user
         // input, which a window-less pass never has.
         let (drawing, _platform, mut viewports) = split_output(output);
@@ -453,7 +461,11 @@ impl Runner {
             tray = tray.is_some(),
             "以不显示主窗口的方式启动（--background）"
         );
-        sync_tray(tray.as_ref(), app.0.controlled());
+        sync_tray(
+            tray.as_ref(),
+            app.0.controlled(),
+            app.0.can_disconnect_controlled(),
+        );
         // 通知区域这会儿不在，多半是面板还没起来：等它一会儿，而不是立刻把窗口
         // 摆出来。真没有通知区域的桌面（没有状态栏）才走建窗口那条路——界面藏在
         // 一个够不着的地方，进程又占着实例锁，那样才更糟。
@@ -647,7 +659,11 @@ impl Runner {
             }
         }
         // 恢复出来的窗口可能正被别人看/控着，角标要当场对上，别等下一次渲染。
-        sync_tray(tray.as_ref(), app.0.controlled());
+        sync_tray(
+            tray.as_ref(),
+            app.0.controlled(),
+            app.0.can_disconnect_controlled(),
+        );
         let refresh = window
             .current_monitor()
             .and_then(|monitor| monitor.refresh_rate_millihertz())
@@ -721,7 +737,11 @@ impl DesktopWindow {
         if self.tray.is_none() {
             match super::tray::Tray::new() {
                 Ok(tray) => {
-                    sync_tray(Some(&tray), self.app.0.controlled());
+                    sync_tray(
+                        Some(&tray),
+                        self.app.0.controlled(),
+                        self.app.0.can_disconnect_controlled(),
+                    );
                     self.tray = Some(tray);
                 }
                 Err(error) => tracing::warn!(%error, "could not create tray icon"),
@@ -801,9 +821,10 @@ impl DesktopWindow {
         // 标题栏提示与托盘角标共用这一次判定。
         let alert = self.app.0.title_bar_alert();
         let controlled = alert.is_some();
+        let can_disconnect = alert.as_ref().is_some_and(|alert| alert.can_disconnect);
         retry_tray(&mut self.tray, self.wants_tray, &mut self.next_tray_attempt);
         // 收进托盘后窗口不再呈现，但这一趟 UI 照跑，角标跟着走。
-        sync_tray(self.tray.as_ref(), controlled);
+        sync_tray(self.tray.as_ref(), controlled, can_disconnect);
         let output = self.context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             super::chrome::resize_regions(ui, &self.window, |response, direction| {
@@ -823,14 +844,19 @@ impl DesktopWindow {
                     super::chrome::title_bar_height(),
                     controlled,
                     |ui| {
-                        if super::chrome::window_title_bar_alert(
+                        let action = super::chrome::window_title_bar_alert(
                             ui,
                             &self.window,
                             &self.window.title(),
                             Some(&mut self.window_move),
                             true,
                             alert.as_ref(),
-                        ) {
+                        );
+                        if action.disconnect {
+                            self.app.0.disconnect_controlled();
+                            ui.ctx().request_repaint();
+                        }
+                        if action.close {
                             self.exiting = false;
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -1188,6 +1214,15 @@ impl ApplicationHandler<Event> for Windows {
                     if let Err(error) = self.main.create(event_loop) {
                         self.main.fail(event_loop, error);
                     }
+                }
+            }
+            Event::Request(Request::DisconnectControlled) => {
+                if let Some(state) = &mut self.main.state {
+                    state.app.0.disconnect_controlled();
+                    state.schedule(Instant::now());
+                } else if let Some(hidden) = &mut self.main.hidden {
+                    hidden.app.0.disconnect_controlled();
+                    hidden.next_pass = Instant::now();
                 }
             }
             #[cfg(target_os = "linux")]

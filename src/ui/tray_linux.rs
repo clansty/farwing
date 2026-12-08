@@ -14,10 +14,12 @@ pub(super) struct Tray {
     handle: ksni::blocking::Handle<Item>,
     /// 图标合成要解码整张 PNG，所以只有状态翻转时才重建。
     controlled: AtomicBool,
+    can_disconnect: AtomicBool,
 }
 
 struct Item {
     icon: Vec<ksni::Icon>,
+    can_disconnect: bool,
 }
 
 fn send(request: super::window_manager::Request) {
@@ -43,6 +45,13 @@ impl ksni::Tray for Item {
             StandardItem {
                 label: "打开 OpenUUYC".into(),
                 activate: Box::new(|_| send(super::window_manager::Request::ShowMain)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "断开当前被控".into(),
+                visible: self.can_disconnect,
+                activate: Box::new(|_| send(super::window_manager::Request::DisconnectControlled)),
                 ..Default::default()
             }
             .into(),
@@ -76,26 +85,41 @@ impl Tray {
     pub fn new() -> Result<Self> {
         let handle = Item {
             icon: vec![icon(false)],
+            can_disconnect: false,
         }
         .spawn()
         .context("桌面没有可用的托盘（StatusNotifierItem）")?;
         Ok(Self {
             handle,
             controlled: AtomicBool::new(false),
+            can_disconnect: AtomicBool::new(false),
         })
     }
 
-    /// 被控角标：这台机器正被别人控制时，托盘图标右上角多一个红三角。
-    pub(super) fn set_controlled(&self, controlled: bool) {
-        if self.controlled.load(Ordering::Relaxed) == controlled {
+    /// 被控角标与断开入口：这台机器正被别人控制时，托盘图标右上角多一个红三角，
+    /// 右键菜单同步提供「断开当前被控」。
+    pub(super) fn set_controlled(&self, controlled: bool, can_disconnect: bool) {
+        let icon_changed = self.controlled.load(Ordering::Relaxed) != controlled;
+        let menu_changed = self.can_disconnect.load(Ordering::Relaxed) != can_disconnect;
+        if !icon_changed && !menu_changed {
             return;
         }
-        let icon = icon(controlled);
+        let next_icon = icon_changed.then(|| icon(controlled));
         // 跟上 Windows 侧同一个原则：只有托盘真的换上了才记状态，没换上就留着重试。
-        if self.handle.update(|item| item.icon = vec![icon]).is_some() {
+        if self
+            .handle
+            .update(|item| {
+                if let Some(icon) = next_icon {
+                    item.icon = vec![icon];
+                }
+                item.can_disconnect = can_disconnect;
+            })
+            .is_some()
+        {
             self.controlled.store(controlled, Ordering::Relaxed);
+            self.can_disconnect.store(can_disconnect, Ordering::Relaxed);
         } else {
-            tracing::debug!(controlled, "托盘已关闭，角标留到下次再换");
+            tracing::debug!(controlled, can_disconnect, "托盘已关闭，状态留到下次再换");
         }
     }
 }

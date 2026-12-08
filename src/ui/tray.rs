@@ -16,6 +16,7 @@ const CALLBACK: u32 = WM_APP + 43;
 /// 托盘只有一个实例，而窗口过程是自由回调、拿不到 [`Tray`]，所以"是否被控"
 /// 与角标图标都放在模块级。HICON 是裸指针，按句柄值存以绕开 `Sync` 约束。
 static CONTROLLED: AtomicBool = AtomicBool::new(false);
+static CAN_DISCONNECT: AtomicBool = AtomicBool::new(false);
 static BADGE: Mutex<Option<isize>> = Mutex::new(None);
 pub(super) struct Tray {
     window: HWND,
@@ -114,8 +115,10 @@ impl Tray {
             Ok(tray)
         }
     }
-    /// 被控角标：这台机器正被别人控制时，托盘图标右上角多一个红三角。
-    pub(super) fn set_controlled(&self, controlled: bool) {
+    /// 被控角标与断开入口：这台机器正被别人控制时，托盘图标右上角多一个红三角，
+    /// 右键菜单同步提供「断开当前被控」。
+    pub(super) fn set_controlled(&self, controlled: bool, can_disconnect: bool) {
+        CAN_DISCONNECT.store(can_disconnect, Ordering::Relaxed);
         if CONTROLLED.load(Ordering::Relaxed) == controlled {
             return;
         }
@@ -143,6 +146,7 @@ impl Tray {
 }
 impl Drop for Tray {
     fn drop(&mut self) {
+        CAN_DISCONNECT.store(false, Ordering::Relaxed);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &data(self.window));
             let cached = BADGE
@@ -174,6 +178,9 @@ unsafe extern "system" fn procedure(
             WM_RBUTTONUP | WM_CONTEXTMENU => unsafe {
                 if let Ok(menu) = CreatePopupMenu() {
                     let _ = AppendMenuW(menu, MF_STRING, 1, w!("打开 OpenUUYC"));
+                    if CAN_DISCONNECT.load(Ordering::Relaxed) {
+                        let _ = AppendMenuW(menu, MF_STRING, 3, w!("断开当前被控"));
+                    }
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(menu, MF_STRING, 2, w!("退出"));
                     let mut point = POINT::default();
@@ -194,6 +201,7 @@ unsafe extern "system" fn procedure(
                     let request = match selected {
                         1 => Some(super::window_manager::Request::ShowMain),
                         2 => Some(super::window_manager::Request::Exit),
+                        3 => Some(super::window_manager::Request::DisconnectControlled),
                         _ => None,
                     };
                     if let Some(request) = request {
