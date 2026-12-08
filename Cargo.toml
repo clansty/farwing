@@ -43,6 +43,9 @@ assets = [
     ["packaging/linux/openuuyc.desktop", "usr/share/applications/", "644"],
     ["packaging/linux/70-openuuyc-uinput.rules", "usr/lib/udev/rules.d/", "644"],
     ["packaging/linux/openuuyc.service", "usr/lib/systemd/user/", "644"],
+    # 登录界面被控：系统用户与登录界面自启动条目；服务单元由 systemd-units 安装到 system 目录。
+    ["packaging/linux/openuuyc-sysusers.conf", "usr/lib/sysusers.d/", "644"],
+    ["packaging/linux/openuuyc-greeter.desktop", "usr/share/gdm/greeter/autostart/", "644"],
     ["assets/icon-256.png", "usr/share/icons/hicolor/256x256/apps/openuuyc.png", "644"],
     ["README.md", "usr/share/doc/openuuyc/", "644"],
     ["THIRD_PARTY_NOTICES", "usr/share/doc/openuuyc/", "644"],
@@ -55,7 +58,10 @@ assets = [
 # 升级后保持 enable。只认名叫 openuuyc-vkms 的单元，同目录那个用户单元
 # openuuyc.service 不受影响。
 maintainer-scripts = "packaging/linux"
-systemd-units = { unit-name = "openuuyc-vkms", enable = false, start = false }
+systemd-units = [
+    { unit-name = "openuuyc-vkms", enable = false, start = false },
+    { unit-name = "openuuyc-host", enable = false, start = false },
+]
 
 [dependencies]
 anyhow = "1.0"

@@ -10,6 +10,8 @@ use anyhow::{Context, Result, bail};
 use keyring::{Entry, Error as KeyringError};
 mod generation;
 mod secret;
+#[cfg(target_os = "linux")]
+pub(crate) mod unattended;
 pub(crate) use secret::SecretEntry;
 
 pub(crate) fn enroll_resident() -> Result<()> {

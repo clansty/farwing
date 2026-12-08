@@ -36,6 +36,9 @@ pub(crate) fn reserve_presence(device: &str) -> anyhow::Result<Option<PresenceRe
     Ok((unsafe { GetLastError() } != ERROR_ALREADY_EXISTS).then_some(handle))
 }
 
+/// Windows 下的被控设置直接通过 Request::Settings 同步给常驻服务，此处无需额外处理。
+pub(crate) fn settings_saved() {}
+
 /// Whether an install, update or uninstall is replacing the service now.
 pub(crate) fn maintaining() -> bool {
     super::components::maintaining()

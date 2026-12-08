@@ -30,6 +30,7 @@ pub(crate) mod suspend;
 pub(crate) mod system_power;
 pub(crate) mod terminal;
 pub(crate) mod transfer;
+pub(crate) mod unattended;
 pub(crate) mod vaapi;
 mod video_layer;
 pub(crate) mod virtual_audio;

@@ -134,6 +134,72 @@ pub fn purge_machine_data() -> anyhow::Result<()> {
     crate::platform::windows::components::application::purge_machine_data()
 }
 
+/// Linux 登录界面被控服务的各内部/管理角色。
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnattendedRole {
+    /// 系统服务主进程（`openuuyc-host.service`）。
+    Run,
+    /// 服务拉起的登录界面被控子进程。
+    Host,
+    /// 通过 pkexec 安装并启用服务。
+    Install,
+    /// 通过 pkexec 停用并卸载服务。
+    Uninstall,
+    /// GDM 登录界面向服务申请 X11 授权。
+    GreeterGrant,
+    /// 属主查看服务状态。
+    Status,
+    /// 属主启用或停用登录界面被控。
+    Configure(bool),
+}
+
+#[cfg(target_os = "linux")]
+impl UnattendedRole {
+    /// 服务与其被控子进程必须在日志初始化选目录前先声明拥有保管库。
+    pub fn begin(self) {
+        if matches!(self, Self::Run | Self::Host) {
+            crate::platform::host_service::resident::become_owner();
+        }
+    }
+
+    /// 仅服务主进程与被控子进程写入服务目录日志；其余命令行角色直接输出到 stderr。
+    pub fn logs(self) -> bool {
+        matches!(self, Self::Run | Self::Host)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn unattended(role: UnattendedRole) -> anyhow::Result<()> {
+    use crate::platform::linux::unattended;
+    match role {
+        UnattendedRole::Run => unattended::service::run(),
+        UnattendedRole::Host => unattended::host::run(),
+        UnattendedRole::Install => unattended::install::install(),
+        UnattendedRole::Uninstall => unattended::install::uninstall(),
+        UnattendedRole::GreeterGrant => unattended::greeter::run(),
+        UnattendedRole::Status => {
+            let status = unattended::client::status()?;
+            println!(
+                "登录界面被控：{}\n账号副本：{}\n登录界面：{}\n正在被控：{}\n控制中心占用在线：{}",
+                if status.login_screen { "开" } else { "关" },
+                if status.synced { "有" } else { "无" },
+                if status.greeter {
+                    "已授权"
+                } else if status.wayland_greeter {
+                    unattended::WAYLAND_GREETER
+                } else {
+                    "未显示"
+                },
+                if status.hosting { "是" } else { "否" },
+                if status.held { "是" } else { "否" },
+            );
+            Ok(())
+        }
+        UnattendedRole::Configure(enabled) => unattended::client::configure(enabled),
+    }
+}
+
 /// Internal crash-recovery role of the same executable.
 pub fn display_recovery(token: &str) -> anyhow::Result<()> {
     crate::features::host::displays::recovery::watch(token)

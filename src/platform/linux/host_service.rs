@@ -16,7 +16,12 @@
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 
-const NO_SERVICE: &str = "Linux 尚未提供后台被控服务";
+const NO_SERVICE: &str = "Linux 的后台服务只接管登录界面";
+
+/// 将保存的被控设置同步给登录界面服务，保证登录界面上的控制策略与桌面端一致。
+pub(crate) fn settings_saved() {
+    super::unattended::client::settings_saved();
+}
 
 /// Whether an install, update or uninstall is replacing the service now.
 pub(crate) fn maintaining() -> bool {
@@ -26,16 +31,19 @@ pub(crate) fn maintaining() -> bool {
 pub(crate) mod vault {
     use super::*;
 
-    /// Credentials stay in the user's Secret Service keyring.
+    /// 只有登录界面被控服务使用独立保管库，桌面端凭据保留在用户钥匙环内。
     pub(crate) fn applies() -> Result<bool> {
-        Ok(false)
+        Ok(super::resident::is_owner())
     }
     pub(crate) fn root() -> Result<PathBuf> {
-        bail!(NO_SERVICE)
+        anyhow::ensure!(super::resident::is_owner(), NO_SERVICE);
+        Ok(PathBuf::from(super::super::unattended::STATE_DIR))
     }
     pub(crate) fn owner() -> Result<Option<String>> {
         Ok(None)
     }
+    /// 仅保持与 Windows 同构，Linux 服务按系统用户区分而不查询 SID。
+    #[allow(dead_code)]
     pub(crate) fn sid(_pid: u32) -> Result<String> {
         bail!(NO_SERVICE)
     }
@@ -46,11 +54,59 @@ pub(crate) mod vault {
             Sha256::digest(format!("{service}\0{account}"))
         )
     }
-    pub(crate) fn read(_key: &str) -> Result<Option<Vec<u8>>> {
-        bail!(NO_SERVICE)
+    fn path(key: &str) -> Result<PathBuf> {
+        anyhow::ensure!(
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+                && !key.starts_with('.'),
+            "保管库记录名无效"
+        );
+        Ok(root()?.join("secrets").join(key))
     }
-    pub(crate) fn write(_key: &str, _value: Option<&[u8]>) -> Result<()> {
-        bail!(NO_SERVICE)
+    pub(crate) fn read(key: &str) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(path(key)?) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("无法读取登录界面被控服务的保管库"),
+        }
+    }
+    /// 通过私密临时文件原子写入，避免读取端看到半截记录。
+    pub(crate) fn write(key: &str, value: Option<&[u8]>) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let path = path(key)?;
+        let Some(value) = value else {
+            return match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(error).context("无法删除登录界面被控服务保管库里的记录")
+                }
+                _ => Ok(()),
+            };
+        };
+        let directory = path.parent().context("保管库路径无效")?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)
+            .context("无法创建登录界面被控服务的保管库")?;
+        let temporary = directory.join(format!(".{key}.{}", std::process::id()));
+        let result = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(value)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result.context("无法写入登录界面被控服务的保管库")
     }
 }
 
@@ -58,11 +114,17 @@ pub(crate) mod resident {
     use super::*;
     pub(crate) use crate::session::resident::{Reply, Request, Snapshot};
 
-    /// This process is never the service's resident account owner.
+    static OWNER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// 当前进程是否为登录界面被控服务或其被控子进程（托管账号副本）。
     pub(crate) fn is_owner() -> bool {
-        false
+        OWNER.load(std::sync::atomic::Ordering::Acquire)
     }
-    /// The desktop client always owns the account itself.
+    /// 服务子角色在日志初始化选目录前先调用，确保日志和认证读保管库而非用户目录。
+    pub(crate) fn become_owner() {
+        OWNER.store(true, std::sync::atomic::Ordering::Release);
+    }
+    /// 桌面端仍直接托管自身会话，服务只接管登录界面，由 `reserve_presence` 协调交接。
     pub(crate) fn managed() -> bool {
         false
     }
@@ -561,13 +623,33 @@ pub(crate) mod startup {
     }
 }
 
-/// Holds the per-user lock that lets only one process keep a device's
-/// presence room; two owners would keep kicking each other off the server.
-pub(crate) struct PresenceReservation(#[allow(dead_code)] std::fs::File);
+/// 既持同用户进程间存在锁，又在安装登录界面服务时让服务暂时让出在线。
+pub(crate) struct PresenceReservation {
+    _lock: std::fs::File,
+    _service: Option<super::unattended::client::Hold>,
+}
 
-/// Reserve the device's presence room, or `None` while another process of
-/// this user holds it.
+/// 占用当前设备的在线房间；若有同用户实例或服务尚未交出在线则返回 `None`。
 pub(crate) fn reserve_presence(device: &str) -> Result<Option<PresenceReservation>> {
+    let Some(lock) = presence_lock(device)? else {
+        return Ok(None);
+    };
+    if resident::is_owner() {
+        return Ok(Some(PresenceReservation {
+            _lock: lock,
+            _service: None,
+        }));
+    }
+    match super::unattended::client::hold_step() {
+        super::unattended::client::Step::Pending => Ok(None),
+        super::unattended::client::Step::Ready(service) => Ok(Some(PresenceReservation {
+            _lock: lock,
+            _service: service,
+        })),
+    }
+}
+
+fn presence_lock(device: &str) -> Result<Option<std::fs::File>> {
     anyhow::ensure!(
         !device.is_empty()
             && device
@@ -589,7 +671,7 @@ pub(crate) fn reserve_presence(device: &str) -> Result<Option<PresenceReservatio
         .open(&path)
         .with_context(|| format!("无法打开在线状态锁 {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(PresenceReservation(file))),
+        Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }

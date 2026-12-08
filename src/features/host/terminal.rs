@@ -1221,10 +1221,15 @@ pub(crate) fn end_all() {
 /// 无人值守模式下 shell 来自 SYSTEM 服务而不是当前用户，设置页跑在用户
 /// 会话里，必须得到和那条连接一样的答案，才不会摆出一个必然被拒的开关。
 pub(crate) fn unavailable() -> Option<&'static str> {
-    crate::platform::terminal::unavailable().or_else(|| {
-        crate::platform::host_service::resident::managed()
-            .then_some("无人值守模式以 SYSTEM 身份运行，不提供终端")
-    })
+    crate::platform::terminal::unavailable()
+        .or_else(|| {
+            crate::platform::host_service::resident::managed()
+                .then_some("无人值守模式以 SYSTEM 身份运行，不提供终端")
+        })
+        // 登录界面服务以专用系统用户运行，不会把系统用户的 shell 暴露给控制端。
+        .or_else(|| {
+            crate::platform::host_service::resident::is_owner().then_some("后台服务不提供终端")
+        })
 }
 
 /// Why the local user cannot open a shell from this machine's sessions page
