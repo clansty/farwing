@@ -1646,12 +1646,17 @@ impl DeviceCenterApp {
             self.open_file_transfer(id.clone());
         }
         if terminal_disconnect {
-            crate::features::terminal::service::stop(&controller_id, &id);
+            if let Some(done) = crate::features::terminal::service::stop(&controller_id, &id) {
+                let _ = self
+                    .worker
+                    .commands
+                    .send(super::GuiCommand::TerminalStopped { done });
+            }
             self.center_ui.terminal_popup_target = None;
             self.center_ui.terminal_last_touch = None;
             self.center_ui.terminal_auto_target = None;
         } else if terminal_retry {
-            crate::features::terminal::service::stop(&controller_id, &id);
+            let _ = crate::features::terminal::service::stop(&controller_id, &id);
             self.center_ui.terminal_popup_target = None;
             self.center_ui.terminal_last_touch = None;
             self.start_terminal_service(device.clone());

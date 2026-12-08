@@ -62,6 +62,10 @@ pub(super) enum GuiCommand {
         generation: u64,
         device: DeviceInfo,
     },
+    /// 主动断开终端后等待后端释放房间并静默刷新设备状态。
+    TerminalStopped {
+        done: tokio_util::sync::CancellationToken,
+    },
     /// 主界面内嵌的纯应用窗口模式连接。
     AppWindows {
         generation: u64,

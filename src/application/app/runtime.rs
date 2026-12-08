@@ -26,6 +26,7 @@ impl GuiWorker {
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (focus, foreground) = watch::channel(false);
         let (event_sender, events) = std::sync::mpsc::channel();
+        let self_commands = commands.clone();
         let thread = std::thread::spawn(move || {
             let runtime = match tokio::runtime::Runtime::new() {
                 Ok(runtime) => runtime,
@@ -35,7 +36,12 @@ impl GuiWorker {
                     return;
                 }
             };
-            runtime.block_on(gui_worker_loop(command_receiver, event_sender, foreground));
+            runtime.block_on(gui_worker_loop(
+                command_receiver,
+                self_commands,
+                event_sender,
+                foreground,
+            ));
         });
         Self {
             commands,
@@ -108,6 +114,7 @@ async fn cancel_startup_media(task: &mut Option<StartupMedia>) {
 
 pub(super) async fn gui_worker_loop(
     mut commands: mpsc::UnboundedReceiver<GuiCommand>,
+    self_commands: mpsc::UnboundedSender<GuiCommand>,
     events: Sender<GuiEvent>,
     mut foreground: watch::Receiver<bool>,
 ) {
@@ -373,6 +380,18 @@ pub(super) async fn gui_worker_loop(
                         crate::features::terminal::relay::ensure(Arc::clone(client));
                         crate::features::terminal::service::start(Arc::clone(client), device);
                     }
+                }
+                GuiCommand::TerminalStopped { done } => {
+                    let refresh_commands = self_commands.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            done.cancelled(),
+                        )
+                        .await;
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let _ = refresh_commands.send(GuiCommand::Refresh);
+                    });
                 }
                 GuiCommand::AppWindows {
                     generation,

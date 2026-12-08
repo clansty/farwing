@@ -280,10 +280,11 @@ pub(crate) fn touch(controller: &str, target: &str) {
     }
 }
 
-pub(crate) fn stop(controller: &str, target: &str) {
-    if let Some(service) = lock(services()).remove(&key(controller, target)) {
+pub(crate) fn stop(controller: &str, target: &str) -> Option<CancellationToken> {
+    lock(services()).remove(&key(controller, target)).map(|service| {
         service.stop.cancel();
-    }
+        service.done.clone()
+    })
 }
 
 pub(crate) async fn shutdown_all() {
@@ -327,8 +328,21 @@ async fn run(
             command = commands.recv() => {
                 let Some(command) = command else { break Ok(()); };
                 last_used = Instant::now();
-                match handle_command(command, &mut connection, &mut attachments, &command_sender, &state).await {
-                    Ok(()) => {}
+                match handle_command(
+                    command,
+                    &mut connection,
+                    &mut attachments,
+                    &command_sender,
+                    &state,
+                    &stop,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if stop.is_cancelled() {
+                            break Ok(());
+                        }
+                    }
                     Err(error) => break Err(error),
                 }
             }
@@ -368,10 +382,17 @@ async fn run(
                 if attachments.is_empty() && last_used.elapsed() >= IDLE_TIMEOUT {
                     break Ok(());
                 }
-                if let Ok(sessions) = request_list(&mut connection, &mut attachments).await {
-                    let mut snapshot = lock(&state);
-                    snapshot.listed = true;
-                    snapshot.sessions = sessions;
+                match request_list(&mut connection, &mut attachments, &stop).await {
+                    Ok(sessions) => {
+                        let mut snapshot = lock(&state);
+                        snapshot.listed = true;
+                        snapshot.sessions = sessions;
+                    }
+                    Err(_) if stop.is_cancelled() => break Ok(()),
+                    Err(_) => {}
+                }
+                if stop.is_cancelled() {
+                    break Ok(());
                 }
             }
         }
@@ -380,7 +401,12 @@ async fn run(
         attachment.input.abort();
         let _ = attachment.output.send(ServiceOutput::Exit);
     }
-    let closed = connection.close().await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), connection.close())
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("closing terminal connection timed out");
+            Ok(())
+        });
     result.and(closed)
 }
 
@@ -390,11 +416,12 @@ async fn handle_command(
     attachments: &mut HashMap<u32, Attachment>,
     command_sender: &mpsc::UnboundedSender<Command>,
     state: &Arc<Mutex<Snapshot>>,
+    stop: &CancellationToken,
 ) -> Result<()> {
     match command {
         Command::Touch => {}
         Command::List { reply } => {
-            let result = request_list(connection, attachments).await;
+            let result = request_list(connection, attachments, stop).await;
             if let Ok(sessions) = &result {
                 let mut snapshot = lock(state);
                 snapshot.listed = true;
@@ -418,6 +445,7 @@ async fn handle_command(
                 name.as_deref(),
                 cols,
                 rows,
+                stop,
             )
             .await;
             match result {
@@ -477,17 +505,55 @@ async fn handle_command(
     Ok(())
 }
 
+async fn send_cancellable(
+    connection: &Connection,
+    kind: FrameType,
+    session: u32,
+    payload: &[u8],
+    stop: &CancellationToken,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => bail!("终端连接已断开"),
+        result = connection.send(kind, session, payload) => result,
+    }
+}
+
+async fn recv_cancellable<F>(
+    fut: F,
+    deadline: tokio::time::Instant,
+    stop: &CancellationToken,
+    timeout_msg: &'static str,
+) -> Result<Frame>
+where
+    F: std::future::Future<Output = Option<Frame>>,
+{
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => bail!("终端连接已断开"),
+        result = tokio::time::timeout_at(deadline, fut) => {
+            result
+                .context(timeout_msg)?
+                .context("对端关闭了终端连接")
+        }
+    }
+}
+
 async fn request_list(
     connection: &mut Connection,
     attachments: &mut HashMap<u32, Attachment>,
+    stop: &CancellationToken,
 ) -> Result<Vec<SessionInfo>> {
-    connection.send(FrameType::ListSessionsReq, 0, &[]).await?;
+    send_cancellable(connection, FrameType::ListSessionsReq, 0, &[], stop).await?;
     let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
     loop {
-        let frame = tokio::time::timeout_at(deadline, connection.next_frame())
-            .await
-            .context("等待终端会话列表超时")?
-            .context("对端关闭了终端连接")?;
+        let frame = recv_cancellable(
+            connection.next_frame(),
+            deadline,
+            stop,
+            "等待终端会话列表超时",
+        )
+        .await?;
         match frame.kind {
             FrameType::ListSessionsResp => {
                 return serde_json::from_slice(&frame.payload).context("终端会话列表不是 JSON");
@@ -513,6 +579,7 @@ async fn request_open(
     name: Option<&str>,
     cols: u16,
     rows: u16,
+    stop: &CancellationToken,
 ) -> Result<(u32, String, String)> {
     let requested = session.unwrap_or(0);
     let payload = serde_json::to_vec(&json!({
@@ -520,15 +587,16 @@ async fn request_open(
         "cols": cols,
         "rows": rows,
     }))?;
-    connection
-        .send(FrameType::Open, requested, &payload)
-        .await?;
+    send_cancellable(connection, FrameType::Open, requested, &payload, stop).await?;
     let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
     loop {
-        let frame = tokio::time::timeout_at(deadline, connection.next_frame())
-            .await
-            .context("等待终端打开响应超时")?
-            .context("对端关闭了终端连接")?;
+        let frame = recv_cancellable(
+            connection.next_frame(),
+            deadline,
+            stop,
+            "等待终端打开响应超时",
+        )
+        .await?;
         match frame.kind {
             FrameType::OpenResp => {
                 let value: serde_json::Value =
@@ -610,4 +678,25 @@ fn extract_error_message(payload: &[u8]) -> String {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| String::from_utf8_lossy(payload).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recv_cancellable_stops_immediately_on_cancel() {
+        let (_tx, mut rx) = mpsc::unbounded_channel::<Frame>();
+        let stop = CancellationToken::new();
+        let stopper = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stopper.cancel();
+        });
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        let result = recv_cancellable(rx.recv(), deadline, &stop, "超时").await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }
