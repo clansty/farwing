@@ -442,7 +442,7 @@ impl Runner {
             .context("desktop factory already consumed")?;
         let mut app = AppSession(factory(&context, None));
         app.0.on_focus_changed(false);
-        let wants_tray = self.root && app.0.uses_tray();
+        let wants_tray = self.root && app.0.uses_tray() && self.config.tray_on_start;
         let mut tray = None;
         let mut next_tray_attempt = Instant::now();
         retry_tray(&mut tray, wants_tray, &mut next_tray_attempt);
@@ -625,6 +625,7 @@ impl Runner {
             }
         };
         let uses_tray = self.root && app.0.uses_tray();
+        let wants_tray = uses_tray && (self.config.tray_on_start || restore.is_some());
         // 再点一次图标要能找到这个窗口（Windows 按 HWND 找进程）。
         if uses_tray && tray.is_none() {
             crate::application::app::instance::register_window(&window)?;
@@ -633,7 +634,7 @@ impl Runner {
         // 但托盘可能只是还没起来，所以交给 retry_tray 接着试：它起来了，关闭
         // 就又是收进托盘。托盘建不出来不该拦着窗口本身。
         let mut next_tray_attempt = Instant::now() + TRAY_RETRY;
-        if uses_tray && tray.is_none() {
+        if wants_tray && tray.is_none() {
             match super::tray::Tray::new() {
                 Ok(new) => tray = Some(new),
                 Err(error) => tracing::warn!(
@@ -659,7 +660,7 @@ impl Runner {
             close_requested: false,
             hide_requested: false,
             tray,
-            wants_tray: uses_tray,
+            wants_tray,
             next_tray_attempt,
             exiting: false,
             // 重建出来的窗口总是要显示的。
@@ -707,6 +708,24 @@ impl Runner {
 }
 
 impl DesktopWindow {
+    /// 后台服务以 `tray_on_start = false` 启动时推迟了托盘创建；
+    /// 用户显式打开或激活主窗口后恢复正常的托盘生命周期。
+    fn ensure_tray(&mut self) {
+        if !self.app.0.uses_tray() {
+            return;
+        }
+        self.wants_tray = true;
+        if self.tray.is_none() {
+            match super::tray::Tray::new() {
+                Ok(tray) => {
+                    sync_tray(Some(&tray), self.app.0.controlled());
+                    self.tray = Some(tray);
+                }
+                Err(error) => tracing::warn!(%error, "could not create tray icon"),
+            }
+        }
+    }
+
     /// 显示并尽量把窗口叫到前台。Windows 交给 winit；Linux 的托盘点击没有启动器
     /// 令牌，而 winit 的 `focus_window` 在 Wayland 上是空操作，所以自己走
     /// xdg_activation / `_NET_ACTIVE_WINDOW`。
@@ -1215,18 +1234,22 @@ impl ApplicationHandler<Event> for Windows {
             }
             Event::Request(Request::ShowMain) => {
                 if let Some(state) = &mut self.main.state {
+                    state.ensure_tray();
                     state.show_and_focus();
-                } else if self.main.hidden.is_some()
-                    && let Err(error) = self.main.create(event_loop)
-                {
-                    self.main.fail(event_loop, error);
+                } else if self.main.hidden.is_some() {
+                    self.main.config.tray_on_start = true;
+                    if let Err(error) = self.main.create(event_loop) {
+                        self.main.fail(event_loop, error);
+                    }
                 }
             }
             #[cfg(target_os = "linux")]
             Event::Request(Request::ActivateMain(token)) => {
                 if let Some(state) = &mut self.main.state {
+                    state.ensure_tray();
                     state.activate(&token);
                 } else if self.main.hidden.is_some() {
+                    self.main.config.tray_on_start = true;
                     // Destroyed in the tray (Wayland): the rebuilt window takes
                     // the launcher's token at creation, as a first start does.
                     use winit::platform::wayland::ActiveEventLoopExtWayland;
