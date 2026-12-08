@@ -213,7 +213,12 @@ impl Local {
             .enable_all()
             .thread_name("clipboard-send")
             .build()?;
-        clipboard.platform(platform.account_code().unwrap_or(0));
+        // Recognizing an identity does not enable unverified native clipboard
+        // or file conversions. Linux keeps the previous generic path for now.
+        clipboard.platform(match platform {
+            PeerPlatform::Linux => 0,
+            other => other.account_code().unwrap_or(0),
+        });
         let policy = Arc::new(Mutex::new(Policy::default()));
         let state = policy.clone();
         let (send, output) = mpsc::sync_channel(32);
