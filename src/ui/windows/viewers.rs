@@ -60,14 +60,22 @@ impl Viewers {
             .insert(format!("{key}:{}", uuid::Uuid::new_v4()), viewer);
     }
 
-    pub fn focus(&self, key: &str) {
-        if let Some(viewer) = self.entries.get(key).or_else(|| {
-            self.entries
-                .values()
-                .find(|viewer| viewer.runner.contains_connection(key))
-        }) {
+    pub fn focus(&mut self, key: &str) {
+        if let Some(viewer) = self.entries.get_mut(key) {
             viewer.runner.focus();
+            return;
         }
+        for viewer in self.entries.values_mut() {
+            if viewer.runner.focus_connection(key) {
+                break;
+            }
+        }
+    }
+
+    pub fn focus_target(&mut self, account: &str, device: &str) -> bool {
+        self.entries
+            .values_mut()
+            .any(|viewer| !viewer.runner.closed() && viewer.runner.focus_target(account, device))
     }
 
     pub fn owns(&self, id: WindowId) -> bool {

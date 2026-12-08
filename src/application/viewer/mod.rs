@@ -36,6 +36,24 @@ mod touch;
 mod window_mode;
 pub(crate) use window_mode::ViewerWindowMode;
 
+#[derive(Clone)]
+pub(crate) struct ViewerIdentity {
+    pub account: String,
+    pub target:
+        tokio::sync::watch::Receiver<Option<crate::session::controller::windows::ViewerTarget>>,
+}
+
+impl ViewerIdentity {
+    pub(crate) fn matches(&self, account: &str, device: &str) -> bool {
+        self.account == account
+            && self
+                .target
+                .borrow()
+                .as_ref()
+                .is_some_and(|target| target.device_id == device)
+    }
+}
+
 #[cfg(windows)]
 mod windows_cursor;
 
@@ -178,6 +196,7 @@ pub(crate) fn run_connecting_viewer_window(
             connection_key: format!("standalone:{alias}"),
             connection_tabs: ConnectionTabs::default(),
             window_mode: ViewerWindowMode::Separate,
+            identity: None,
             initial_window_size: None,
             cancel: tokio_util::sync::CancellationToken::new(),
             alias,

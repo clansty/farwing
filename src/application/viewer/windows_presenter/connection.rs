@@ -41,6 +41,7 @@ pub(in crate::application::viewer) fn run(session: NativeViewerSession) -> Resul
             connection_key: format!("standalone:{alias}"),
             connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs::default(),
             window_mode: crate::application::viewer::ViewerWindowMode::Separate,
+            identity: None,
             initial_window_size: None,
             cancel: CancellationToken::new(),
             alias,
@@ -57,6 +58,7 @@ pub(crate) struct ConnectingWindowsRunConfig {
     pub connection_key: String,
     pub connection_tabs: crate::application::viewer::connection_tabs::ConnectionTabs,
     pub window_mode: crate::application::viewer::ViewerWindowMode,
+    pub identity: Option<crate::application::viewer::ViewerIdentity>,
     pub initial_window_size: Option<(u32, u32)>,
     pub cancel: CancellationToken,
     pub alias: String,
@@ -116,6 +118,7 @@ pub(in crate::application::viewer) fn run_player(
 
 struct ViewerConnectionInput {
     alias: String,
+    identity: Option<crate::application::viewer::ViewerIdentity>,
     progress: Option<std_mpsc::Receiver<ConnectionProgress>>,
     retry: Option<crate::application::viewer::RetrySender>,
     session: std_mpsc::Receiver<ViewerWindowEvent>,
@@ -422,6 +425,7 @@ impl ConnectingWindowsRunner {
             primary_key.clone(),
             ViewerConnectionInput {
                 alias: config.alias.clone(),
+                identity: config.identity,
                 progress: Some(config.progress),
                 retry: config.retry,
                 session: config.session,
@@ -494,11 +498,40 @@ impl ConnectingWindowsRunner {
     }
     pub(crate) fn focus(&self) {
         if let Some(window) = &self.window {
+            window.set_minimized(false);
             window.set_visible(true);
             window.focus_window();
+            window.request_redraw();
         } else if let Some(screens) = &self.screens {
             screens.focus();
         }
+    }
+    pub(crate) fn focus_connection(&mut self, key: &str) -> bool {
+        if !self.contains_connection(key) {
+            return false;
+        }
+        if self.connection_tabs.active_key().as_deref() != Some(key) {
+            self.connection_tabs.request_select(key);
+        }
+        self.next_repaint = Some(Instant::now());
+        self.focus();
+        true
+    }
+    pub(crate) fn focus_target(&mut self, account: &str, device: &str) -> bool {
+        let Some(key) = self
+            .connections
+            .iter()
+            .find(|(_, input)| {
+                input
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.matches(account, device))
+            })
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        self.focus_connection(&key)
     }
     pub(crate) fn attach_connection(
         &mut self,
@@ -513,6 +546,7 @@ impl ConnectingWindowsRunner {
         let alias = config.alias.clone();
         let mut input = ViewerConnectionInput {
             alias,
+            identity: config.identity,
             progress: Some(config.progress),
             retry: config.retry,
             session: config.session,
@@ -883,6 +917,7 @@ impl ConnectingWindowsRunner {
                                     connection_tabs: Default::default(),
                                     window_mode:
                                         crate::application::viewer::ViewerWindowMode::Separate,
+                                    identity: input.identity,
                                     initial_window_size: None,
                                     cancel: input.cancel,
                                     alias,

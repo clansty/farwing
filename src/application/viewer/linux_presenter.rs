@@ -55,6 +55,7 @@ pub(crate) struct ConnectingWindowsRunConfig {
     pub connection_key: String,
     pub connection_tabs: ConnectionTabs,
     pub window_mode: ViewerWindowMode,
+    pub identity: Option<crate::application::viewer::ViewerIdentity>,
     pub initial_window_size: Option<(u32, u32)>,
     pub cancel: CancellationToken,
     pub alias: String,
@@ -79,6 +80,7 @@ pub(super) fn run(session: NativeViewerSession) -> Result<()> {
             connection_key: format!("standalone:{alias}"),
             connection_tabs: ConnectionTabs::default(),
             window_mode: ViewerWindowMode::Separate,
+            identity: None,
             initial_window_size: None,
             cancel: CancellationToken::new(),
             alias,
@@ -127,6 +129,7 @@ fn ui_frame_interval(window: &Window) -> Duration {
 
 struct ViewerConnectionInput {
     alias: String,
+    identity: Option<crate::application::viewer::ViewerIdentity>,
     progress: Option<std_mpsc::Receiver<ConnectionProgress>>,
     retry: Option<super::RetrySender>,
     session: std_mpsc::Receiver<ViewerWindowEvent>,
@@ -233,6 +236,7 @@ impl ConnectingWindowsRunner {
             primary_key.clone(),
             ViewerConnectionInput {
                 alias: config.alias.clone(),
+                identity: config.identity,
                 progress: Some(config.progress),
                 retry: config.retry,
                 session: config.session,
@@ -317,6 +321,7 @@ impl ConnectingWindowsRunner {
         let alias = config.alias.clone();
         let mut input = ViewerConnectionInput {
             alias,
+            identity: config.identity,
             progress: Some(config.progress),
             retry: config.retry,
             session: config.session,
@@ -384,6 +389,35 @@ impl ConnectingWindowsRunner {
             window.set_visible(true);
             window.focus_window();
         }
+    }
+
+    pub(crate) fn focus_connection(&mut self, key: &str) -> bool {
+        if !self.contains_connection(key) {
+            return false;
+        }
+        if self.connection_tabs.active_key().as_deref() != Some(key) {
+            self.connection_tabs.request_select(key);
+        }
+        self.schedule(Instant::now());
+        self.focus();
+        true
+    }
+
+    pub(crate) fn focus_target(&mut self, account: &str, device: &str) -> bool {
+        let Some(key) = self
+            .connections
+            .iter()
+            .find(|(_, input)| {
+                input
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.matches(account, device))
+            })
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        self.focus_connection(&key)
     }
 
     fn exit(&mut self, event_loop: &ActiveEventLoop) {
@@ -1159,6 +1193,7 @@ impl ConnectingWindowsRunner {
                             // 复用 remove_connection 的切页逻辑：先把当前连接挪出。
                             self.connections.insert(key.clone(), ViewerConnectionInput {
                                 alias: alias.clone(),
+                                identity: None,
                                 progress: None,
                                 retry: None,
                                 session: std_mpsc::channel().1,
@@ -1178,6 +1213,7 @@ impl ConnectingWindowsRunner {
                                     connection_key: key,
                                     connection_tabs: Default::default(),
                                     window_mode: ViewerWindowMode::Separate,
+                                    identity: input.identity,
                                     initial_window_size: None,
                                     cancel: input.cancel,
                                     alias,

@@ -1323,10 +1323,7 @@ impl DeviceCenterApp {
             return;
         };
         if let Some(session) = self.viewers.active.iter().find(|s| {
-            s.key == key
-                || device_id
-                    .as_ref()
-                    .is_some_and(|id| s.device_id.as_ref() == Some(id))
+            s.matches_key(&key) || device_id.as_ref().is_some_and(|id| s.matches_device(id))
         }) {
             if !session.closing {
                 session

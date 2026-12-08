@@ -1114,7 +1114,7 @@ impl Windows {
         self.windows.retain(|_, window| !window.closed);
         self.viewers.retire(event_loop);
     }
-    fn focus(&self, key: &str) {
+    fn focus(&mut self, key: &str) {
         if let Some(window) = self.windows.get(key).and_then(|r| r.state.as_ref()) {
             if window.show_after_present {
                 window.window.request_redraw();
@@ -1229,6 +1229,13 @@ impl ApplicationHandler<Event> for Windows {
                 self.main.finish_close(event_loop);
             }
             Event::Request(Request::Focus(key)) => self.focus(&key),
+            Event::Request(Request::FocusViewer {
+                account,
+                device,
+                reply,
+            }) => {
+                let _ = reply.send(self.viewers.focus_target(&account, &device));
+            }
             Event::Request(Request::SyncAtlas {
                 key,
                 client,

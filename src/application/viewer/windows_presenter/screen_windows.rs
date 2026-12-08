@@ -272,8 +272,10 @@ impl ScreenWindows {
     }
     pub fn focus(&self) {
         if let Some(slot) = self.windows.values().next() {
+            slot.window.set_minimized(false);
             slot.window.set_visible(true);
             slot.window.focus_window();
+            slot.window.request_redraw();
         }
     }
     pub fn new(
