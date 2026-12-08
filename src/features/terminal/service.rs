@@ -161,9 +161,14 @@ fn key(controller: &str, target: &str) -> String {
 }
 
 pub(crate) fn snapshot(controller: &str, target: &str) -> Option<Snapshot> {
-    lock(services())
-        .get(&key(controller, target))
-        .map(|service| lock(&service.state).clone())
+    lock(services()).get(&key(controller, target)).and_then(|service| {
+        let state = lock(&service.state).clone();
+        if service.done.is_cancelled() && state.phase != Phase::Failed {
+            None
+        } else {
+            Some(state)
+        }
+    })
 }
 
 pub(crate) fn start(client: Arc<AuthenticatedClient>, device: DeviceInfo) -> Handle {
@@ -199,6 +204,8 @@ pub(crate) fn start(client: Arc<AuthenticatedClient>, device: DeviceInfo) -> Han
         });
         let shared_state = Arc::clone(&state);
         let command_sender = commands.clone();
+        let service_key = key.clone();
+        let service_ref = Arc::clone(&service);
         tokio::spawn(async move {
             let _done = task_done.drop_guard();
             let result = run(
@@ -210,13 +217,32 @@ pub(crate) fn start(client: Arc<AuthenticatedClient>, device: DeviceInfo) -> Han
                 command_sender,
             )
             .await;
-            if let Err(error) = result
-                && !stop.is_cancelled()
-            {
-                tracing::warn!(error = %format!("{error:#}"), "remote terminal service stopped");
-                let mut snapshot = lock(&shared_state);
-                snapshot.phase = Phase::Failed;
-                snapshot.error = Some(format!("{error:#}"));
+            match result {
+                Ok(()) => {
+                    // 正常结束或空闲超时后从服务表移除，避免设备状态残留。
+                    let mut map = lock(self::services());
+                    if map
+                        .get(&service_key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &service_ref))
+                    {
+                        map.remove(&service_key);
+                    }
+                }
+                Err(_) if stop.is_cancelled() => {
+                    let mut map = lock(self::services());
+                    if map
+                        .get(&service_key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &service_ref))
+                    {
+                        map.remove(&service_key);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "remote terminal service stopped");
+                    let mut snapshot = lock(&shared_state);
+                    snapshot.phase = Phase::Failed;
+                    snapshot.error = Some(format!("{error:#}"));
+                }
             }
         });
         services.insert(key, service.clone());
@@ -314,7 +340,11 @@ async fn run(
                         // 会话；等它稳定后重新挂上去，两路就同时在了。
                         let mut reconnected = None;
                         for attempt in 1..=3 {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            }
                             match Connection::connect(&client, &device, options, &stop, None).await
                             {
                                 Ok(new) => {

@@ -63,11 +63,14 @@ fn resolve(
 ) -> DeviceStatus {
     let activity = controller
         .and_then(|id| crate::session::controller::gui_connection_activity(id, &device.device_id));
+    let terminal_state = controller
+        .and_then(|id| crate::features::terminal::service::snapshot(id, &device.device_id));
     // 终端、以及本机自己开着的其他连接都不占观看会话；不认它们的话，开着
     // 终端的设备会被当成「其他设备使用」。
     let terminal = controller.is_some_and(|id| {
         device.occupied_by(id)
-            || crate::features::terminal::service::snapshot(id, &device.device_id)
+            || terminal_state
+                .as_ref()
                 .is_some_and(|state| state.phase == crate::features::terminal::service::Phase::Ready)
     });
     let mapping = controller
@@ -101,6 +104,9 @@ fn resolve(
     {
         State::Connected
     } else if mapping.as_ref().is_some_and(|s| s.enabled && s.busy)
+        || terminal_state
+            .as_ref()
+            .is_some_and(|s| s.phase == crate::features::terminal::service::Phase::Connecting)
         || app_windows
             .as_ref()
             .is_some_and(|s| s.phase == crate::features::window_atlas::service::Phase::Connecting)

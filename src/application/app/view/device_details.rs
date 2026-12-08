@@ -439,6 +439,7 @@ impl DeviceCenterApp {
         let mut fuse_mount = false;
         let mut terminal_start = false;
         let mut terminal_retry = false;
+        let mut terminal_disconnect = false;
         let mut diagnostics = false;
         let controller_id = self
             .devices
@@ -839,6 +840,17 @@ impl DeviceCenterApp {
                     ),
                     vec2(button_w, theme::CONTROL_HEIGHT),
                 );
+                let popup_id = egui::Id::new(("terminal-popup", &id));
+                let popup_was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+                let state =
+                    crate::features::terminal::service::snapshot(&controller_id, &id);
+                let terminal_active = state.as_ref().is_some_and(|state| {
+                    matches!(
+                        state.phase,
+                        crate::features::terminal::service::Phase::Connecting
+                            | crate::features::terminal::service::Phase::Ready
+                    )
+                });
                 let mut terminal_ui =
                     ui.new_child(egui::UiBuilder::new().max_rect(terminal_rect));
                 let terminal_button = detail_button(
@@ -850,17 +862,18 @@ impl DeviceCenterApp {
                         && device.controllable
                         && device.controlled_support,
                     terminal_rect.size(),
-                    ButtonTone::Normal,
+                    if terminal_active {
+                        ButtonTone::Primary
+                    } else {
+                        ButtonTone::Normal
+                    },
                 );
-                if terminal_button.clicked() {
+                if terminal_button.clicked() && !popup_was_open && !terminal_active {
                     terminal_start = true;
                     self.center_ui.terminal_auto_target = None;
                     self.center_ui.terminal_popup_target = None;
                     self.center_ui.terminal_last_touch = None;
                 }
-                let popup_id = egui::Id::new(("terminal-popup", &id));
-                let state =
-                    crate::features::terminal::service::snapshot(&controller_id, &id);
                 let empty_ready = state.as_ref().is_some_and(|state| {
                     state.phase == crate::features::terminal::service::Phase::Ready
                         && state.listed
@@ -894,6 +907,10 @@ impl DeviceCenterApp {
                                     )
                                     .clicked()
                                     {
+                                        ui.close();
+                                    }
+                                    if state.is_some() && ui.button("断开连接").clicked() {
+                                        terminal_disconnect = true;
                                         ui.close();
                                     }
                                 },
@@ -1628,13 +1645,17 @@ impl DeviceCenterApp {
         if files {
             self.open_file_transfer(id.clone());
         }
-        if terminal_start {
-            self.start_terminal_service(device.clone());
-        }
-        if terminal_retry {
+        if terminal_disconnect {
             crate::features::terminal::service::stop(&controller_id, &id);
             self.center_ui.terminal_popup_target = None;
             self.center_ui.terminal_last_touch = None;
+            self.center_ui.terminal_auto_target = None;
+        } else if terminal_retry {
+            crate::features::terminal::service::stop(&controller_id, &id);
+            self.center_ui.terminal_popup_target = None;
+            self.center_ui.terminal_last_touch = None;
+            self.start_terminal_service(device.clone());
+        } else if terminal_start {
             self.start_terminal_service(device.clone());
         }
         #[cfg(target_os = "linux")]
