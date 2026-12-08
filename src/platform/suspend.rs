@@ -16,6 +16,18 @@ pub(crate) struct State {
 
 static VALUE: AtomicU64 = AtomicU64::new(0);
 static CHANGES: OnceLock<watch::Sender<State>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static ON_RESUME: std::sync::Mutex<Vec<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(Vec::new());
+
+/// 登记系统唤醒后的回调，并确保后台已订阅 logind 睡眠事件。
+#[cfg(target_os = "linux")]
+pub(crate) fn on_resume(callback: impl Fn() + Send + 'static) {
+    ON_RESUME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Box::new(callback));
+    let _ = subscribe();
+}
 
 pub(crate) fn state() -> State {
     let value = VALUE.load(Ordering::Acquire);
@@ -56,6 +68,12 @@ pub(super) fn transition(suspended: bool) {
             *published = now;
             true
         });
+    }
+    #[cfg(target_os = "linux")]
+    if !suspended {
+        for callback in ON_RESUME.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            callback();
+        }
     }
 }
 

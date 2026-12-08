@@ -38,6 +38,27 @@ pub fn terminal_controller(
     crate::features::terminal::cli::run(session, list, new, device, device_id, via_gui)
 }
 
+/// Linux 唤醒后退出主循环并重新 exec 启动控制中心，以重建不被睡眠拖慢的 GPU 设备。
+#[cfg(target_os = "linux")]
+pub fn relaunch_after_resume() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::process::CommandExt as _;
+    let Some(arguments) = crate::ui::relaunch::take() else {
+        return Ok(());
+    };
+    // 软件包原地升级后旧二进制路径会带 " (deleted)" 后缀，需去掉后缀以启动新版本。
+    let executable = std::env::current_exe().context("找不到当前程序")?;
+    let executable = executable
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+        .map_or(executable.clone(), std::path::PathBuf::from);
+    tracing::info!(?arguments, "唤醒后重新启动控制中心");
+    let error = std::process::Command::new(&executable)
+        .args(arguments)
+        .exec();
+    Err(error).with_context(|| format!("无法重新启动 {}", executable.display()))
+}
+
 /// Hand the GUI to the installed copy when one exists. Linux has no
 /// installed copy: the built binary is the application.
 pub fn route_installed_gui() -> anyhow::Result<bool> {

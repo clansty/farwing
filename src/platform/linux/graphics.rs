@@ -94,13 +94,26 @@ impl Graphics {
 /// 第一个窗口挑它：只有能向这个窗口呈现的适配器才作数。混合显卡机器上，X 屏幕
 /// 挂在其中一块 GPU 上，另一块 GPU 的 Vulkan 设备（或者没拿到窗口 display 的
 /// EGL 设备）照样能被枚举出来，却在那里绘制不了。
+static SHARED: std::sync::OnceLock<std::result::Result<Graphics, String>> =
+    std::sync::OnceLock::new();
+
 pub(crate) fn create_device(event_loop: &ActiveEventLoop, window: &Window) -> Result<Graphics> {
-    static SHARED: std::sync::OnceLock<std::result::Result<Graphics, String>> =
-        std::sync::OnceLock::new();
     SHARED
         .get_or_init(|| create_graphics(event_loop, window).map_err(|error| format!("{error:#}")))
         .clone()
         .map_err(anyhow::Error::msg)
+}
+
+/// 系统休眠恢复后当前进程的界面 GPU 设备是否会永久降速。
+///
+/// NVIDIA 驱动在睡眠恢复后，睡前建好设备的内存映射写入会变得极慢，而新进程正常；
+/// 所有窗口共享这一个设备且 egui 不缓存原始像素以重建纹理，因此需要原地重启控制中心。
+pub(crate) fn resume_invalidates_device() -> bool {
+    const NVIDIA: u32 = 0x10de;
+    SHARED
+        .get()
+        .and_then(|shared| shared.as_ref().ok())
+        .is_some_and(|graphics| graphics.adapter.get_info().vendor == NVIDIA)
 }
 
 fn create_graphics(event_loop: &ActiveEventLoop, window: &Window) -> Result<Graphics> {
