@@ -19,6 +19,8 @@ pub(super) struct AssistUi {
     pub message_until: Option<Instant>,
     pub error_dialog: Option<String>,
     pub last_list_error: Option<String>,
+    /// 本次协助记录刷新是否由用户主动触发；后台自动刷新失败仅记日志和内联提示，不弹窗。
+    pub user_refresh: bool,
     pub favorite_editor: Option<FavoriteEditor>,
     pub delete_prompt: Option<DeletePrompt>,
 }
@@ -93,8 +95,10 @@ impl AssistUi {
     }
 
     pub fn list_failure(&mut self, message: String) {
-        if self.last_list_error.as_ref() != Some(&message) {
+        if std::mem::take(&mut self.user_refresh) {
             self.error_dialog = Some(message.clone());
+        } else {
+            tracing::warn!(error = %message, "远程协助记录在后台刷新失败");
         }
         self.last_list_error = Some(message);
     }
@@ -141,12 +145,23 @@ pub(super) async fn execute(
 }
 
 impl DeviceCenterApp {
+    /// 由用户打开页面或手动点击刷新触发：失败时弹出错误对话框。
     pub(super) fn request_assist_refresh(&mut self) {
+        self.start_assist_refresh(true);
+    }
+
+    /// 后台自动刷新（启动、上线恢复、观看结束等）：失败时不弹窗打扰用户。
+    pub(super) fn request_assist_refresh_quietly(&mut self) {
+        self.start_assist_refresh(false);
+    }
+
+    fn start_assist_refresh(&mut self, user: bool) {
         if self.logout_pending || self.assist.loading {
             return;
         }
         if self.worker.commands.send(GuiCommand::RefreshAssist).is_ok() {
             self.assist.loading = true;
+            self.assist.user_refresh = user;
         }
     }
     pub(super) fn request_assist_connect(&mut self, value: String, code: String) {
