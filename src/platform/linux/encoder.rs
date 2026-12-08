@@ -156,6 +156,10 @@ pub(crate) struct Runtime;
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct SwitchCandidate(pub String);
+/// A valid explicit setting needs a larger native rate representation.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ReconfigureRequired(pub String);
 impl Runtime {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self)
@@ -320,7 +324,15 @@ impl Encoder {
             Self::Software(encoder) => encoder.maximum_size(),
         }
     }
-    pub(crate) fn configure_rate(&mut self, rate: Rate) -> Result<bool> {
+    pub(crate) fn configure_rate(
+        &mut self,
+        rate: Rate,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Acquire),
+            "编码已取消"
+        );
         match self {
             Self::Nvidia(encoder) => encoder.configure_rate(rate),
             Self::Libavcodec { encoder, .. } => encoder.configure_rate(rate),

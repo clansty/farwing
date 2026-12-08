@@ -18,6 +18,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod cadence;
 mod metrics;
 mod pipeline;
 
@@ -51,6 +52,9 @@ pub(super) fn capture_loop(
     // 第三维是这一轮是不是零拷贝：它换了编码器吃哪种帧，必须跟着重建。
     let mut current: Option<((u32, u32), ((u64, Backend, Format), Color), bool)> = None;
     let mut cached = None::<capture::Frame>;
+    let mut pending_new = false;
+    let mut pending_raw = None::<capture::RawCapture>;
+    let mut cadence = cadence::Cadence::default();
     let mut last_frame = None::<Instant>;
     let mut failed = std::collections::HashSet::new();
     let mut encode_errors = 0u32;
@@ -81,9 +85,6 @@ pub(super) fn capture_loop(
     // 共享纹理环在这台机器上建过一次没成就别再试：退回串行编码，
     // 而不是让采集每帧都重建一次失败。
     let mut pipeline_unavailable = false;
-    // 目标帧率低于刷新率时的下一个放行时刻，按周期累加而不是按上一帧加固定
-    // 时长，否则 144Hz 屏上的 60fps 会被卡成 48fps。
-    let mut next_frame_at = None::<Instant>;
 
     while !cancel.is_cancelled() && handle.requested() {
         let iteration_started = Instant::now();
@@ -176,6 +177,7 @@ pub(super) fn capture_loop(
         }
         wanted.maximum = candidate.maximum_for(wanted.requested_maximum);
         wanted.fps = wanted.fps.min(candidate.fps).min(screen.fps).max(1);
+        cadence.configure(wanted.fps);
         if let Some(active) = pipeline.as_mut() {
             let stats = active.stats();
             metrics.absorb(stats);
@@ -269,6 +271,9 @@ pub(super) fn capture_loop(
                 });
             }
             cached = None;
+            pending_new = false;
+            pending_raw = None;
+            cadence.reset();
             if !wanted.capturing {
                 runtime.end_gpu_work();
             }
@@ -382,8 +387,10 @@ pub(super) fn capture_loop(
             pipeline_key = None;
             // Only the capture source knows the latest desktop across encoding modes.
             cached = None;
+            pending_new = false;
+            pending_raw = None;
+            cadence.reset();
             last_frame = None;
-            next_frame_at = None;
             // 进出流水线都等于换了一个编码器会话：串行那个会话要么让位给流水线，
             // 要么切回来时它的参考帧已经被流水线送出的画面顶掉了，必须重建并从
             // 关键帧起播。
@@ -446,7 +453,17 @@ pub(super) fn capture_loop(
                 }
             }
         }
-        let wait_ms = ((1000.0 / f64::from(wanted.fps)).round() as u32).max(1);
+        let now = Instant::now();
+        let repeat_at = cached.as_ref().map(|_| {
+            if keyframe.load(Ordering::Acquire) {
+                now
+            } else {
+                last_frame.map_or(now, |at| {
+                    at + Duration::from_secs_f64(1.0 / f64::from(wanted.fps.min(30)))
+                })
+            }
+        });
+        let wait_ms = cadence.timeout(now, pending_new || pending_raw.is_some(), repeat_at);
         let capture_started = Instant::now();
         // AcquireNextFrame already blocks until the next desktop present (or
         // this timeout). Sleeping to a separate deadline first makes the loop
@@ -459,9 +476,8 @@ pub(super) fn capture_loop(
                 .expect("raw pipeline exists")
                 .next_raw(
                     stream,
-                    // 目标 60Hz 时 17ms 超时会让偶发的 present 抖动直接变成
-                    // 33ms 的空档；让 Acquire 多等一会，帧一到就返回。
-                    wait_ms.max(50),
+                    wait_ms,
+                    pending_raw.as_ref().map(|frame| frame.revision),
                     wanted.quality,
                     wanted.color.is_hdr(),
                     wanted.maximum,
@@ -474,8 +490,10 @@ pub(super) fn capture_loop(
             if capture_state.generation != generation_before {
                 generation = capture_state.generation;
                 cached = None;
+                pending_new = false;
+                pending_raw = None;
+                cadence.reset();
                 last_frame = None;
-                next_frame_at = None;
                 pipeline = None;
                 pipeline_key = None;
                 encoder = None;
@@ -495,12 +513,14 @@ pub(super) fn capture_loop(
                     if error.is::<crate::platform::windows::transfer::pipeline::Unavailable>() =>
                 {
                     tracing::warn!(%error, "capture sharing unavailable; retaining DXGI with serial encoding");
+                    pending_raw = None;
                     pipeline = None;
                     pipeline_key = None;
                     pipeline_unavailable = true;
                     cached = None;
+                    pending_new = false;
                     last_frame = None;
-                    next_frame_at = None;
+                    cadence.reset();
                     encoder = None;
                     current = None;
                     transfer = None;
@@ -509,26 +529,28 @@ pub(super) fn capture_loop(
                 }
                 Err(error) => return Err(error),
             };
-            let Some(raw) = raw else {
-                continue;
-            };
-            metrics.new_frames += u64::from(raw.is_new);
-            let size = pipeline_key.context("流水线缺少编码尺寸")?.0;
-            // 目标帧率低于刷新率时按截止时间丢帧，截止时间每次只推进一个周期：
-            // 144Hz 屏上 60fps 才会 2/3 帧交替取（60fps），而不是每帧都等到
-            // 下一个 ≥0.9 周期（48fps）。
-            if wanted.fps < screen.fps {
-                let period = Duration::from_secs_f64(1.0 / f64::from(wanted.fps));
-                if next_frame_at.is_some_and(|at| raw.captured < at) {
-                    continue;
-                }
-                // 落后超过一整个周期说明中间断过（卡顿/丢帧），重新对齐，
-                // 否则会把攒下的额度一次性放完。
-                next_frame_at = Some(match next_frame_at {
-                    Some(at) if at + period > raw.captured => at + period,
-                    _ => raw.captured + period,
+            if !capture_state.available {
+                pending_raw = None;
+                last_frame = None;
+                cadence.reset();
+                publication.send_if_modified(|state| {
+                    let changed = state.visible;
+                    state.visible = false;
+                    changed
                 });
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
             }
+            if let Some(raw) = raw {
+                metrics.new_frames += u64::from(raw.is_new);
+                metrics.coalesced_frames += u64::from(pending_raw.is_some());
+                pending_raw = Some(raw);
+            }
+            if pending_raw.is_none() || !cadence.take(Instant::now()) {
+                continue;
+            }
+            let raw = pending_raw.take().expect("pending raw frame");
+            let size = pipeline_key.context("流水线缺少编码尺寸")?.0;
             let peak = transport.media_rate().min(bounds.maximum);
             let codec_minimum = crate::features::host::parameters::MIN_ENCODER_RATE;
             if peak < codec_minimum {
@@ -547,7 +569,7 @@ pub(super) fn capture_loop(
                 quality: wanted.quality,
                 quality_target,
             };
-            let captured_at = raw.captured;
+            let delivered_at = Instant::now();
             let submit_started = Instant::now();
             let accepted = pipeline
                 .as_mut()
@@ -558,7 +580,7 @@ pub(super) fn capture_loop(
             match accepted {
                 Ok(true) => {
                     metrics.bitrate = media_rate;
-                    last_frame = Some(captured_at);
+                    last_frame = Some(delivered_at);
                     handle.source(
                         &screen,
                         desktop.as_ref().map_or("DXGI", |d| d.backend_name()),
@@ -640,9 +662,11 @@ pub(super) fn capture_loop(
             pipeline = None;
             pipeline_key = None;
             cached = None;
+            pending_new = false;
+            pending_raw = None;
+            cadence.reset();
             current = None;
             last_frame = None;
-            next_frame_at = None;
             transfer = None;
             need_keyframe(&keyframe, "capture_source_changed");
         }
@@ -665,10 +689,16 @@ pub(super) fn capture_loop(
             // Capture recovery or source refresh changed the effective format.
             // Rebuild preprocessing/encoder before admitting this frame.
             cached = None;
+            pending_new = false;
+            pending_raw = None;
+            cadence.reset();
             continue;
         }
         if !capture_state.available {
             cached = None;
+            pending_new = false;
+            pending_raw = None;
+            cadence.reset();
             publication.send_if_modified(|state| {
                 if state.visible {
                     state.visible = false;
@@ -680,46 +710,53 @@ pub(super) fn capture_loop(
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
-        let frame = match captured {
-            Some(frame) => {
-                metrics.new_frames += u64::from(frame.is_new);
-                // 门户那种从合成器池子里借来的显存帧不能留「上一帧」：池子本来就
-                // 浅，攥着不放合成器就没得写，它报 `Out of buffers` 之后整条流会
-                // 重来、一路退到共享内存。wlr 的显存缓冲是我们自己分配的，留一份
-                // 不影响合成器，静态屏上还得靠它发保活帧，所以照旧缓存。
-                if frame.cacheable() {
-                    cached = Some(frame.clone());
-                }
-                frame
+        let mut uncacheable = None::<capture::Frame>;
+        if let Some(frame) = captured {
+            metrics.new_frames += u64::from(frame.is_new);
+            // 门户那种从合成器池子里借来的显存帧不能留「上一帧」：池子本来就
+            // 浅，攥着不放合成器就没得写，它报 `Out of buffers` 之后整条流会
+            // 重来、一路退到共享内存。wlr 的显存缓冲是我们自己分配的，留一份
+            // 不影响合成器，静态屏上还得靠它发保活帧，所以照旧缓存。
+            if frame.cacheable() {
+                metrics.coalesced_frames += u64::from(pending_new);
+                cached = Some(frame);
+                pending_new = true;
+            } else {
+                cached = None;
+                pending_new = false;
+                uncacheable = Some(frame);
             }
-            None => {
-                metrics.empty_captures += 1;
-                let Some(mut frame) = cached.clone() else {
-                    continue;
-                };
-                if last_frame.is_some_and(|at| {
-                    at.elapsed() < Duration::from_secs_f64(1.0 / f64::from(wanted.fps.min(30)))
-                }) {
-                    continue;
-                }
-                frame.captured = Instant::now();
-                frame.is_new = false;
-                frame
-            }
-        };
-        // AcquireNextFrame 按桌面刷新率交付，目标帧率更低时在这里按时间戳丢弃，
-        // 不能靠抓帧前 sleep 来限速，否则会稳定错过 vblank。截止时间按周期累加，
-        // 144Hz 屏上 60fps 才不会掉到 48fps。
-        if wanted.fps < screen.fps {
-            let period = Duration::from_secs_f64(1.0 / f64::from(wanted.fps));
-            if next_frame_at.is_some_and(|at| frame.captured < at) {
+        } else {
+            metrics.empty_captures += 1;
+        }
+        let delivered_at = Instant::now();
+        let frame = if let Some(frame) = uncacheable {
+            if !cadence.take(delivered_at) {
                 continue;
             }
-            next_frame_at = Some(match next_frame_at {
-                Some(at) if at + period > frame.captured => at + period,
-                _ => frame.captured + period,
-            });
-        }
+            frame
+        } else {
+            let Some(mut frame) = cached.clone() else {
+                continue;
+            };
+            if !pending_new
+                && !keyframe.load(Ordering::Acquire)
+                && last_frame.is_some_and(|at| {
+                    at.elapsed() < Duration::from_secs_f64(1.0 / f64::from(wanted.fps.min(30)))
+                })
+            {
+                continue;
+            }
+            if !cadence.take(delivered_at) {
+                continue;
+            }
+            if !pending_new {
+                frame.captured = delivered_at;
+                frame.is_new = false;
+                metrics.repeated_inputs += 1;
+            }
+            frame
+        };
         let peak = transport.media_rate().min(bounds.maximum);
         // A zero/tiny allocation is a transport pause, not an encoder failure.
         // Do not fabricate bandwidth by clamping it back to a quality floor.
@@ -867,6 +904,9 @@ pub(super) fn capture_loop(
                     failed.insert(candidate_id);
                     encoder = None;
                     cached = None;
+                    pending_new = false;
+                    pending_raw = None;
+                    cadence.reset();
                     current = None;
                     continue;
                 }
@@ -905,17 +945,21 @@ pub(super) fn capture_loop(
             metrics.transfer_busy += 1;
             continue;
         }
+        pending_new = false;
         let encoded = (|| -> Result<_> {
             // Delivery failures share the source-loss/candidate-recovery exits.
             let delivery = prepared?;
             let rate_started = Instant::now();
-            let reconfigured = active_encoder.configure_rate(crate::features::host::format::Rate {
-                target: media_rate,
-                peak,
-                fps: wanted.fps,
-                quality: wanted.quality,
-                quality_target,
-            });
+            let reconfigured = active_encoder.configure_rate(
+                crate::features::host::format::Rate {
+                    target: media_rate,
+                    peak,
+                    fps: wanted.fps,
+                    quality: wanted.quality,
+                    quality_target,
+                },
+                &encode_cancel,
+            );
             metrics.rate.record(rate_started.elapsed());
             if reconfigured? {
                 need_keyframe(&keyframe, "rate_reconfigured");
@@ -932,6 +976,7 @@ pub(super) fn capture_loop(
                     encode_started,
                     frame.is_new,
                     frame.hdr_metadata,
+                    force,
                 ),
             );
             while frame_metadata.len() > 2048 {
@@ -984,6 +1029,14 @@ pub(super) fn capture_loop(
                 encoded
             }
             Err(error) => {
+                if error.is::<encoder::ReconfigureRequired>() {
+                    tracing::info!(%error, "encoder settings require a new rate representation");
+                    encoder = None;
+                    current = None;
+                    frame_metadata.clear();
+                    need_keyframe(&keyframe, "reconfigure_required");
+                    continue;
+                }
                 if capture::device_lost(&source_device) {
                     tracing::warn!(%error,"capture graphics device was removed; recreating selected source");
                     encoder = None;
@@ -991,11 +1044,13 @@ pub(super) fn capture_loop(
                     pipeline_key = None;
                     current = None;
                     cached = None;
+                    pending_new = false;
+                    pending_raw = None;
+                    cadence.reset();
                     desktop = None;
                     transfer = None;
                     encoding_device = None;
                     last_frame = None;
-                    next_frame_at = None;
                     publication.send_if_modified(|state| {
                         if state.visible {
                             state.visible = false;
@@ -1023,36 +1078,18 @@ pub(super) fn capture_loop(
                     pipeline_key = None;
                     current = None;
                     cached = None;
+                    pending_new = false;
+                    pending_raw = None;
+                    cadence.reset();
                     last_frame = None;
                 }
                 continue;
             }
         };
-        metrics.encoded_frames += encoded.len() as u64;
-        metrics.bitrate = media_rate;
-        for frame in &encoded {
-            metrics.encoded_bytes += frame.data.len() as u64;
-            if frame.keyframe {
-                metrics.keyframes += 1;
-                metrics.keyframe_bytes += frame.data.len() as u64;
-                // 没被要求却出了关键帧，只可能来自编码器自己的场景切换判定。
-                if force {
-                    metrics.forced_keyframes += 1;
-                } else {
-                    metrics.scene_keyframes += 1;
-                }
-                tracing::debug!(
-                    bytes = frame.data.len(),
-                    forced = force,
-                    bitrate_bps = media_rate,
-                    "host keyframe encoded"
-                );
-            }
-        }
         if force && !encoded.iter().any(|frame| frame.keyframe) {
             need_keyframe(&keyframe, "force_retry");
         }
-        last_frame = Some(frame.captured);
+        last_frame = Some(delivered_at);
         if !encoded.is_empty() {
             let diagnostics = super::super::ActiveEncoding {
                 preferred_gpu: negotiated.preference().0,
@@ -1094,10 +1131,22 @@ pub(super) fn capture_loop(
                 }
             });
         }
+        metrics.bitrate = media_rate;
         for mut frame in encoded {
-            if let Some((captured, input_started, is_new, metadata)) =
-                frame_metadata.remove(&frame.timestamp_100ns)
-            {
+            let input = frame_metadata.remove(&frame.timestamp_100ns);
+            let requested_keyframe = input.as_ref().map(|(_, _, _, _, force)| *force);
+            metrics.record_encoded(frame.data.len(), frame.keyframe, requested_keyframe);
+            if frame.keyframe {
+                tracing::debug!(
+                    bytes = frame.data.len(),
+                    forced = requested_keyframe == Some(true),
+                    request_known = requested_keyframe.is_some(),
+                    target_bps = media_rate,
+                    backend = ?candidate.capability.backend,
+                    "host keyframe encoded"
+                );
+            }
+            if let Some((captured, input_started, is_new, metadata, _)) = input {
                 frame.is_new = is_new;
                 frame.color.hdr_metadata = if frame.color.transfer == 16 {
                     metadata
