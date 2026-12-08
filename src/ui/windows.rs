@@ -1,11 +1,12 @@
 use super::gfx::{RendererOutput, Retained, UiPresenter, can_hide, create_device, split_output};
 use super::window_manager::{self, Event, Repaint, Request};
 use super::{AppFactory, AppSession, WindowConfig};
-use crate::application::viewer::presenter::ConnectingWindowsRunner;
+mod viewers;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use viewers::Viewers;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -51,7 +52,7 @@ pub(super) fn run(config: WindowConfig, factory: AppFactory) -> Result<()> {
             closed: false,
         },
         windows: HashMap::new(),
-        viewers: HashMap::new(),
+        viewers: Viewers::default(),
         atlas: Default::default(),
     };
     window_manager::install(Some(event_loop.create_proxy()));
@@ -1102,58 +1103,16 @@ fn create_window(
     Ok(window)
 }
 
-struct ManagedViewer {
-    runner: ConnectingWindowsRunner,
-    mode: crate::application::viewer::ViewerWindowMode,
-    done: Option<tokio::sync::oneshot::Sender<Result<()>>>,
-}
-impl ManagedViewer {
-    fn finish(&mut self, event_loop: &ActiveEventLoop) {
-        self.runner.exiting(event_loop);
-        if let Some(done) = self.done.take() {
-            let _ = done.send(
-                self.runner
-                    .error()
-                    .map_or(Ok(()), |error| Err(anyhow!(error))),
-            );
-        }
-    }
-}
 struct Windows {
     windows: HashMap<String, Runner>,
-    viewers: HashMap<String, ManagedViewer>,
+    viewers: Viewers,
     atlas: crate::application::viewer::atlas_window::AtlasManager,
     main: Runner,
 }
 impl Windows {
-    fn adopt_detached_viewers(&mut self) -> bool {
-        let mut detached = Vec::new();
-        for viewer in self.viewers.values_mut() {
-            detached.extend(viewer.runner.take_detached_viewers());
-        }
-        let adopted = !detached.is_empty();
-        for runner in detached {
-            self.viewers.insert(
-                format!("detached:{}", uuid::Uuid::new_v4()),
-                ManagedViewer {
-                    runner,
-                    mode: crate::application::viewer::ViewerWindowMode::Separate,
-                    done: None,
-                },
-            );
-        }
-        adopted
-    }
     fn retire(&mut self, event_loop: &ActiveEventLoop) {
         self.windows.retain(|_, window| !window.closed);
-        self.viewers.retain(|_, viewer| {
-            if viewer.runner.closed() {
-                viewer.finish(event_loop);
-                false
-            } else {
-                true
-            }
-        });
+        self.viewers.retire(event_loop);
     }
     fn focus(&self, key: &str) {
         if let Some(window) = self.windows.get(key).and_then(|r| r.state.as_ref()) {
@@ -1165,13 +1124,7 @@ impl Windows {
             window.window.set_visible(true);
             window.window.focus_window();
         }
-        if let Some(viewer) = self.viewers.get(key).or_else(|| {
-            self.viewers
-                .values()
-                .find(|viewer| viewer.runner.contains_connection(key))
-        }) {
-            viewer.runner.focus();
-        }
+        self.viewers.focus(key);
     }
 }
 impl ApplicationHandler<Event> for Windows {
@@ -1192,21 +1145,17 @@ impl ApplicationHandler<Event> for Windows {
             .find(|w| w.state.as_ref().is_some_and(|s| s.window.id() == id))
         {
             window.window_event(event_loop, id, event);
-        } else if let Some(viewer) = self.viewers.values_mut().find(|v| v.runner.owns(id)) {
-            viewer.runner.window_event(event_loop, id, event);
+        } else if self.viewers.owns(id) {
+            self.viewers.window_event(event_loop, id, event);
         } else if self.atlas.window_event(event_loop, id, &event) {
             return;
         }
-        self.adopt_detached_viewers();
+        self.viewers.adopt_detached();
         self.retire(event_loop);
     }
     #[cfg(target_os = "linux")]
     fn device_event(&mut self, event_loop: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
-        // 原始运动事件没有 WindowId，只能派给有焦点的那个观看窗口；广播出去会
-        // 让多个远端的指针一起动。
-        if let Some(viewer) = self.viewers.values_mut().find(|v| v.runner.has_focus()) {
-            viewer.runner.device_event(event_loop, device, event);
-        }
+        self.viewers.device_event(event_loop, device, event);
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         match event {
@@ -1224,12 +1173,8 @@ impl ApplicationHandler<Event> for Windows {
                         .is_some_and(|s| s.window.id() == event.window)
                 }) {
                     window.user_event(event_loop, Event::Repaint(event));
-                } else if let Some(viewer) = self
-                    .viewers
-                    .values_mut()
-                    .find(|v| v.runner.owns(event.window))
-                {
-                    viewer.runner.user_event(event_loop, Event::Repaint(event));
+                } else {
+                    self.viewers.repaint(event_loop, event);
                 }
             }
             Event::Request(Request::ShowMain) => {
@@ -1323,39 +1268,11 @@ impl ApplicationHandler<Event> for Windows {
                 }
             }
             Event::Request(Request::Viewer { key, config, done }) => {
-                if done.is_closed() {
-                    return;
-                }
-                let mode = config.window_mode;
-                if let Some(existing) = self.viewers.values_mut().find(|viewer| {
-                    viewer.runner.accepts_shared_connection() && mode.can_share_with(viewer.mode)
-                }) {
-                    match existing.runner.attach_connection(config, done) {
-                        Ok(()) => existing.runner.focus(),
-                        Err(error) => tracing::warn!(%error, "could not attach viewer tab"),
-                    }
-                    return;
-                }
-                let mut viewer = ManagedViewer {
-                    runner: ConnectingWindowsRunner::new(
-                        config,
-                        true,
-                        self.main.proxy.clone(),
-                        true,
-                        Some(done),
-                    ),
-                    mode,
-                    done: None,
-                };
-                viewer.runner.resumed(event_loop);
-                // A connection can leave a shared workspace for an audio window.
-                // The old workspace still owns other connections, even when this
-                // was the key with which that workspace originally opened.
                 self.viewers
-                    .insert(format!("{key}:{}", uuid::Uuid::new_v4()), viewer);
+                    .open(event_loop, self.main.proxy.clone(), key, config, done);
             }
         }
-        self.adopt_detached_viewers();
+        self.viewers.adopt_detached();
         self.retire(event_loop);
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1371,17 +1288,13 @@ impl ApplicationHandler<Event> for Windows {
                 wake = Some(wake.map_or(at, |old| old.min(at)));
             }
         }
-        for viewer in self.viewers.values_mut() {
-            event_loop.set_control_flow(ControlFlow::Wait);
-            viewer.runner.about_to_wait(event_loop);
-            if let ControlFlow::WaitUntil(at) = event_loop.control_flow() {
-                wake = Some(wake.map_or(at, |old| old.min(at)));
-            }
+        if let Some(at) = self.viewers.about_to_wait(event_loop) {
+            wake = Some(wake.map_or(at, |old| old.min(at)));
         }
         if let Some(atlas_wake) = self.atlas.about_to_wait() {
             wake = Some(wake.map_or(atlas_wake, |old| old.min(atlas_wake)));
         }
-        if self.adopt_detached_viewers() {
+        if self.viewers.adopt_detached() {
             wake = Some(Instant::now());
         }
         self.retire(event_loop);
@@ -1390,10 +1303,7 @@ impl ApplicationHandler<Event> for Windows {
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         window_manager::install(None);
         self.atlas.clear();
-        for viewer in self.viewers.values_mut() {
-            viewer.finish(event_loop);
-        }
-        self.viewers.clear();
+        self.viewers.exiting(event_loop);
         self.windows.clear();
         self.main.exiting(event_loop);
     }
