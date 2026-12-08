@@ -145,6 +145,7 @@ struct Ownership {
     audio_quality: crate::media::audio::encoder::Quality,
     audio_inventory: super::audio::Inventory,
     media: u64,
+    terminal_gen: u64,
     stream_generations: std::collections::BTreeMap<usize, u64>,
     allowed: bool,
     policies: super::policy::DevicePolicies,
@@ -215,6 +216,7 @@ impl Default for Handle {
                 audio_quality: Default::default(),
                 audio_inventory: Default::default(),
                 media: 0,
+                terminal_gen: 0,
                 stream_generations: Default::default(),
                 allowed: false,
                 policies: Default::default(),
@@ -266,10 +268,20 @@ fn disconnect_session(state: &mut Ownership, expected: &str, managed: bool) -> b
         state.remote_action = Some(RemoteAction::Disconnect(expected.to_owned()));
     } else {
         state.media = state.media.wrapping_add(1);
+        state.terminal_gen = state.terminal_gen.wrapping_add(1);
         finish_session(state);
         state.status.message = "等待连接".into();
     }
     true
+}
+
+fn primary_active(state: &Ownership) -> bool {
+    state.status.session_active
+        && state
+            .status
+            .connection
+            .as_ref()
+            .is_some_and(|connection| !connection.terminal)
 }
 fn clear_session(state: &mut Ownership) {
     state.connected_since = None;
@@ -677,6 +689,9 @@ impl Handle {
         // Turning the terminal off ends the shells it granted, connected or
         // not; the live terminal connection closes on its next pump tick.
         if !allowed {
+            let mut state = lock(&self.ownership);
+            state.terminal_gen = state.terminal_gen.wrapping_add(1);
+            drop(state);
             super::terminal::end_login(&self.account);
         }
         Ok(())
@@ -1201,7 +1216,7 @@ impl Handle {
             handle: self.clone(),
             permission: request.generation,
             admitted: false,
-            media: None,
+            slot: None,
             track: 0,
             stream_generation: None,
             stop: None,
@@ -1216,13 +1231,19 @@ impl Handle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseSlot {
+    Primary(u64),
+    Terminal(u64),
+}
+
 #[derive(Clone)]
 pub(crate) struct Lease {
     handle: Handle,
     permission: u64,
     /// 这条许可已经按设备策略判定过：总开关关着也照常放行。
     admitted: bool,
-    media: Option<u64>,
+    slot: Option<LeaseSlot>,
     track: usize,
     stream_generation: Option<u64>,
     stop: Option<tokio_util::sync::CancellationToken>,
@@ -1244,8 +1265,14 @@ impl Drop for SessionLease {
     }
 }
 impl Lease {
+    fn is_terminal(&self) -> bool {
+        matches!(self.slot, Some(LeaseSlot::Terminal(_)))
+    }
     pub(crate) fn controller(&self, device_id: &str, client_id: &str, terminal: bool) {
         self.modify(|state| {
+            if self.is_terminal() && primary_active(state) {
+                return;
+            }
             let session_id = state
                 .status
                 .connection
@@ -1279,6 +1306,9 @@ impl Lease {
         self.requested() && !self.is_assistance()
     }
     pub(crate) fn set_update_notice(&self, notice: Arc<super::peer::UpdateNotice>) {
+        if self.is_terminal() {
+            return;
+        }
         let mut state = lock(&self.handle.ownership);
         if self.current(&state) {
             state.update_notice = Some(notice);
@@ -1356,7 +1386,11 @@ impl Lease {
         state.active
             && (state.allowed || self.admitted)
             && self.permission == state.permission
-            && self.media.is_none_or(|m| m == state.media)
+            && match self.slot {
+                None => true,
+                Some(LeaseSlot::Primary(m)) => m == state.media,
+                Some(LeaseSlot::Terminal(t)) => t == state.terminal_gen,
+            }
             && self
                 .stream_generation
                 .is_none_or(|g| state.stream_generations.get(&self.track) == Some(&g))
@@ -1405,7 +1439,37 @@ impl Lease {
             handle: self.handle.clone(),
             permission: self.permission,
             admitted: self.admitted,
-            media: Some(state.media),
+            slot: Some(LeaseSlot::Primary(state.media)),
+            track: 0,
+            stream_generation: None,
+            stop: None,
+            assistance: self.assistance.clone(),
+            power_epoch: Some(power.epoch()),
+        }))
+    }
+    pub(crate) fn terminal_lease(&self) -> anyhow::Result<SessionLease> {
+        let power = crate::platform::suspend::Bound::new()?;
+        let mut state = lock(&self.handle.ownership);
+        anyhow::ensure!(self.current(&state), "本次被控许可已失效");
+        anyhow::ensure!(!state.updating, "被控端正在更新，请稍后重新连接");
+        anyhow::ensure!(!state.power_executing, "被控端正在执行电源操作");
+        state.terminal_gen = state.terminal_gen.wrapping_add(1);
+        if !primary_active(&state) {
+            finish_session(&mut state);
+            state.status.session_active = true;
+            state.status.connection = Some(ConnectionInfo {
+                session_id: uuid::Uuid::new_v4().simple().to_string(),
+                terminal: true,
+                ..Default::default()
+            });
+            state.status.assistance = false;
+            state.status.error = None;
+        }
+        Ok(SessionLease(Self {
+            handle: self.handle.clone(),
+            permission: self.permission,
+            admitted: self.admitted,
+            slot: Some(LeaseSlot::Terminal(state.terminal_gen)),
             track: 0,
             stream_generation: None,
             stop: None,
@@ -1416,11 +1480,24 @@ impl Lease {
     pub(crate) fn finish(&self) {
         let mut state = lock(&self.handle.ownership);
         if self.current_owner(&state) {
-            if self.media.is_some() {
-                state.media = state.media.wrapping_add(1);
+            match self.slot {
+                Some(LeaseSlot::Primary(_)) => {
+                    state.media = state.media.wrapping_add(1);
+                    finish_session(&mut state);
+                    state.status.message = "等待连接".into();
+                }
+                Some(LeaseSlot::Terminal(_)) => {
+                    state.terminal_gen = state.terminal_gen.wrapping_add(1);
+                    if !primary_active(&state) {
+                        finish_session(&mut state);
+                        state.status.message = "等待连接".into();
+                    }
+                }
+                None => {
+                    finish_session(&mut state);
+                    state.status.message = "等待连接".into();
+                }
             }
-            finish_session(&mut state);
-            state.status.message = "等待连接".into();
         }
     }
     pub(crate) fn source(&self, screen: &capture::Screen, backend: &str) {
@@ -1458,7 +1535,12 @@ impl Lease {
         lock(&self.handle.ownership).updating
     }
     pub(crate) fn update(&self, ready: bool, connected: bool, message: impl Into<String>) {
-        self.modify(|state| Handle::update_locked(state, ready, connected, message.into()));
+        self.modify(|state| {
+            if self.is_terminal() && primary_active(state) {
+                return;
+            }
+            Handle::update_locked(state, ready, connected, message.into());
+        });
     }
     pub(crate) fn frame(&self) {
         self.modify(|state| {
@@ -1507,6 +1589,9 @@ impl Lease {
     /// 记录这条终端连接是否正处在本机自己开的 shell 里，供访问提示使用。
     pub(crate) fn terminal_on_local(&self, attached: bool) {
         self.modify(|state| {
+            if self.is_terminal() && primary_active(state) {
+                return;
+            }
             if let Some(connection) = state.status.connection.as_mut() {
                 connection.local_terminal = attached;
             }
@@ -1596,7 +1681,7 @@ impl Lease {
     }
     pub(crate) fn recovery_failed(&self, error: impl Into<String>) {
         let mut state = lock(&self.handle.ownership);
-        if self.media == Some(state.media) {
+        if self.slot == Some(LeaseSlot::Primary(state.media)) {
             state.status.error = Some(error.into());
         }
     }
@@ -1604,7 +1689,102 @@ impl Lease {
         let error = error.into();
         self.modify(|state| {
             tracing::warn!(track = self.track, %error, "host media operation failed");
+            if self.is_terminal() && primary_active(state) {
+                return;
+            }
             state.status.error = Some(error);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_handle() -> (Handle, Lease) {
+        let handle = Handle::default();
+        {
+            let mut state = lock(&handle.ownership);
+            state.allowed = true;
+            state.terminal = true;
+            state.permission = 1;
+        }
+        let lease = handle.lease(&AccessRequest { generation: 1 });
+        (handle, lease)
+    }
+
+    #[test]
+    fn primary_and_terminal_leases_coexist_in_either_order() {
+        let (handle, lease) = test_handle();
+        let primary = lease.peer_lease().expect("primary lease");
+        primary.controller("dev-ctrl", "c1", false);
+        primary.update(true, true, "正在被远程访问");
+        let terminal = lease.terminal_lease().expect("terminal lease");
+        terminal.controller("dev-ctrl", "c2", true);
+        terminal.update(true, false, "正在准备被控终端…");
+
+        assert!(primary.requested(), "terminal lease must not revoke primary");
+        assert!(terminal.requested());
+        let status = handle.status();
+        assert!(status.connected);
+        assert_eq!(status.message, "正在被远程访问");
+        assert!(
+            status.connection.as_ref().is_some_and(|c| !c.terminal),
+            "terminal metadata must not overwrite active primary connection"
+        );
+
+        drop(terminal);
+        assert!(primary.requested(), "releasing terminal keeps primary alive");
+        let status = handle.status();
+        assert!(status.session_active);
+        assert!(status.connection.as_ref().is_some_and(|c| !c.terminal));
+
+        drop(primary);
+        let status = handle.status();
+        assert!(!status.session_active);
+        assert!(status.connection.is_none());
+
+        // 反向顺序：终端先连，桌面后连
+        let terminal = lease.terminal_lease().expect("terminal first");
+        terminal.controller("dev-ctrl", "c3", true);
+        let primary = lease.peer_lease().expect("primary second");
+        primary.controller("dev-ctrl", "c4", false);
+        assert!(terminal.requested(), "primary lease must not revoke terminal");
+        assert!(primary.requested());
+        assert!(
+            handle
+                .status()
+                .connection
+                .as_ref()
+                .is_some_and(|c| !c.terminal)
+        );
+    }
+
+    #[test]
+    fn disconnect_and_disable_terminal_revoke_terminal_lease() {
+        let (handle, lease) = test_handle();
+        let primary = lease.peer_lease().expect("primary");
+        primary.controller("dev-ctrl", "c1", false);
+        let terminal = lease.terminal_lease().expect("terminal");
+
+        assert!(terminal.requested());
+        handle.set_terminal_allowed(false).expect("disable terminal");
+        assert!(!terminal.requested(), "disabling terminal revokes terminal lease");
+        assert!(primary.requested(), "disabling terminal keeps primary lease alive");
+
+        {
+            let mut state = lock(&handle.ownership);
+            state.terminal = true;
+        }
+        let terminal2 = lease.terminal_lease().expect("re-acquire terminal");
+        assert!(terminal2.requested());
+        let sid = handle
+            .status()
+            .connection
+            .expect("active primary connection")
+            .session_id;
+        assert!(disconnect_session(&mut lock(&handle.ownership), &sid, false));
+        assert!(!primary.requested());
+        assert!(!terminal2.requested());
     }
 }

@@ -11,7 +11,7 @@ use crate::media::{
 use crate::transport::rtc::{
     ForwardedTrack, IceServer, MediaKind, NativePeer, RtpForwardConfig, RtpForwarder,
 };
-use crate::transport::signal::{NegotiationEvent, SignalFailure, SignalRole, SignalSession};
+use crate::transport::signal::{SignalFailure, SignalRole, SignalSession};
 use anyhow::{Context, Result, anyhow, bail};
 use connection::ResolvedConnection;
 pub use connection::{connect_saved_alias, connect_saved_alias_with_progress};
@@ -55,28 +55,6 @@ async fn attach_room(
     .await
 }
 
-/// 本机已经连着的设备上再开一路会话（终端）。
-pub(crate) async fn attach_terminal(
-    controller: &str,
-    target: &str,
-    controller_device_id: &str,
-    profile: ConnectionMediaProfile,
-    transport: crate::media::TransportChoice,
-    cancel: &CancellationToken,
-) -> Option<Result<(tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>, crate::transport::signal::Attached)>> {
-    let room = shared::room(&shared::key(controller, target))?;
-    let attached = attach_room(
-        &room.requests,
-        controller_device_id,
-        profile,
-        transport,
-        crate::session::negotiation::ControlPurpose::Terminal,
-        None,
-        cancel,
-    )
-    .await;
-    Some(attached.map(|attached| (room.requests.clone(), attached)))
-}
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
     shared::get(&shared::key(controller, target)).is_some()
 }
@@ -112,22 +90,6 @@ pub struct ControllerConnection {
     profile: ConnectionMediaProfile,
     preference_writer: Option<crate::features::viewing_settings::PreferenceWriter>,
     local_preference_writer: Option<crate::features::viewing_settings::PreferenceWriter>,
-    /// 本连接是哪个房间里的哪一路会话；关闭时只摘掉自己这一路。
-    room: Option<Arc<shared::Room>>,
-    ice_id: Option<String>,
-}
-
-impl Drop for ControllerConnection {
-    fn drop(&mut self) {
-        tracing::debug!(ice_id = ?self.ice_id, "controller connection dropped");
-        if let (Some(room), Some(ice_id)) = (&self.room, &self.ice_id) {
-            let _ = room.requests.send(
-                crate::transport::signal::RoomRequest::Detach {
-                    ice_id: ice_id.clone(),
-                },
-            );
-        }
-    }
 }
 
 pub struct ConnectionSummary {
@@ -276,10 +238,9 @@ impl ControllerConnection {
         {
             return Self::from_shared(session, profile, false);
         }
-        // 设备已经被本机自己占着（比如桌面看着、再开终端）时不算「别人在用」，
-        // 不要接管：接管会把本机先前那条会话踢掉。多出来的那条是自己的第二次
-        // join，服务端会另给一个房间。
-        let self_occupied = device.occupied_by(&client.device_id());
+        // 设备已经被本机自己占着（比如桌面看着、再开终端，或终端连着、再开桌面）时
+        // 不算「别人在用」，不要接管：接管会把本机先前那条会话踢掉。
+        let self_occupied = device.occupied_by(&client.device_id()) || shared::room(&key).is_some();
         if device.participant_count() > 0 && takeover.is_none() && !self_occupied {
             return Err(takeover::Required(device.clone()).into());
         }
@@ -288,29 +249,6 @@ impl ControllerConnection {
         } else {
             false
         };
-        // 本机已经在这台设备上有房间（终端先连）时不再 join：第二次 join 会让
-        // 服务端释放那个房间，先连的那条随之断开。
-        let room = if shared::room(&key).is_some() {
-            None
-        } else {
-            Some(
-                cancellable(cancel, client.join_device(&device.device_id, force_join))
-                    .await
-                    .map_err(|error| {
-                        if force_join {
-                            error.context(
-                                "接管请求未确认成功，未自动重试；请检查设备状态后重新确认",
-                            )
-                        } else {
-                            error
-                        }
-                    })?,
-            )
-        };
-        let expiration = room
-            .as_ref()
-            .filter(|room| room.international_connect)
-            .map(|_| client.membership.cross_border_room());
         let initial_audio = if profile.window_atlas_only {
             crate::media::audio::AudioSettings {
                 volume: 100,
@@ -322,23 +260,61 @@ impl ControllerConnection {
                 muted: true,
             }
         };
-        let connection = Self::establish(
-            room,
-            &key,
-            expiration,
-            client,
-            &client.device_id(),
-            profile,
-            policy,
-            crate::session::negotiation::ControlConnectType::Normal,
-            options.transport,
-            None,
-            initial_audio,
-            None,
-            cancel,
-            purpose,
-        )
-        .await?;
+        let controller_device_id = client.device_id();
+        // 本机已经在这台设备上有房间（终端先连）时不再 join：第二次 join 会让
+        // 服务端释放那个房间，先连的那条随之断开。如果复用途中原有房间恰好退出了，
+        // 则回退到重新 join 建房。
+        let connection = loop {
+            let reuse_room = shared::room(&key).is_some();
+            let room = if reuse_room {
+                None
+            } else {
+                Some(
+                    cancellable(cancel, client.join_device(&device.device_id, force_join))
+                        .await
+                        .map_err(|error| {
+                            if force_join {
+                                error.context(
+                                    "接管请求未确认成功，未自动重试；请检查设备状态后重新确认",
+                                )
+                            } else {
+                                error
+                            }
+                        })?,
+                )
+            };
+            let expiration = room
+                .as_ref()
+                .filter(|room| room.international_connect)
+                .map(|_| client.membership.cross_border_room());
+            let establish = Self::establish(
+                room,
+                &key,
+                expiration,
+                client,
+                &controller_device_id,
+                profile,
+                policy.clone(),
+                crate::session::negotiation::ControlConnectType::Normal,
+                options.transport,
+                None,
+                initial_audio,
+                None,
+                cancel,
+                purpose,
+            )
+            .await;
+            match establish {
+                Ok(connection) => break connection,
+                Err(error)
+                    if reuse_room && !cancel.is_cancelled() && shared::room(&key).is_none() =>
+                {
+                    tracing::info!(%error, "existing room closed during attach; joining a fresh room");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         // 池子里只放观看会话：文件、端口映射这些也是「本机连着」，但它们
         // 复用观看的 peer 就够了，登记进来会让界面以为开着观看窗口。
         if matches!(
@@ -361,8 +337,6 @@ impl ControllerConnection {
             profile,
             preference_writer: None,
             local_preference_writer: None,
-            room: None,
-            ice_id: None,
         })
     }
     pub(crate) async fn activate_viewing(&self) -> Result<()> {
@@ -588,8 +562,8 @@ impl ControllerConnection {
         tracing::info!(?profile, ?transport, "establishing controller connection");
         // 房间按设备分配，一个房间只有一条信令 socket：本机已经在这台设备上
         // 有房间（观看或终端）就挂上去，否则自己开一个。
-        let (requests, owner, room_handle) = match shared::room(room_key) {
-            Some(existing) => (existing.requests.clone(), None, existing),
+        let (requests, room_handle) = match shared::room(room_key) {
+            Some(existing) => (existing.requests.clone(), existing),
             None => {
                 report_progress(
                     reporter,
@@ -612,14 +586,14 @@ impl ControllerConnection {
                     "Socket.IO 房间验证完成，保活与断线重连密钥已就绪",
                 );
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-                let (shutdown_sender, shutdown_receiver) = oneshot::channel();
-                let task = tokio::spawn(signal.keep_alive_room(
-                    shutdown_receiver,
+                let room_done = CancellationToken::new();
+                tokio::spawn(signal.keep_alive_room(
                     receiver,
                     expiration.take(),
+                    room_done.clone(),
                 ));
-                let room = shared::publish_room(room_key, sender.clone());
-                (sender, Some((shutdown_sender, task)), room)
+                let room = shared::publish_room(room_key, sender.clone(), room_done);
+                (sender, room)
             }
         };
         report_progress(
@@ -644,6 +618,7 @@ impl ControllerConnection {
         .await
         .context("complete controller handshake")?;
         let peer = Arc::clone(&attached.peer);
+        let ice_id = attached.ice_id.clone();
         let transport = if attached.force_relay {
             crate::media::TransportChoice::Relay
         } else {
@@ -660,6 +635,7 @@ impl ControllerConnection {
                 .stream_control_handle()
                 .restore_preferences(preferences)
         {
+            let _ = requests.send(crate::transport::signal::RoomRequest::Detach { ice_id });
             let _ = peer.close().await;
             return Err(error);
         }
@@ -680,6 +656,7 @@ impl ControllerConnection {
         let forwarder = match peer.install_rtp_forwarder(forward_config).await {
             Ok(forwarder) => forwarder,
             Err(error) => {
+                let _ = requests.send(crate::transport::signal::RoomRequest::Detach { ice_id });
                 let _ = peer.close().await;
                 return Err(error).context("install decrypted RTP forwarder");
             }
@@ -693,18 +670,13 @@ impl ControllerConnection {
             .network_control()
             .connected(true);
         tracing::info!("controller WebRTC negotiation complete");
-        // 房间的主人才持有 socket 的关闭权；挂上去的会话只摘掉自己那一路。
-        let (signal_shutdown, signal_task) = match owner {
-            Some((shutdown, task)) => (Some(shutdown), Some(task)),
-            None => (None, None),
-        };
         let session = shared::Session::new(
             account.account_generation(),
             peer,
             forwarder,
-            signal_shutdown,
-            signal_task,
-            requests.clone(),
+            room_handle,
+            ice_id,
+            attached.ended,
             power_epoch,
         );
         let sync = session.peer.stream_control_handle();
@@ -717,16 +689,13 @@ impl ControllerConnection {
                 _ = awake.interrupted() => close_on_sleep.request_close(),
             }
         });
-        let mut connection = Self::from_shared(
+        Self::from_shared(
             session,
             profile,
             matches!(purpose, crate::session::negotiation::ControlPurpose::Viewing)
                 || (matches!(purpose, crate::session::negotiation::ControlPurpose::Audio)
                     && !profile.window_atlas_only),
-        )?;
-        connection.room = Some(room_handle);
-        connection.ice_id = Some(attached.ice_id);
-        Ok(connection)
+        )
     }
 
     pub async fn start_native_viewer(

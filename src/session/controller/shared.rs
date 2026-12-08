@@ -14,15 +14,15 @@ pub(super) struct Session {
     account: String,
     pub peer: Arc<NativePeer>,
     forwarder: Mutex<Option<RtpForwarder>>,
-    shutdown: Mutex<Option<oneshot::Sender<()>>>,
     ended: watch::Receiver<Option<Option<End>>>,
     /// 自己那一路摘掉就算结束，不必等整条 socket 收尾（房间里可能还开着
     /// 别的会话，socket 会继续跑）。
     ended_sender: Mutex<Option<watch::Sender<Option<Option<End>>>>>,
     viewing: AtomicBool,
     owner: Mutex<Option<CancellationToken>>,
-    /// 房间只有这一个 socket，终端之类的第二路会话要交给它去开。
-    side: tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
+    /// 本路会话所属房间与自己的 `ice_id`；关闭时按 `ice_id` 精准摘除自己。
+    room: Arc<Room>,
+    ice_id: Mutex<Option<String>>,
     power_epoch: u64,
 }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -71,10 +71,11 @@ pub(super) async fn acquire_connection(
     .await
 }
 /// 本机在这台设备上的房间。房间按设备分配，一个房间只有一条信令 socket：
-/// 观看与终端是这条 socket 上的两路会话，谁先连谁是主人。
+/// 观看与终端是这条 socket 上对等的多路会话。
 pub(super) struct Room {
     key: String,
     pub requests: tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
+    pub done: CancellationToken,
 }
 impl Drop for Room {
     fn drop(&mut self) {
@@ -93,19 +94,31 @@ fn rooms() -> &'static Mutex<HashMap<String, Weak<Room>>> {
 }
 pub(super) fn room(key: &str) -> Option<Arc<Room>> {
     let mut rooms = lock(rooms());
-    rooms.retain(|_, room| room.strong_count() > 0);
+    rooms.retain(|_, room| {
+        room.upgrade()
+            .is_some_and(|active| !active.requests.is_closed() && !active.done.is_cancelled())
+    });
     rooms.get(key).and_then(Weak::upgrade)
 }
 pub(super) fn publish_room(
     key: &str,
     requests: tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
+    done: CancellationToken,
 ) -> Arc<Room> {
     let room = Arc::new(Room {
         key: key.to_owned(),
         requests,
+        done: done.clone(),
     });
     lock(rooms()).insert(key.to_owned(), Arc::downgrade(&room));
+    let mut active_rooms = lock(active_rooms());
+    active_rooms.retain(|token| !token.is_cancelled());
+    active_rooms.push(done);
     room
+}
+fn active_rooms() -> &'static Mutex<Vec<CancellationToken>> {
+    static ACTIVE_ROOMS: OnceLock<Mutex<Vec<CancellationToken>>> = OnceLock::new();
+    ACTIVE_ROOMS.get_or_init(Mutex::default)
 }
 fn jobs() -> &'static Mutex<Vec<(Weak<Session>, CancellationToken)>> {
     static JOBS: OnceLock<Mutex<Vec<(Weak<Session>, CancellationToken)>>> = OnceLock::new();
@@ -119,6 +132,10 @@ pub(super) async fn shutdown_all() {
         }
     }
     for (_, done) in jobs {
+        done.cancelled().await;
+    }
+    let rooms = std::mem::take(&mut *lock(active_rooms()));
+    for done in rooms {
         done.cancelled().await;
     }
 }
@@ -135,39 +152,36 @@ impl Session {
         account: String,
         peer: Arc<NativePeer>,
         forwarder: RtpForwarder,
-        shutdown: Option<oneshot::Sender<()>>,
-        task: Option<tokio::task::JoinHandle<Result<()>>>,
-        side: tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
+        room: Arc<Room>,
+        ice_id: String,
+        slot_ended: oneshot::Receiver<Result<()>>,
         power_epoch: u64,
     ) -> Arc<Self> {
         let (tx, ended) = watch::channel(None);
         let ended_sender = Mutex::new(Some(tx.clone()));
         let done = CancellationToken::new();
-        match task {
-            Some(task) => {
-                let finish = done.clone();
-                tokio::spawn(async move {
-                    let _finish = finish.drop_guard();
-                    let result = flatten_signal_task(task.await);
-                    tx.send_replace(Some(result.err().map(|e| End {
-                        signal: e.downcast_ref::<SignalFailure>().cloned(),
-                        message: format!("{e:#}"),
-                    })));
-                });
-            }
-            // 挂在本机另一次连接上的会话不拥有 socket，结束由房间那边广播。
-            None => drop(tx),
-        }
+        let finish = done.clone();
+        tokio::spawn(async move {
+            let _finish = finish.drop_guard();
+            let result = match slot_ended.await {
+                Ok(result) => result,
+                Err(_) => Ok(()),
+            };
+            tx.send_replace(Some(result.err().map(|e| End {
+                signal: e.downcast_ref::<SignalFailure>().cloned(),
+                message: format!("{e:#}"),
+            })));
+        });
         let session = Arc::new(Self {
             account,
             peer,
             forwarder: Mutex::new(Some(forwarder)),
-            shutdown: Mutex::new(shutdown),
             ended,
             ended_sender,
             viewing: AtomicBool::new(false),
             owner: Mutex::new(None),
-            side,
+            room,
+            ice_id: Mutex::new(Some(ice_id)),
             power_epoch,
         });
         {
@@ -199,33 +213,6 @@ impl Session {
             viewing,
         })
     }
-    /// 在这条会话的信令 socket 上再开一路会话，返回它的 peer。
-    pub(super) async fn open_side(
-        &self,
-        controller_device_id: String,
-        profile: ConnectionMediaProfile,
-        transport: crate::media::TransportChoice,
-        purpose: crate::session::negotiation::ControlPurpose,
-        cancel: &CancellationToken,
-    ) -> Result<crate::transport::signal::Attached> {
-        let (reply, receiver) = oneshot::channel();
-        self.side
-            .send(crate::transport::signal::RoomRequest::Attach(
-                crate::transport::signal::SideChannelRequest {
-                    reply,
-                    controller_device_id,
-                    profile,
-                    transport,
-                    purpose,
-                    entitlements: None,
-                },
-            ))
-            .map_err(|_| anyhow!("设备会话已结束，无法再开一路会话"))?;
-        cancellable(cancel, async {
-            receiver.await.context("再开一路会话时连接已结束")?
-        })
-        .await
-    }
     pub async fn ended(&self) -> Result<()> {
         self.end_waiter().await
     }
@@ -252,13 +239,17 @@ impl Session {
     }
     pub fn request_close(&self) {
         tracing::debug!("shared session close requested");
-        if let Some(tx) = lock(&self.shutdown).take() {
-            let _ = tx.send(());
-        }
-        // 房间可能还要给别的会话留着，socket 不会跟着结束；这一路已经交出去
-        // 了，等它的人马上就能走。
-        if let Some(tx) = lock(&self.ended_sender).take() {
-            tx.send_replace(Some(None));
+        let detached = lock(&self.ice_id).take().is_some_and(|ice_id| {
+            self.room
+                .requests
+                .send(crate::transport::signal::RoomRequest::Detach { ice_id })
+                .is_ok()
+        });
+        if !detached {
+            // 房间任务已提前结束或本路已摘除时唤醒等待者，避免卡住关闭。
+            if let Some(tx) = lock(&self.ended_sender).take() {
+                tx.send_replace(Some(None));
+            }
         }
     }
     /// 非 viewing 租约（例如纯应用窗口模式）不独占 `RtpForwarder`，由共享会话代为启动音频接收。

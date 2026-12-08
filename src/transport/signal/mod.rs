@@ -50,6 +50,7 @@ pub(crate) struct Attached {
     pub(crate) peer: Arc<NativePeer>,
     pub(crate) ice_id: String,
     pub(crate) force_relay: bool,
+    pub(crate) ended: oneshot::Receiver<Result<()>>,
 }
 
 /// 交给房间 socket 所有者的请求。房间按设备分配，一个房间只有一条信令
@@ -363,6 +364,7 @@ impl SignalSession {
         info: &ControlSessionInfo,
         peer: &NativePeer,
         reporter: Option<NegotiationReporter<'_>>,
+        handle_app_data: bool,
     ) -> Result<()> {
         let mut local_candidates = peer.local_ice_candidates();
         let mut progress = NegotiationProgress::default();
@@ -398,7 +400,14 @@ impl SignalSession {
 
         match timeout(
             WEBRTC_CONNECT_TIMEOUT,
-            self.exchange_ice(info, peer, &mut local_candidates, &mut progress, reporter),
+            self.exchange_ice(
+                info,
+                peer,
+                &mut local_candidates,
+                &mut progress,
+                reporter,
+                handle_app_data,
+            ),
         )
         .await
         {
@@ -517,6 +526,7 @@ impl SignalSession {
         local_candidates: &mut tokio::sync::broadcast::Receiver<Option<RTCIceCandidateInit>>,
         progress: &mut NegotiationProgress,
         reporter: Option<NegotiationReporter<'_>>,
+        handle_app_data: bool,
     ) -> Result<()> {
         use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
@@ -557,16 +567,32 @@ impl SignalSession {
                     EnginePacket::Message(SocketPacket::Event { namespace, id, event, args, binary })
                         if event == "forward_setting" =>
                     {
-                        if !handle_signal_app_data(&args, &binary, peer)
-                            && !handle_device_capability(&args, info, peer) {
+                        let handled = if handle_app_data {
+                            handle_signal_app_data(&args, &binary, peer)
+                                || handle_device_capability(&args, info, peer)
+                        } else {
+                            handle_device_capability(&args, info, peer)
+                        };
+                        if !handled {
                             pending_events.push_back(EnginePacket::Message(SocketPacket::Event {
                                 namespace, id, event, args, binary,
                             }));
                         }
                     }
-                    EnginePacket::Message(SocketPacket::Event { event, args, .. })
+                    EnginePacket::Message(SocketPacket::Event { namespace, id, event, args, binary })
                         if event == "soac" =>
                     {
+                        let target_ice = args
+                            .first()
+                            .and_then(|value| value.get("data"))
+                            .and_then(|data| data.get("ice_id"))
+                            .and_then(Value::as_str);
+                        if target_ice.is_some_and(|ice| ice != info.ice_id) {
+                            pending_events.push_back(EnginePacket::Message(SocketPacket::Event {
+                                namespace, id, event, args, binary,
+                            }));
+                            continue;
+                        }
                         progress.remote_soac_events += 1;
                         tracing::trace!(argument_count = args.len(), "received remote SOAC event");
                         let soac = match parse_remote_soac(&args, Some(info)) {
@@ -670,90 +696,144 @@ impl SignalSession {
         }
     }
 
-    /// 房间 socket 的保活循环。观看与终端是这个循环里的两路会话：谁先连谁是
-    /// socket 的主人，主人关掉时只摘掉自己那路，socket 留给还开着的会话。
+    /// 房间 socket 的保活循环。观看与终端是这个循环里对等的多路会话，
+    /// 各自按 `ice_id` 路由信令与状态；任意一路退出或失败不影响另一路，
+    /// 直到房间里最后一路会话也摘除后才优雅关闭 socket。
     pub(crate) async fn keep_alive_room(
         mut self,
-        mut shutdown: oneshot::Receiver<()>,
         mut requests: tokio::sync::mpsc::UnboundedReceiver<RoomRequest>,
         mut expiration: Option<crate::account::membership::RoomExpiration>,
+        done: tokio_util::sync::CancellationToken,
     ) -> Result<()> {
         use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+        let _done = done.drop_guard();
+
+        enum SlotEvent {
+            LocalCandidate {
+                ice_id: String,
+                candidate: RTCIceCandidateInit,
+            },
+            ManualNetwork {
+                ice_id: String,
+                relay: bool,
+            },
+            ConnectionState {
+                ice_id: String,
+                state: RTCPeerConnectionState,
+            },
+        }
+
         struct Slot {
             control: ControlSessionInfo,
             peer: Arc<NativePeer>,
+            purpose: crate::session::negotiation::ControlPurpose,
+            active_ice_network_type: u8,
+            pending_network_switch: Option<PendingNetworkSwitch>,
+            network: crate::features::network_control::NetworkControl,
+            ended: Option<oneshot::Sender<Result<()>>>,
+            watcher_stop: tokio_util::sync::CancellationToken,
         }
+
+        fn spawn_slot_watcher(
+            ice_id: String,
+            peer: Arc<NativePeer>,
+            network: crate::features::network_control::NetworkControl,
+            tx: tokio::sync::mpsc::UnboundedSender<SlotEvent>,
+            stop: tokio_util::sync::CancellationToken,
+        ) {
+            tokio::spawn(async move {
+                let mut candidates = peer.local_ice_candidates();
+                let mut candidates_open = true;
+                let mut manual_requests = network.subscribe();
+                let mut manual_open = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => break,
+                        candidate = candidates.recv(), if candidates_open => {
+                            match candidate {
+                                Ok(Some(candidate)) => {
+                                    if tx.send(SlotEvent::LocalCandidate {
+                                        ice_id: ice_id.clone(),
+                                        candidate,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                    tracing::warn!(%ice_id, skipped, "room local ICE candidate broadcast lagged");
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    candidates_open = false;
+                                }
+                            }
+                        }
+                        changed = manual_requests.changed(), if manual_open => {
+                            if changed.is_err() {
+                                manual_open = false;
+                                continue;
+                            }
+                            if let Some(relay) = *manual_requests.borrow_and_update()
+                                && tx.send(SlotEvent::ManualNetwork {
+                                    ice_id: ice_id.clone(),
+                                    relay,
+                                }).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        state = peer.next_connection_state() => {
+                            let Some(state) = state else { break; };
+                            if tx.send(SlotEvent::ConnectionState {
+                                ice_id: ice_id.clone(),
+                                state,
+                            }).is_err() {
+                                break;
+                            }
+                            if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        fn forward_setting_ice_id(args: &[Value]) -> Option<&str> {
+            let data = args.first()?.get("data")?;
+            for key in ["device_capability", "sender_para_info", "switch_network_notify"] {
+                if let Some(ice_id) = data
+                    .get(key)
+                    .and_then(|v| v.get("ice_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(ice_id);
+                }
+            }
+            None
+        }
+
+        let (slot_events_tx, mut slot_events_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SlotEvent>();
         let mut slots: Vec<Slot> = Vec::new();
-        let mut shutdown_seen = false;
+        let mut ever_attached = false;
         let mut next_key_check = tokio::time::Instant::now() + RECONNECT_KEY_CHECK_INTERVAL;
         let mut pending_key_refresh: Option<(u64, tokio::time::Instant)> = None;
-        let mut active_ice_network_type = 3_u8;
-        let mut pending_network_switch = None::<PendingNetworkSwitch>;
-        let mut candidate_stream: Option<(
-            String,
-            tokio::sync::broadcast::Receiver<Option<RTCIceCandidateInit>>,
-        )> = None;
-        let mut candidate_open = false;
-        let mut network: Option<(String, crate::features::network_control::NetworkControl)> = None;
-        let mut manual_requests: Option<(String, tokio::sync::watch::Receiver<Option<bool>>)> =
-            None;
-        let mut manual_open = false;
         let mut network_switch_check = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(1),
             Duration::from_secs(1),
         );
         network_switch_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         let result: Result<()> = loop {
-            // 主人那一路随时可能被摘掉，每轮都重新对齐它绑定的状态。
-            match slots.first() {
-                Some(primary) => {
-                    let ice = primary.control.ice_id.clone();
-                    if candidate_stream
-                        .as_ref()
-                        .is_none_or(|(current, _)| current != &ice)
-                    {
-                        candidate_stream = Some((ice.clone(), primary.peer.local_ice_candidates()));
-                        candidate_open = true;
-                        active_ice_network_type = 3;
-                        pending_network_switch = None;
-                    }
-                    if network
-                        .as_ref()
-                        .is_none_or(|(current, _)| current != &ice)
-                    {
-                        let control = primary.peer.stream_control_handle().network_control();
-                        manual_requests = Some((ice.clone(), control.subscribe()));
-                        manual_open = true;
-                        network = Some((ice, control));
-                    }
-                }
-                None => {
-                    candidate_stream = None;
-                    candidate_open = false;
-                    network = None;
-                    manual_requests = None;
-                    manual_open = false;
-                }
-            }
-            let primary_peer = slots.first().map(|slot| Arc::clone(&slot.peer));
-            let primary_control = slots.first().map(|slot| slot.control.clone());
             tokio::select! {
                 biased;
                 // 跨境房间的有效期由账号通知决定，到期后整条信令 socket 与
                 // 其上的所有会话一起结束。
                 error = crate::account::membership::RoomExpiration::revoked(&mut expiration) => {
                     break Err(error);
-                }
-                _ = &mut shutdown, if !shutdown_seen => {
-                    shutdown_seen = true;
-                    // 主人只关自己那一路：房间还开着别的会话就把 socket 留着。
-                    if !slots.is_empty() {
-                        let slot = slots.remove(0);
-                        tracing::info!("room owner detached; the room stays open for its other sessions");
-                        if let Err(error) = slot.peer.close().await {
-                            tracing::warn!(%error, "room owner media teardown failed");
-                        }
-                    }
                 }
                 request = requests.recv() => {
                     match request {
@@ -792,9 +872,15 @@ impl SignalSession {
                                 )
                                 .await
                                 .context("room session peer")?;
-                                self.negotiate(&control, &peer, None)
-                                    .await
-                                    .context("room session negotiate")?;
+                                self.negotiate(
+                                    &control,
+                                    &peer,
+                                    None,
+                                    request.purpose
+                                        != crate::session::negotiation::ControlPurpose::Terminal,
+                                )
+                                .await
+                                .context("room session negotiate")?;
                                 Ok::<_, anyhow::Error>((control, peer))
                             }
                             .await;
@@ -805,21 +891,39 @@ impl SignalSession {
                                     tracing::info!(
                                         purpose = ?request.purpose,
                                         %ice_id,
-                                        "room accepted another session on the same signaling socket"
+                                        "room accepted session on signaling socket"
                                     );
                                     let peer = Arc::new(peer);
+                                    let network = peer.stream_control_handle().network_control();
+                                    let (ended_tx, ended_rx) = oneshot::channel();
+                                    let watcher_stop = tokio_util::sync::CancellationToken::new();
+                                    spawn_slot_watcher(
+                                        ice_id.clone(),
+                                        Arc::clone(&peer),
+                                        network.clone(),
+                                        slot_events_tx.clone(),
+                                        watcher_stop.clone(),
+                                    );
                                     slots.push(Slot {
                                         control,
                                         peer: Arc::clone(&peer),
+                                        purpose: request.purpose,
+                                        active_ice_network_type: 3,
+                                        pending_network_switch: None,
+                                        network,
+                                        ended: Some(ended_tx),
+                                        watcher_stop,
                                     });
+                                    ever_attached = true;
                                     let _ = request.reply.send(Ok(Attached {
                                         peer,
                                         ice_id,
                                         force_relay,
+                                        ended: ended_rx,
                                     }));
                                 }
                                 Err(error) => {
-                                    tracing::warn!(%error, "room rejected another session");
+                                    tracing::warn!(%error, "room rejected session");
                                     let _ = request.reply.send(Err(error));
                                 }
                             }
@@ -829,7 +933,8 @@ impl SignalSession {
                                 .iter()
                                 .position(|slot| slot.control.ice_id == ice_id)
                             {
-                                let slot = slots.remove(index);
+                                let mut slot = slots.remove(index);
+                                slot.watcher_stop.cancel();
                                 tracing::info!(
                                     %ice_id,
                                     remaining = slots.len(),
@@ -838,8 +943,12 @@ impl SignalSession {
                                 if let Err(error) = slot.peer.close().await {
                                     tracing::warn!(%error, "room session teardown failed");
                                 }
+                                if let Some(ended) = slot.ended.take() {
+                                    let _ = ended.send(Ok(()));
+                                }
                             }
-                            if slots.is_empty() && shutdown_seen {
+                            if ever_attached && slots.is_empty() {
+                                self.transport.set_controlling(false);
                                 break Ok(());
                             }
                         }
@@ -850,44 +959,102 @@ impl SignalSession {
                         }
                     }
                 }
-                changed = async {
-                    match manual_requests.as_mut() {
-                        Some((_, requests)) => requests.changed().await.map_err(|_| ()),
-                        None => pending().await,
-                    }
-                }, if manual_open => {
-                    if changed.is_err() {
-                        manual_open = false;
-                        continue;
-                    }
-                    let Some((_, requests)) = manual_requests.as_mut() else { continue; };
-                    let desired = *requests.borrow_and_update();
-                    let Some(relay) = desired else { continue; };
-                    let (Some(peer), Some(info)) = (primary_peer.as_ref(), primary_control.as_ref()) else { continue; };
-                    let Some((_, network)) = network.as_ref() else { continue; };
-                    if !peer.can_switch_ice_network() || !self.transport.is_connected() {
-                        network.fail("当前连接尚未就绪，无法切换线路");
-                        continue;
-                    }
-                    if info.force_relay && !relay {
-                        network.fail("本次连接要求使用中转");
-                        continue;
-                    }
-                    let (transport_type, attempt) = if relay { (1, 2) } else { (3, 3) };
-                    match self
-                        .apply_official_network_switch(info, peer, transport_type, attempt)
-                        .await
-                    {
-                        Ok(()) => {
-                            peer.accept_manual_network_policy();
-                            active_ice_network_type = transport_type;
-                            pending_network_switch = None;
-                            network.submitted(relay);
-                            tracing::info!(relay, "manual network policy submitted");
+                event = slot_events_rx.recv() => {
+                    let Some(event) = event else { continue; };
+                    match event {
+                        SlotEvent::LocalCandidate { ice_id, candidate } => {
+                            let Some(slot) = slots.iter().find(|s| s.control.ice_id == ice_id) else {
+                                continue;
+                            };
+                            let control = slot.control.clone();
+                            let relay_only = slot.active_ice_network_type == 1;
+                            self.send_soac_candidate(&control, &candidate, relay_only)
+                                .await?;
                         }
-                        Err(error) => {
-                            tracing::warn!(%error, relay, "manual network switch failed; retaining current path");
-                            network.fail("线路切换未完成，可稍后重试");
+                        SlotEvent::ManualNetwork { ice_id, relay } => {
+                            let Some(index) = slots.iter().position(|s| s.control.ice_id == ice_id) else {
+                                continue;
+                            };
+                            let peer = Arc::clone(&slots[index].peer);
+                            let info = slots[index].control.clone();
+                            let network = slots[index].network.clone();
+                            if !peer.can_switch_ice_network() || !self.transport.is_connected() {
+                                network.fail("当前连接尚未就绪，无法切换线路");
+                                continue;
+                            }
+                            if info.force_relay && !relay {
+                                network.fail("本次连接要求使用中转");
+                                continue;
+                            }
+                            let (transport_type, attempt) = if relay { (1, 2) } else { (3, 3) };
+                            match self
+                                .apply_official_network_switch(&info, &peer, transport_type, attempt)
+                                .await
+                            {
+                                Ok(()) => {
+                                    peer.accept_manual_network_policy();
+                                    slots[index].active_ice_network_type = transport_type;
+                                    slots[index].pending_network_switch = None;
+                                    network.submitted(relay);
+                                    tracing::info!(%ice_id, relay, "manual network policy submitted");
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%ice_id, %error, relay, "manual network switch failed; retaining current path");
+                                    network.fail("线路切换未完成，可稍后重试");
+                                }
+                            }
+                        }
+                        SlotEvent::ConnectionState { ice_id, state } => {
+                            match state {
+                                RTCPeerConnectionState::Connected => {
+                                    if slots.iter().any(|s| s.control.ice_id == ice_id) {
+                                        self.transport.set_controlling(true);
+                                    }
+                                }
+                                RTCPeerConnectionState::Disconnected => {
+                                    if let Some(slot) = slots.iter_mut().find(|s| s.control.ice_id == ice_id) {
+                                        slot.pending_network_switch = None;
+                                    }
+                                    tracing::warn!(%ice_id, "room peer temporarily disconnected; keeping the ICE session");
+                                }
+                                RTCPeerConnectionState::Failed => {
+                                    if let Some(index) = slots.iter().position(|s| s.control.ice_id == ice_id) {
+                                        let mut slot = slots.remove(index);
+                                        slot.watcher_stop.cancel();
+                                        tracing::warn!(
+                                            %ice_id,
+                                            remaining = slots.len(),
+                                            "room session ICE failed; removing only this slot"
+                                        );
+                                        let _ = slot.peer.close().await;
+                                        if let Some(ended) = slot.ended.take() {
+                                            let _ = ended.send(Err(SignalFailure::Peer(
+                                                "native WebRTC ICE connection failed (3021)".into(),
+                                            )
+                                            .into()));
+                                        }
+                                    }
+                                    if slots.is_empty() {
+                                        self.transport.set_controlling(false);
+                                        break Ok(());
+                                    }
+                                }
+                                RTCPeerConnectionState::Closed => {
+                                    if let Some(index) = slots.iter().position(|s| s.control.ice_id == ice_id) {
+                                        let mut slot = slots.remove(index);
+                                        slot.watcher_stop.cancel();
+                                        let _ = slot.peer.close().await;
+                                        if let Some(ended) = slot.ended.take() {
+                                            let _ = ended.send(Ok(()));
+                                        }
+                                    }
+                                    if slots.is_empty() {
+                                        self.transport.set_controlling(false);
+                                        break Ok(());
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -919,27 +1086,6 @@ impl SignalSession {
                         }
                     }
                     next_key_check = tokio::time::Instant::now() + RECONNECT_KEY_CHECK_INTERVAL;
-                }
-                candidate = async {
-                    match candidate_stream.as_mut() {
-                        Some((_, stream)) => stream.recv().await,
-                        None => pending().await,
-                    }
-                }, if candidate_open => {
-                    let Some(control) = primary_control.as_ref() else { continue; };
-                    match candidate {
-                        Ok(Some(candidate)) => {
-                            self.send_soac_candidate(control, &candidate, active_ice_network_type == 1)
-                                .await?;
-                        }
-                        Ok(None) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "room local ICE candidate broadcast lagged");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            candidate_open = false;
-                        }
-                    }
                 }
                 packet = self.next_packet() => {
                     match packet {
@@ -1000,15 +1146,39 @@ impl SignalSession {
                         Ok(EnginePacket::Message(SocketPacket::Event { event, args, binary, .. }))
                             if event == "forward_setting" =>
                         {
-                            let (Some(peer), Some(control)) =
-                                (primary_peer.as_ref(), primary_control.as_ref())
-                            else {
-                                continue;
-                            };
-                            if handle_signal_app_data(&args, &binary, peer) {
+                            if args
+                                .first()
+                                .and_then(|v| v.get("data"))
+                                .and_then(|d| d.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("signal_app_data")
+                            {
+                                let media_slot = slots
+                                    .iter()
+                                    .find(|s| {
+                                        s.purpose
+                                            != crate::session::negotiation::ControlPurpose::Terminal
+                                    })
+                                    .or_else(|| slots.first());
+                                if let Some(slot) = media_slot {
+                                    handle_signal_app_data(&args, &binary, &slot.peer);
+                                }
                                 continue;
                             }
-                            let parsed = match parse_forward_setting(&args, control) {
+                            let target_index = match forward_setting_ice_id(&args) {
+                                Some(ice) => slots.iter().position(|s| s.control.ice_id == ice),
+                                None => slots
+                                    .iter()
+                                    .position(|s| {
+                                        s.purpose
+                                            != crate::session::negotiation::ControlPurpose::Terminal
+                                    })
+                                    .or_else(|| (!slots.is_empty()).then_some(0)),
+                            };
+                            let Some(index) = target_index else {
+                                continue;
+                            };
+                            let parsed = match parse_forward_setting(&args, &slots[index].control) {
                                 Ok(parsed) => parsed,
                                 Err(error) => {
                                     tracing::warn!(%error, "room discarded invalid forward_setting event");
@@ -1017,41 +1187,47 @@ impl SignalSession {
                             };
                             match parsed {
                                 Some(ForwardSettingEvent::DeviceCapability(capability)) => {
-                                    apply_device_capability(capability, control, peer);
+                                    apply_device_capability(
+                                        capability,
+                                        &slots[index].control,
+                                        &slots[index].peer,
+                                    );
                                 }
                                 Some(ForwardSettingEvent::SenderParaInfo { ice_id, infos }) => {
                                     tracing::debug!(%ice_id, ?infos, "official sender_para_info received");
-                                    peer.performance_monitor().set_remote_senders(infos);
+                                    slots[index].peer.performance_monitor().set_remote_senders(infos);
                                 }
                                 Some(ForwardSettingEvent::SwitchNetwork {
                                     transport_type,
                                     ice_id,
                                     attempt_switch_type,
                                 }) => {
-                                    if !peer.allows_network_switch()
-                                        || ice_id != control.ice_id
+                                    if !slots[index].peer.allows_network_switch()
+                                        || ice_id != slots[index].control.ice_id
                                         || transport_type == 0
-                                        || !peer.can_switch_ice_network()
+                                        || !slots[index].peer.can_switch_ice_network()
                                     {
                                         continue;
                                     }
+                                    let control = slots[index].control.clone();
+                                    let peer = Arc::clone(&slots[index].peer);
                                     if let Err(error) = self
                                         .apply_official_network_switch(
-                                            control,
-                                            peer,
+                                            &control,
+                                            &peer,
                                             transport_type,
                                             attempt_switch_type,
                                         )
                                         .await
                                     {
-                                        tracing::warn!(%error, "official ICE network switch attempt failed; keeping the old selected path");
-                                        pending_network_switch = None;
+                                        tracing::warn!(%ice_id, %error, "official ICE network switch attempt failed; keeping the old selected path");
+                                        slots[index].pending_network_switch = None;
                                         continue;
                                     }
                                     peer.performance_monitor()
                                         .record_network_switch_attempt(attempt_switch_type);
-                                    active_ice_network_type = transport_type;
-                                    pending_network_switch =
+                                    slots[index].active_ice_network_type = transport_type;
+                                    slots[index].pending_network_switch =
                                         Some(PendingNetworkSwitch { attempt_switch_type });
                                 }
                                 None => {}
@@ -1070,54 +1246,41 @@ impl SignalSession {
                         _ => {}
                     }
                 }
-                _ = network_switch_check.tick(), if primary_peer.is_some() => {
-                    let Some(peer) = primary_peer.as_ref() else { continue; };
-                    let selected = peer.selected_transport().await;
-                    if let Some((_, network)) = network.as_ref() {
-                        network.connected(peer.can_switch_ice_network());
-                        network.observe_route(selected.as_ref().is_some_and(|s| s.0));
-                    }
-                    let Some(pending) = pending_network_switch else { continue; };
-                    if selected_transport_matches_switch(selected, pending.attempt_switch_type) {
-                        peer.performance_monitor()
-                            .record_network_switch_success(pending.attempt_switch_type);
-                        pending_network_switch = None;
-                    }
-                }
-                state = async {
-                    match primary_peer.as_ref() {
-                        Some(peer) => peer.next_connection_state().await,
-                        None => pending().await,
-                    }
-                } => {
-                    match state {
-                        Some(RTCPeerConnectionState::Connected) => {
-                            self.transport.set_controlling(true);
+                _ = network_switch_check.tick(), if !slots.is_empty() => {
+                    for slot in &mut slots {
+                        let selected = slot.peer.selected_transport().await;
+                        slot.network.connected(slot.peer.can_switch_ice_network());
+                        slot.network.observe_route(selected.as_ref().is_some_and(|s| s.0));
+                        let Some(pending) = slot.pending_network_switch else { continue; };
+                        if selected_transport_matches_switch(selected, pending.attempt_switch_type) {
+                            slot.peer
+                                .performance_monitor()
+                                .record_network_switch_success(pending.attempt_switch_type);
+                            slot.pending_network_switch = None;
                         }
-                        Some(RTCPeerConnectionState::Disconnected) => {
-                            pending_network_switch = None;
-                            tracing::warn!("primary peer temporarily disconnected; keeping the ICE session");
-                        }
-                        Some(RTCPeerConnectionState::Failed) => {
-                            break Err(SignalFailure::Peer(
-                                "native WebRTC ICE connection failed (3021)".into(),
-                            )
-                            .into());
-                        }
-                        Some(RTCPeerConnectionState::Closed) => {
-                            self.transport.set_controlling(false);
-                            if shutdown_seen && slots.is_empty() {
-                                break Ok(());
-                            }
-                        }
-                        None => {}
-                        Some(_) => {}
                     }
                 }
             }
         };
         tracing::info!(error = ?result.as_ref().err(), "room socket loop finished");
-        for slot in &slots {
+        let shared_failure = result.as_ref().err().map(|error| {
+            error
+                .downcast_ref::<SignalFailure>()
+                .map(|failure| anyhow::Error::new(failure.clone()))
+                .unwrap_or_else(|| anyhow!("{error:#}"))
+        });
+        for mut slot in slots {
+            slot.watcher_stop.cancel();
+            if let Some(ended) = slot.ended.take() {
+                let notify = match &shared_failure {
+                    Some(failure) => Err(failure
+                        .downcast_ref::<SignalFailure>()
+                        .map(|f| anyhow::Error::new(f.clone()))
+                        .unwrap_or_else(|| anyhow!("{failure:#}"))),
+                    None => Ok(()),
+                };
+                let _ = ended.send(notify);
+            }
             let _ = slot.peer.close().await;
         }
         self.transport.set_controlling(false);

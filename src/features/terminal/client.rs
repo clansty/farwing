@@ -91,24 +91,12 @@ impl Transport {
 
 /// 一条已经握手完成的终端连接。
 ///
-/// 终端要么是本机第一条会话（走自己的 `kind = 8` 连接），要么搭在已经开着的
-/// 观看会话上——房间按设备分配，再 join 一次会把观看那条踢掉。
+/// 统一经 `ControllerConnection::connect_terminal` 复用或创建设备房间，
+/// 关闭时通过共享会话只摘掉自己的那一路，房间里的其他会话不受影响。
 pub(crate) struct Connection {
-    inner: Option<ControllerConnection>,
-    peer: Option<Arc<crate::transport::rtc::NativePeer>>,
-    /// 搭在房间上时，关闭会把自己那一路摘掉，房间里的其他会话不受影响。
-    room: Option<(
-        tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
-        String,
-    )>,
+    inner: ControllerConnection,
     transport: Arc<Transport>,
     frames: mpsc::UnboundedReceiver<Frame>,
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.detach();
-    }
 }
 
 impl Connection {
@@ -120,36 +108,6 @@ impl Connection {
         takeover: Option<crate::session::controller::takeover::Approval>,
     ) -> Result<Self> {
         let current = validate_target(client, device).await?;
-        let display = crate::media::detect_local_display()
-            .unwrap_or(crate::media::LocalDisplayInfo::FALLBACK);
-        let profile = options.resolve(display)?;
-        // 观看会话开着时，终端搭在它的信令 socket 上再开一路，房间共用。
-        if let Some(result) = crate::session::controller::attach_terminal(
-            &client.device_id(),
-            &current.device_id,
-            &client.device_id(),
-            profile,
-            options.transport,
-            cancel,
-        )
-        .await
-        {
-            let (room, attached) = result?;
-            let peer = attached.peer;
-            let ice_id = attached.ice_id;
-            let transport = peer.terminal_transport();
-            let frames = transport
-                .take_frames()
-                .context("终端通道已经绑定过另一条连接")?;
-            transport.wait_open(cancel).await?;
-            return Ok(Self {
-                inner: None,
-                peer: Some(peer),
-                room: Some((room, ice_id)),
-                transport,
-                frames,
-            });
-        }
         let policy = client
             .feature_catalog()
             .policy(current.platform, &current.version_name);
@@ -161,11 +119,12 @@ impl Connection {
         let frames = transport
             .take_frames()
             .context("终端通道已经绑定过另一条连接")?;
-        transport.wait_open(cancel).await?;
+        if let Err(error) = transport.wait_open(cancel).await {
+            let _ = inner.close().await;
+            return Err(error);
+        }
         Ok(Self {
-            inner: Some(inner),
-            peer: None,
-            room: None,
+            inner,
             transport,
             frames,
         })
@@ -189,33 +148,12 @@ impl Connection {
     }
 
     pub(crate) fn alive(&self) -> bool {
-        self.peer.as_ref().is_some_and(|peer| {
-            peer.connection_state()
-                == webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connected
-        })
+        self.inner.alive()
     }
 
-    /// 把自己这一路从房间里摘掉；房间里的其他会话不受影响。
-    fn detach(&mut self) {
-        if let Some((room, ice_id)) = self.room.take() {
-            let _ = room.send(crate::transport::signal::RoomRequest::Detach { ice_id });
-        }
-    }
-
-    pub(crate) async fn close(mut self) -> Result<()> {
-        let inner = self.inner.take();
-        let peer = self.peer.take();
-        self.detach();
-        match inner {
-            Some(inner) => inner.close().await,
-            None => {
-                self.transport.close();
-                match peer {
-                    Some(peer) => peer.close().await,
-                    None => Ok(()),
-                }
-            }
-        }
+    pub(crate) async fn close(self) -> Result<()> {
+        self.transport.close();
+        self.inner.close().await
     }
 }
 

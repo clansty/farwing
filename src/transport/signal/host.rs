@@ -9,8 +9,10 @@ pub(crate) enum Event {
     SystemPower,
     Change,
     Candidate(RTCIceCandidateInit),
+    TerminalCandidate(RTCIceCandidateInit),
     Poll,
     Prepared(Result<PreparedPeer>),
+    TerminalPrepared(Result<PreparedPeer>),
     Power(crate::features::host::power::Event),
 }
 pub(crate) struct PreparedPeer {
@@ -27,6 +29,56 @@ impl Drop for PendingPeer {
         self.cancel.cancel();
     }
 }
+#[derive(Default)]
+struct TerminalSlot {
+    peer: Option<Peer>,
+    preparing: Option<PendingPeer>,
+    early_soac: std::collections::VecDeque<Value>,
+    device_id: String,
+    client_id: String,
+    ice_id: String,
+    app_control_id: String,
+}
+impl TerminalSlot {
+    fn matches_soac(
+        &self,
+        client_id: Option<&str>,
+        ice_id: Option<&str>,
+        app_control_id: Option<&str>,
+    ) -> bool {
+        !self.ice_id.is_empty()
+            && client_id.is_none_or(|id| id == self.client_id)
+            && ice_id == Some(self.ice_id.as_str())
+            && app_control_id.is_none_or(|id| id == self.app_control_id)
+    }
+    fn matches_release(&self, value: &Value) -> bool {
+        !self.ice_id.is_empty()
+            && value.get("ice_id").and_then(Value::as_str) == Some(self.ice_id.as_str())
+            && value
+                .get("app_control_id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id == self.app_control_id)
+            && value
+                .get("client_id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id == self.client_id)
+    }
+    async fn cancel_preparation(&mut self) {
+        if let Some(mut pending) = self.preparing.take() {
+            pending.cancel.cancel();
+            if let Ok(Ok(prepared)) = (&mut pending.task).await {
+                prepared.peer.close().await;
+            }
+        }
+        self.early_soac.clear();
+    }
+    async fn close_peer(&mut self) {
+        self.cancel_preparation().await;
+        if let Some(peer) = self.peer.take() {
+            peer.close().await;
+        }
+    }
+}
 pub(crate) struct Session {
     system_power: tokio::sync::watch::Receiver<crate::platform::suspend::State>,
     preferred_codec: Option<i32>,
@@ -38,12 +90,15 @@ pub(crate) struct Session {
     peer: Option<Peer>,
     preparing: Option<PendingPeer>,
     early_soac: std::collections::VecDeque<Value>,
+    primary_device_id: String,
+    primary_assistance: bool,
     client_id: String,
     ice_id: String,
     app_control_id: String,
     initialized: bool,
     capabilities: Vec<crate::features::host::format::Capability>,
     active_encoder: Option<Vec<(usize, i32, (u32, u32), String)>>,
+    terminal: TerminalSlot,
 }
 impl Session {
     pub(crate) fn new(client: crate::session::host_client::HostClient) -> Result<Self> {
@@ -58,12 +113,15 @@ impl Session {
             peer: None,
             preparing: None,
             early_soac: Default::default(),
+            primary_device_id: String::new(),
+            primary_assistance: false,
             client_id: String::new(),
             ice_id: String::new(),
             app_control_id: String::new(),
             initialized: false,
             capabilities: Vec::new(),
             active_encoder: None,
+            terminal: TerminalSlot::default(),
         })
     }
     pub(crate) async fn next(&mut self) -> Event {
@@ -77,8 +135,12 @@ impl Session {
             event=self.power.next()=>Event::Power(event),
             _=self.desired.changed()=>Event::Change,
             result=async { match &mut self.preparing { Some(p)=>(&mut p.task).await, None=>pending().await } }=>Event::Prepared(result.context("被控准备任务中断").and_then(|r|r)),
+            result=async { match &mut self.terminal.preparing { Some(p)=>(&mut p.task).await, None=>pending().await } }=>Event::TerminalPrepared(result.context("被控终端准备任务中断").and_then(|r|r)),
             candidate=async {match &mut self.peer {Some(peer)=>peer.candidates.recv().await,None=>pending().await}}=>{
                 candidate.map_or(Event::Poll,Event::Candidate)
+            },
+            candidate=async {match &mut self.terminal.peer {Some(peer)=>peer.candidates.recv().await,None=>pending().await}}=>{
+                candidate.map_or(Event::Poll,Event::TerminalCandidate)
             },
             _=tokio::time::sleep(Duration::from_millis(250))=>Event::Poll,
         }
@@ -162,6 +224,47 @@ impl Session {
                     }
                 }
             }
+            Event::TerminalPrepared(result) => {
+                if let Some(mut pending) = self.terminal.preparing.take() {
+                    pending.cancel = tokio_util::sync::CancellationToken::new();
+                }
+                match result {
+                    Ok(prepared)
+                        if self.client.is_active()
+                            && self.client.host.requested()
+                            && !prepared.peer.access_revoked() =>
+                    {
+                        self.terminal.peer = Some(prepared.peer);
+                        self.send_terminal_capability(signal).await?;
+                        while let Some(data) = self.terminal.early_soac.pop_front() {
+                            if let Some(peer) = self.terminal.peer.as_ref() {
+                                Self::send_soac_for(
+                                    peer,
+                                    &self.terminal.client_id,
+                                    &self.terminal.ice_id,
+                                    &self.terminal.app_control_id,
+                                    &data,
+                                    signal,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                    Ok(prepared) => prepared.peer.close().await,
+                    Err(error) => {
+                        tracing::warn!(error=%format!("{error:#}"),"host terminal connection preparation failed");
+                        // 只有主桌面会话不活跃时才发 clear_out，避免误断正在看的远程桌面。
+                        if self.peer.is_none() && self.preparing.is_none() {
+                            Self::notify_termination(signal).await;
+                            if let Some(lease) = &self.authorization {
+                                lease.fail(format!("无法建立被控终端连接：{error:#}"));
+                            }
+                        }
+                        self.terminal.early_soac.clear();
+                        return Ok(());
+                    }
+                }
+            }
             Event::Change => {
                 let started = std::time::Instant::now();
                 let request = self.desired.borrow_and_update().clone();
@@ -223,6 +326,19 @@ impl Session {
                 };
                 let payload = serde_json::json!({"client_id":self.client_id,"data":{
                     "app_control_id":self.app_control_id,"ice_id":self.ice_id,"ice_network_type":0,"type":"candidate","candidate":candidate}});
+                signal
+                    .send_text(encode_event("soac", &[payload], None)?)
+                    .await?;
+            }
+            Event::TerminalCandidate(candidate) => {
+                let Some(peer) = self.terminal.peer.as_ref() else {
+                    return Ok(());
+                };
+                let Some(candidate) = peer.local_candidate(candidate).await else {
+                    return Ok(());
+                };
+                let payload = serde_json::json!({"client_id":self.terminal.client_id,"data":{
+                    "app_control_id":self.terminal.app_control_id,"ice_id":self.terminal.ice_id,"ice_network_type":0,"type":"candidate","candidate":candidate}});
                 signal
                     .send_text(encode_event("soac", &[payload], None)?)
                     .await?;
@@ -305,6 +421,15 @@ impl Session {
                     if let Some(peer) = self.peer.take() {
                         peer.close().await;
                     }
+                }
+                if self
+                    .terminal
+                    .peer
+                    .as_ref()
+                    .is_some_and(|peer| peer.access_revoked() || peer.ended())
+                {
+                    // 终端独立关闭时不发 clear_out 也不清主桌面媒体缓存。
+                    self.terminal.close_peer().await;
                 }
             }
         }
@@ -478,11 +603,32 @@ impl Session {
                     !terminal_only || authorization.terminal_allowed(),
                     "本机未允许终端"
                 );
-                self.cancel_preparation().await;
-                if let Some(peer) = self.peer.take() {
-                    peer.close().await;
-                }
-                let owner = authorization.peer_lease()?;
+                let owner = if terminal_only {
+                    // 来自同一主控设备的桌面会话保持不动；来自其他设备或远程协助的主会话先结束。
+                    if (self.peer.is_some() || self.preparing.is_some())
+                        && (self.primary_assistance
+                            || (!self.primary_device_id.is_empty()
+                                && self.primary_device_id != options.device_id))
+                    {
+                        self.end_primary_control(signal).await;
+                    }
+                    self.terminal.close_peer().await;
+                    authorization.terminal_lease()?
+                } else {
+                    // 非终端连接允许同主控设备的终端会话继续运行；跨设备或远程协助时再停掉终端。
+                    if (self.terminal.peer.is_some() || self.terminal.preparing.is_some())
+                        && (options.connect_type == 2
+                            || (!self.terminal.device_id.is_empty()
+                                && self.terminal.device_id != options.device_id))
+                    {
+                        self.terminal.close_peer().await;
+                    }
+                    self.cancel_preparation().await;
+                    if let Some(peer) = self.peer.take() {
+                        peer.close().await;
+                    }
+                    authorization.peer_lease()?
+                };
                 owner.controller(&options.device_id, &client_id, terminal_only);
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let lease = owner.with_cancellation(cancel.clone());
@@ -505,6 +651,8 @@ impl Session {
                     .unwrap_or(false);
                 let network = crate::features::host::network::Policy::from_signal(value);
                 let configuration_client = self.client.clone();
+                let device_id = options.device_id.clone();
+                let assistance = options.connect_type == 2;
                 let task = tokio::spawn(async move {
                     let preparation_started = std::time::Instant::now();
                     let result = async {
@@ -619,76 +767,101 @@ impl Session {
                     }
                     result
                 });
-                self.client_id = client_id;
-                self.ice_id = ice_id;
-                self.app_control_id = app_control_id;
-                self.preparing = Some(PendingPeer { cancel, task });
-                authorization.update(true, false, "正在准备被控画面…");
+                if terminal_only {
+                    self.terminal.device_id = device_id;
+                    self.terminal.client_id = client_id;
+                    self.terminal.ice_id = ice_id;
+                    self.terminal.app_control_id = app_control_id;
+                    self.terminal.preparing = Some(PendingPeer { cancel, task });
+                    if self.peer.is_none() && self.preparing.is_none() {
+                        authorization.update(true, false, "正在准备被控终端…");
+                    }
+                } else {
+                    self.primary_device_id = device_id;
+                    self.primary_assistance = assistance;
+                    self.client_id = client_id;
+                    self.ice_id = ice_id;
+                    self.app_control_id = app_control_id;
+                    self.preparing = Some(PendingPeer { cancel, task });
+                    authorization.update(true, false, "正在准备被控画面…");
+                }
             }
             "soac" => {
                 let value = args.first().context("缺少SOAC")?;
-                if value
-                    .get("client_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id != self.client_id)
-                {
-                    return Ok(());
-                }
+                let client_id = value.get("client_id").and_then(Value::as_str);
                 let data = value.get("data").context("缺少SOAC data")?;
-                if data.get("ice_id").and_then(Value::as_str) != Some(self.ice_id.as_str())
-                    || data
-                        .get("app_control_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| id != self.app_control_id)
-                {
-                    return Ok(());
-                }
-                if self.preparing.is_some() {
-                    let bytes: usize = self.early_soac.iter().map(|v| v.to_string().len()).sum();
-                    anyhow::ensure!(
-                        self.early_soac.len() < 256
-                            && bytes + data.to_string().len() <= 8 * 1024 * 1024,
-                        "提前协商数据过多"
-                    );
-                    self.early_soac.push_back(data.clone());
+                let ice_id = data.get("ice_id").and_then(Value::as_str);
+                let app_control_id = data.get("app_control_id").and_then(Value::as_str);
+                let matches_primary = !self.ice_id.is_empty()
+                    && client_id.is_none_or(|id| id == self.client_id)
+                    && ice_id == Some(self.ice_id.as_str())
+                    && app_control_id.is_none_or(|id| id == self.app_control_id);
+                if matches_primary {
+                    if self.preparing.is_some() {
+                        let bytes: usize = self.early_soac.iter().map(|v| v.to_string().len()).sum();
+                        anyhow::ensure!(
+                            self.early_soac.len() < 256
+                                && bytes + data.to_string().len() <= 8 * 1024 * 1024,
+                            "提前协商数据过多"
+                        );
+                        self.early_soac.push_back(data.clone());
+                    } else {
+                        self.soac(data, signal).await?;
+                    }
+                } else if self.terminal.matches_soac(client_id, ice_id, app_control_id) {
+                    if self.terminal.preparing.is_some() {
+                        let bytes: usize = self
+                            .terminal
+                            .early_soac
+                            .iter()
+                            .map(|v| v.to_string().len())
+                            .sum();
+                        anyhow::ensure!(
+                            self.terminal.early_soac.len() < 256
+                                && bytes + data.to_string().len() <= 8 * 1024 * 1024,
+                            "提前协商数据过多"
+                        );
+                        self.terminal.early_soac.push_back(data.clone());
+                    } else if let Some(peer) = self.terminal.peer.as_ref() {
+                        Self::send_soac_for(
+                            peer,
+                            &self.terminal.client_id,
+                            &self.terminal.ice_id,
+                            &self.terminal.app_control_id,
+                            data,
+                            signal,
+                        )
+                        .await?;
+                    }
                 } else {
-                    self.soac(data, signal).await?;
+                    return Ok(());
                 }
             }
             "left" | "released" => {
                 // AFE890 installs the same AFB1F0 consumer for both events;
                 // AA81A0 requires a nonempty ice_id before releasing a peer.
-                if args
-                    .first()
-                    .and_then(|v| v.get("ice_id"))
-                    .and_then(Value::as_str)
-                    != Some(self.ice_id.as_str())
-                    || self.ice_id.is_empty()
-                {
+                let Some(arg) = args.first() else {
                     return Ok(());
-                }
-                if args.first().is_some_and(|v| {
-                    v.get("ice_id")
+                };
+                let matches_primary = !self.ice_id.is_empty()
+                    && arg.get("ice_id").and_then(Value::as_str) == Some(self.ice_id.as_str())
+                    && arg
+                        .get("app_control_id")
                         .and_then(Value::as_str)
-                        .is_some_and(|id| id != self.ice_id)
-                        || v.get("app_control_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| id != self.app_control_id)
-                }) {
-                    return Ok(());
-                }
-                if args
-                    .first()
-                    .and_then(|v| v.get("client_id"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id != self.client_id)
-                {
-                    return Ok(());
-                }
-                self.cancel_preparation().await;
-                if let Some(peer) = self.peer.take() {
-                    tracing::info!(event, "host matching signaling release received");
-                    peer.close().await;
+                        .is_none_or(|id| id == self.app_control_id)
+                    && arg
+                        .get("client_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id == self.client_id);
+                if matches_primary {
+                    self.cancel_preparation().await;
+                    if let Some(peer) = self.peer.take() {
+                        tracing::info!(event, "host matching signaling release received");
+                        peer.close().await;
+                    }
+                } else if self.terminal.matches_release(arg) {
+                    tracing::info!(event, "host terminal matching signaling release received");
+                    self.terminal.close_peer().await;
                 }
             }
             _ => {}
@@ -697,6 +870,24 @@ impl Session {
     }
     async fn soac(&self, data: &Value, signal: &mut SignalSession) -> Result<()> {
         let peer = self.peer.as_ref().context("没有活动被控会话")?;
+        Self::send_soac_for(
+            peer,
+            &self.client_id,
+            &self.ice_id,
+            &self.app_control_id,
+            data,
+            signal,
+        )
+        .await
+    }
+    async fn send_soac_for(
+        peer: &Peer,
+        client_id: &str,
+        ice_id: &str,
+        app_control_id: &str,
+        data: &Value,
+        signal: &mut SignalSession,
+    ) -> Result<()> {
         match data.get("type").and_then(Value::as_str) {
             Some("offer" | "restart_ice") => {
                 let sdp = data
@@ -711,8 +902,8 @@ impl Session {
                     .unwrap_or(0);
                 let answer = peer.answer(sdp.to_owned(), restart, network_type).await?;
                 let attachment = gzip_sdp(&answer)?;
-                let payload = serde_json::json!({"client_id":self.client_id,"data":{"app_control_id":self.app_control_id,
-                            "ice_id":self.ice_id,"type":if restart {"restart_ice"} else {"answer"},"ice_network_type":network_type,
+                let payload = serde_json::json!({"client_id":client_id,"data":{"app_control_id":app_control_id,
+                            "ice_id":ice_id,"type":if restart {"restart_ice"} else {"answer"},"ice_network_type":network_type,
                             "sdp":"","gzip_sdp":{"_placeholder":true,"num":0}}});
                 signal.send_binary_packet(
                     encode_binary_event("soac", &[payload], None, 1)?,
@@ -755,7 +946,7 @@ impl Session {
         }
         Ok(())
     }
-    async fn end_control(&mut self, signal: &mut SignalSession) {
+    async fn end_primary_control(&mut self, signal: &mut SignalSession) {
         if self.preparing.is_some() {
             Self::notify_termination(signal).await;
             self.cancel_preparation().await;
@@ -765,6 +956,10 @@ impl Session {
         };
         Self::notify_termination(signal).await;
         peer.close().await;
+    }
+    async fn end_control(&mut self, signal: &mut SignalSession) {
+        self.terminal.close_peer().await;
+        self.end_primary_control(signal).await;
     }
 
     async fn notify_termination(signal: &mut SignalSession) {
@@ -805,7 +1000,29 @@ impl Session {
         self.active_displays = Some(displays);
         Ok(())
     }
+    async fn send_terminal_capability(&mut self, signal: &mut SignalSession) -> Result<()> {
+        let capability = crate::protocol::capability::DeviceCapability {
+            preferred_codec: None,
+            openuuyc_sdr_10bit: true,
+            openuuyc_av1_visible_size: true,
+            openuuyc_window_atlas: cfg!(windows),
+            ice_id: self.terminal.ice_id.clone(),
+            display_info: self
+                .terminal
+                .peer
+                .as_ref()
+                .context("缺少被控终端会话")?
+                .displays(),
+            video_codec_capability: Vec::new(),
+        };
+        let payload = serde_json::json!({"client_id":self.terminal.client_id,"data":{"type":"device_capability","device_capability":capability}});
+        signal
+            .send_text(encode_event("forward_setting", &[payload], None)?)
+            .await?;
+        Ok(())
+    }
     pub(crate) async fn close(mut self) {
+        self.terminal.close_peer().await;
         self.cancel_preparation().await;
         if let Some(peer) = self.peer.take() {
             tracing::info!("host signaling owner closing active media session");

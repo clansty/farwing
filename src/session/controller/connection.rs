@@ -197,211 +197,229 @@ impl ResolvedConnection {
         report_progress(reporter, 3, "创建远程会话", "正在创建会话并获取信令凭据");
         // 本机已经在这台设备上有房间（比如终端先连）时不再 join：第二次 join 会
         // 让服务端释放那个房间，先连的那条随之断开。
-        let reuse_room = self.assist.is_none() && shared::room(&key).is_some();
-        if reuse_room {
-            tracing::info!("reusing the room of this device's existing session");
-        }
-        let room = if let Some(assist) = &mut self.assist {
-            let reply = assist
-                .join(&self.client, &self.controller_device_id, reporter, cancel)
-                .await?;
-            self.target_device_id = reply.publisher_device_id.clone();
-            self.target_platform = reply.publisher_platform;
-            self.target_version = reply.publisher_version_name.clone();
-            if !reply.device_name.is_empty() {
-                self.summary.alias = reply.device_name.clone();
+        let (mut connection, persistence_error, audio_persistence_error) = loop {
+            let reuse_room = self.assist.is_none() && shared::room(&key).is_some();
+            if reuse_room {
+                tracing::info!("reusing the room of this device's existing session");
             }
-            Some(RoomSession::from_assist(&reply))
-        } else if reuse_room {
-            None
-        } else {
-            // Consume before dispatch. Neither API failure nor a later room
-            // reconnect may reuse this user confirmation.
-            let force_join = if let Some(approval) = self.takeover.take() {
-                cancellable(
-                    cancel,
-                    approval.verify(&self.client, &self.target_device_id),
-                )
-                .await?
+            let room = if let Some(assist) = &mut self.assist {
+                let reply = assist
+                    .join(&self.client, &self.controller_device_id, reporter, cancel)
+                    .await?;
+                self.target_device_id = reply.publisher_device_id.clone();
+                self.target_platform = reply.publisher_platform;
+                self.target_version = reply.publisher_version_name.clone();
+                if !reply.device_name.is_empty() {
+                    self.summary.alias = reply.device_name.clone();
+                }
+                Some(RoomSession::from_assist(&reply))
+            } else if reuse_room {
+                None
             } else {
-                false
-            };
-            let joined = loop {
-                match cancellable(
-                    cancel,
-                    self.client.join_device(&self.target_device_id, force_join),
-                )
-                .await
-                {
-                    Ok(room) => break room,
-                    Err(error) => {
-                        if force_join {
-                            return Err(error).context(
-                                "接管请求未确认成功，未自动重试；请刷新设备状态后重新确认",
+                // Consume before dispatch. Neither API failure nor a later room
+                // reconnect may reuse this user confirmation.
+                let force_join = if let Some(approval) = self.takeover.take() {
+                    cancellable(
+                        cancel,
+                        approval.verify(&self.client, &self.target_device_id),
+                    )
+                    .await?
+                } else {
+                    false
+                };
+                let joined = loop {
+                    match cancellable(
+                        cancel,
+                        self.client.join_device(&self.target_device_id, force_join),
+                    )
+                    .await
+                    {
+                        Ok(room) => break room,
+                        Err(error) => {
+                            if force_join {
+                                return Err(error).context(
+                                    "接管请求未确认成功，未自动重试；请刷新设备状态后重新确认",
+                                );
+                            }
+                            // F890D0: only retry the API outcomes classified by the
+                            // official device-join owner; retries never force a takeover.
+                            let retryable = error.downcast_ref::<ApiFailure>().is_some_and(|failure| {
+                                !matches!(failure.code, -1 | 1120 | 2002 | 2006 | 2007 | 4042)
+                            });
+                            if cancel.is_cancelled() || !retryable || *retries >= 5 {
+                                return Err(error);
+                            }
+                            *retries += 1;
+                            report_progress(
+                                reporter,
+                                3,
+                                "重新请求房间",
+                                format!("{error}；3 秒后重试（{retries}/5）"),
                             );
+                            cancellable(cancel, async {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                Ok(())
+                            })
+                            .await?;
                         }
-                        // F890D0: only retry the API outcomes classified by the
-                        // official device-join owner; retries never force a takeover.
-                        let retryable = error.downcast_ref::<ApiFailure>().is_some_and(|failure| {
-                            !matches!(failure.code, -1 | 1120 | 2002 | 2006 | 2007 | 4042)
-                        });
-                        if cancel.is_cancelled() || !retryable || *retries >= 5 {
-                            return Err(error);
-                        }
-                        *retries += 1;
-                        report_progress(
-                            reporter,
-                            3,
-                            "重新请求房间",
-                            format!("{error}；3 秒后重试（{retries}/5）"),
-                        );
-                        cancellable(cancel, async {
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                            Ok(())
-                        })
-                        .await?;
+                    }
+                };
+                Some(joined)
+            };
+            let expiration = room
+                .as_ref()
+                .filter(|room| room.international_connect)
+                .map(|_| self.client.membership.cross_border_room());
+            if self.refresh_after_upgrade {
+                // Rejoining the room establishes that the target is back online.
+                // Refresh its real version before rebuilding feature policy.
+                let devices = cancellable(cancel, self.client.list_devices()).await?;
+                let device = devices
+                    .my_binded_devices
+                    .iter()
+                    .find(|device| device.device_id == self.target_device_id)
+                    .context("更新后的设备已不在当前账号中")?;
+                anyhow::ensure!(
+                    device.platform == self.target_platform,
+                    "更新后的设备类型已变化"
+                );
+                self.target_version = device.version_name.clone();
+                self.refresh_after_upgrade = false;
+                self.waiting_for_session = false;
+            }
+            let bitrate_limit = if room.as_ref().is_some_and(|room| room.international_connect) {
+                match cancellable(cancel, self.client.international_bitrate_limit()).await {
+                    Ok(limit) => limit,
+                    Err(error) if cancel.is_cancelled() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error,"international bitrate configuration unavailable");
+                        None
                     }
                 }
+            } else {
+                None
             };
-            Some(joined)
-        };
-        let expiration = room
-            .as_ref()
-            .filter(|room| room.international_connect)
-            .map(|_| self.client.membership.cross_border_room());
-        if self.refresh_after_upgrade {
-            // Rejoining the room establishes that the target is back online.
-            // Refresh its real version before rebuilding feature policy.
-            let devices = cancellable(cancel, self.client.list_devices()).await?;
-            let device = devices
-                .my_binded_devices
-                .iter()
-                .find(|device| device.device_id == self.target_device_id)
-                .context("更新后的设备已不在当前账号中")?;
-            anyhow::ensure!(
-                device.platform == self.target_platform,
-                "更新后的设备类型已变化"
-            );
-            self.target_version = device.version_name.clone();
-            self.refresh_after_upgrade = false;
-            self.waiting_for_session = false;
-        }
-        let bitrate_limit = if room.as_ref().is_some_and(|room| room.international_connect) {
-            match cancellable(cancel, self.client.international_bitrate_limit()).await {
-                Ok(limit) => limit,
-                Err(error) if cancel.is_cancelled() => return Err(error),
+            let mut persistence_error = None;
+            let store = match self.client.viewing_settings_store(&self.target_device_id) {
+                Ok(store) => Some(store),
                 Err(error) => {
-                    tracing::warn!(%error,"international bitrate configuration unavailable");
+                    persistence_error = Some(error.to_string());
                     None
                 }
-            }
-        } else {
-            None
-        };
-        let mut persistence_error = None;
-        let store = match self.client.viewing_settings_store(&self.target_device_id) {
-            Ok(store) => Some(store),
-            Err(error) => {
-                persistence_error = Some(error.to_string());
-                None
-            }
-        };
-        self.profile.codec = self.default_codec;
-        if !self.default_codec.restricted()
-            && let Some(store) = &store
-        {
-            match cancellable(cancel, store.load_device()).await {
-                Ok(saved) => {
-                    if let Some(codec) = saved.codec {
-                        self.profile.codec = codec;
-                    }
-                }
-                Err(error) if cancel.is_cancelled() => return Err(error),
-                Err(error) => persistence_error = Some(error.to_string()),
-            }
-        }
-        self.summary.codec = self.profile.codec.label();
-        if self.preferences.is_none()
-            && let Some(store) = &store
-        {
-            match cancellable(cancel, store.load()).await {
-                Ok(Some(settings)) => {
-                    self.preferences = Some(
-                        crate::features::stream_control::StreamControlPreferences::from_saved(
-                            settings,
-                            self.profile,
-                        ),
-                    )
-                }
-                Ok(None) => {}
-                Err(error) if cancel.is_cancelled() => return Err(error),
-                Err(error) => persistence_error = Some(error.to_string()),
-            }
-        }
-        if let Some(preferences) = self.preferences.as_mut() {
-            preferences.custom_bitrate_limit = bitrate_limit;
-        }
-        let mut audio_persistence_error = None;
-        if self.audio_preferences.is_none() {
-            let mut audio = crate::media::audio::AudioSettings {
-                volume: 100,
-                muted: false,
             };
-            if let Some(store) = &store {
-                match cancellable(cancel, store.load_audio()).await {
-                    Ok(Some(saved)) => {
-                        tracing::debug!(?saved, "loaded audio settings for this device");
-                        audio = saved;
+            self.profile.codec = self.default_codec;
+            if !self.default_codec.restricted()
+                && let Some(store) = &store
+            {
+                match cancellable(cancel, store.load_device()).await {
+                    Ok(saved) => {
+                        if let Some(codec) = saved.codec {
+                            self.profile.codec = codec;
+                        }
+                    }
+                    Err(error) if cancel.is_cancelled() => return Err(error),
+                    Err(error) => persistence_error = Some(error.to_string()),
+                }
+            }
+            self.summary.codec = self.profile.codec.label();
+            if self.preferences.is_none()
+                && let Some(store) = &store
+            {
+                match cancellable(cancel, store.load()).await {
+                    Ok(Some(settings)) => {
+                        self.preferences = Some(
+                            crate::features::stream_control::StreamControlPreferences::from_saved(
+                                settings,
+                                self.profile,
+                            ),
+                        )
                     }
                     Ok(None) => {}
                     Err(error) if cancel.is_cancelled() => return Err(error),
-                    Err(error) => audio_persistence_error = Some(error.to_string()),
+                    Err(error) => persistence_error = Some(error.to_string()),
                 }
             }
-            // Startup --mute is temporary; only subsequent user edits persist.
-            audio.muted |= self.profile.muted;
-            self.audio_preferences = Some(audio);
-        }
-        if let Some(preferences) = self.preferences {
-            self.profile.stream_fps = preferences
-                .settings
-                .frame_rate
-                .value(self.profile.local_display);
-            self.profile.decoder_fps_cap = self
-                .profile
-                .local_display
-                .refresh_hz
-                .max(self.profile.stream_fps);
-            self.summary.stream_fps = self.profile.stream_fps;
-        }
+            if let Some(preferences) = self.preferences.as_mut() {
+                preferences.custom_bitrate_limit = bitrate_limit;
+            }
+            let mut audio_persistence_error = None;
+            if self.audio_preferences.is_none() {
+                let mut audio = crate::media::audio::AudioSettings {
+                    volume: 100,
+                    muted: false,
+                };
+                if let Some(store) = &store {
+                    match cancellable(cancel, store.load_audio()).await {
+                        Ok(Some(saved)) => {
+                            tracing::debug!(?saved, "loaded audio settings for this device");
+                            audio = saved;
+                        }
+                        Ok(None) => {}
+                        Err(error) if cancel.is_cancelled() => return Err(error),
+                        Err(error) => audio_persistence_error = Some(error.to_string()),
+                    }
+                }
+                // Startup --mute is temporary; only subsequent user edits persist.
+                audio.muted |= self.profile.muted;
+                self.audio_preferences = Some(audio);
+            }
+            if let Some(preferences) = self.preferences {
+                self.profile.stream_fps = preferences
+                    .settings
+                    .frame_rate
+                    .value(self.profile.local_display);
+                self.profile.decoder_fps_cap = self
+                    .profile
+                    .local_display
+                    .refresh_hz
+                    .max(self.profile.stream_fps);
+                self.summary.stream_fps = self.profile.stream_fps;
+            }
 
-        let mut connection = ControllerConnection::establish(
-            room,
-            &key,
-            expiration,
-            &self.client,
-            &self.controller_device_id,
-            self.profile,
-            self.client
-                .feature_catalog()
-                .policy(self.target_platform, &self.target_version),
-            if self.assist.is_some() {
-                crate::session::negotiation::ControlConnectType::Assistance
-            } else {
-                crate::session::negotiation::ControlConnectType::Normal
-            },
-            self.transport,
-            self.preferences,
-            self.audio_preferences.expect("resolved audio settings"),
-            reporter,
-            cancel,
-            if self.profile.audio_only || self.profile.window_atlas_only {
-                crate::session::negotiation::ControlPurpose::Audio
-            } else {
-                crate::session::negotiation::ControlPurpose::Viewing
-            },
-        )
-        .await?;
+            let establish = ControllerConnection::establish(
+                room,
+                &key,
+                expiration,
+                &self.client,
+                &self.controller_device_id,
+                self.profile,
+                self.client
+                    .feature_catalog()
+                    .policy(self.target_platform, &self.target_version),
+                if self.assist.is_some() {
+                    crate::session::negotiation::ControlConnectType::Assistance
+                } else {
+                    crate::session::negotiation::ControlConnectType::Normal
+                },
+                self.transport,
+                self.preferences,
+                self.audio_preferences.expect("resolved audio settings"),
+                reporter,
+                cancel,
+                if self.profile.audio_only || self.profile.window_atlas_only {
+                    crate::session::negotiation::ControlPurpose::Audio
+                } else {
+                    crate::session::negotiation::ControlPurpose::Viewing
+                },
+            )
+            .await;
+            match establish {
+                Ok(connection) => {
+                    break (connection, persistence_error, audio_persistence_error);
+                }
+                Err(error)
+                    if reuse_room && !cancel.is_cancelled() && shared::room(&key).is_none() =>
+                {
+                    tracing::info!(%error, "existing room closed before viewer attach; rejoining room");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let store = self
+            .client
+            .viewing_settings_store(&self.target_device_id)
+            .ok();
         let handle = connection.stream_control_handle();
         if self.assist.is_none() {
             shared::register(key, &connection.forwarder.session, self.client.ended());
@@ -416,7 +434,11 @@ impl ResolvedConnection {
                 cancel,
             ));
         }
-        handle.set_custom_bitrate_limit(bitrate_limit);
+        handle.set_custom_bitrate_limit(
+            self.preferences
+                .as_ref()
+                .and_then(|preferences| preferences.custom_bitrate_limit),
+        );
         handle.mouse().set_keyboard_platform(self.target_platform);
         handle.set_persistence_error(persistence_error);
         handle.set_audio_persistence_error(audio_persistence_error);
