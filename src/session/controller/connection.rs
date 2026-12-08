@@ -28,6 +28,8 @@ pub(super) struct ResolvedConnection {
     pub(super) target_platform: i32,
     pub(super) target_version: String,
     pub(super) refresh_after_upgrade: bool,
+    /// 本次重连等待是由系统会话切换（如登录交接）而非远端软件升级触发。
+    pub(super) waiting_for_session: bool,
     pub(super) background: Option<crate::application::wallpaper::Source>,
     pub(super) takeover: Option<takeover::Approval>,
     pub(super) power_epoch: u64,
@@ -66,19 +68,34 @@ impl ResolvedConnection {
                     );
                     return Ok(());
                 }
-                report_progress(
-                    reporter,
-                    1,
-                    "等待被控端更新完成",
-                    "更新尚未完成或被控端正在恢复上线，可关闭窗口取消等待",
-                );
+                if self.waiting_for_session {
+                    report_progress(
+                        reporter,
+                        1,
+                        "等待被控端重新上线",
+                        "被控端切换了系统会话（例如有人登录），重新上线后自动连接，可关闭窗口取消等待",
+                    );
+                } else {
+                    report_progress(
+                        reporter,
+                        1,
+                        "等待被控端更新完成",
+                        "更新尚未完成或被控端正在恢复上线，可关闭窗口取消等待",
+                    );
+                }
                 tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;
             }
         };
         cancellable(cancel, async {
             tokio::time::timeout_at(deadline, operation)
                 .await
-                .context("等待被控端更新完成超时，请稍后重新连接")?
+                .with_context(|| {
+                    if self.waiting_for_session {
+                        "等待被控端重新上线超时，请稍后重新连接"
+                    } else {
+                        "等待被控端更新完成超时，请稍后重新连接"
+                    }
+                })?
         })
         .await
     }
@@ -267,6 +284,7 @@ impl ResolvedConnection {
             );
             self.target_version = device.version_name.clone();
             self.refresh_after_upgrade = false;
+            self.waiting_for_session = false;
         }
         let bitrate_limit = if room.as_ref().is_some_and(|room| room.international_connect) {
             match cancellable(cancel, self.client.international_bitrate_limit()).await {
@@ -583,6 +601,7 @@ pub(super) async fn resolve_connection_with_client(
         target_platform: device.platform,
         target_version: device.version_name.clone(),
         refresh_after_upgrade: false,
+        waiting_for_session: false,
         background: Some(background),
         takeover,
         power_epoch: power.epoch(),

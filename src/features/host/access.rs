@@ -297,6 +297,25 @@ fn clear_session(state: &mut Ownership) {
 }
 
 impl Handle {
+    /// 登录界面服务即将因用户登录桌面而退出时，向当前控制端发送系统会话切换提示
+    /// （ReportError -9），让 OpenUUYC 控制端自动等待新进程上线并无感重连。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn announce_session_change(&self) {
+        let notice = {
+            let state = lock(&self.ownership);
+            (state.status.connected && !state.status.assistance)
+                .then(|| state.update_notice.clone())
+                .flatten()
+        };
+        if let Some(notice) = notice {
+            match notice.send_session_change().await {
+                Ok(()) => tracing::info!("session change announced to the controller"),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "session change notice not delivered")
+                }
+            }
+        }
+    }
     pub(crate) async fn prepare_update(&self) -> anyhow::Result<()> {
         let notice = {
             let mut state = lock(&self.ownership);

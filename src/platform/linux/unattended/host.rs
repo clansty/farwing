@@ -59,6 +59,14 @@ async fn serve() -> Result<()> {
     result
 }
 
+/// seat0 当前前台已切换为用户桌面会话而非登录界面。
+fn user_logged_in() -> bool {
+    super::logind::seat0_active()
+        .ok()
+        .flatten()
+        .is_some_and(|session| session.class == "user")
+}
+
 async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
     while !stop.is_cancelled() {
         let client = HostClient::from(Arc::new(
@@ -96,6 +104,10 @@ async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
             if presence.task.is_finished() {
                 break;
             }
+        }
+        // 因用户登录桌面而被叫停时通知在连控制端进入重连等待，由桌面端无缝接手。
+        if stop.is_cancelled() && user_logged_in() {
+            client.host.announce_session_change().await;
         }
         preparation.cancel();
         let _ = preparing.await;

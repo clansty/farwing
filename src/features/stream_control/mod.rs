@@ -79,6 +79,9 @@ const DEFAULT_CUSTOM_BITRATE_MBPS: u32 = 30;
 pub const MAX_CUSTOM_BITRATE_MBPS: u32 = 500;
 const CAPTURE_RESULT_FPS_ADJUSTED: i32 = -3;
 
+/// 收到系统会话切换通知（ReportError -9）后多长时间内的退房视为交接而非普通断开。
+const SESSION_CHANGE_RECONNECT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamQuality {
@@ -442,6 +445,8 @@ struct StreamControlState {
     custom_bitrate_limit: u32,
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, &'static str)>,
+    /// 上一次收到系统会话变化通知（ReportError -9）的时刻。
+    session_changed_at: Option<Instant>,
     device_preferences: crate::features::viewing_settings::DevicePreferences,
     device_preferences_loaded: bool,
     device_preference_updates:
@@ -535,6 +540,7 @@ impl StreamControlHandle {
             device_persistence_error: None,
             restore_input_pending: false,
             remote_notice: None,
+            session_changed_at: None,
             remote_cursor: cursor.clone(),
             peer_mouse_relative: None,
             guessed_relative: false,
@@ -872,6 +878,13 @@ impl StreamControlHandle {
 
     pub(crate) fn remote_upgrade(&self) -> Option<crate::features::remote_upgrade::RemoteUpgrade> {
         lock(&self.shared).remote_upgrade.clone()
+    }
+
+    /// 对端在不久前报告过系统会话切换（例如 Linux 登录界面服务交接给桌面客户端）。
+    pub(crate) fn session_changed_recently(&self) -> bool {
+        lock(&self.shared)
+            .session_changed_at
+            .is_some_and(|at| at.elapsed() < SESSION_CHANGE_RECONNECT)
     }
 
     pub(crate) fn preference_updates(

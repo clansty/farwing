@@ -366,7 +366,11 @@ pub(super) async fn run_viewer_connection_owner(
                     if update_attempt && !cancel.is_cancelled() && retry_session_failure(&error) && retries<5 {
                         retries+=1;
                         resolved.refresh_after_upgrade=true;
-                        display=update_reconnect_display(&resolved,reporter,cancel,&viewer_sender,&mut retry,update_started.context("更新等待状态已丢失")?).await?;
+                        display = match update_started {
+                            Some(started) => update_reconnect_display(&resolved, reporter, cancel, &viewer_sender, &mut retry, started).await?,
+                            None if resolved.waiting_for_session => session_reconnect_display(&resolved, reporter, cancel, &viewer_sender, &mut retry).await?,
+                            None => anyhow::bail!("更新等待状态已丢失"),
+                        };
                         cancellable(cancel,async {tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;Ok(())}).await?;
                         continue;
                     }
@@ -545,6 +549,26 @@ pub(super) async fn run_viewer_connection_owner(
                 continue;
             }
             if let Some(upgrade) = &upgrade { upgrade.retire(); }
+            if !cancel.is_cancelled() && session_control.session_changed_recently() {
+                // 对端刚报告过系统会话切换随后退房（如 Linux 登录界面服务交接给桌面客户端），
+                // 保持窗口等待被控端重新上线并自动重连。
+                tracing::info!("host left the room after a session change; waiting for it to return");
+                resolved.preferences = Some(session_control.preferences());
+                resolved.audio_preferences = Some(session_control.audio().settings());
+                resolved.refresh_after_upgrade = true;
+                resolved.waiting_for_session = true;
+                resolved.takeover = None;
+                retries = 0;
+                display = session_reconnect_display(
+                    &resolved,
+                    reporter,
+                    cancel,
+                    &viewer_sender,
+                    &mut retry,
+                )
+                .await?;
+                continue;
+            }
             match result {
                 Err(error) if retry_session_failure(&error) => {
                     resolved.preferences = Some(session_control.preferences());
@@ -672,6 +696,55 @@ async fn await_retry(
         .map(Some)
 }
 
+async fn wait_reconnect_display(
+    resolved: &ResolvedConnection,
+    reporter: &mut ConnectionProgressReporter,
+    cancel: &CancellationToken,
+    sender: &std::sync::mpsc::Sender<ViewerWindowEvent>,
+    retry: &mut tokio::sync::mpsc::UnboundedReceiver<RetryRequest>,
+    audio_only: bool,
+    initial_progress: ConnectionProgress,
+    closed_error: &'static str,
+) -> Result<ViewerDisplayHandle> {
+    let (reconnect, display_rx) = window_reconnect(
+        resolved.summary.alias.clone(),
+        audio_only,
+        None,
+        reporter,
+        retry,
+    );
+    reporter(initial_progress);
+    if let Some(background) = resolved.background.clone() {
+        reporter(ConnectionProgress::background(background));
+    }
+    sender.send(reconnect).map_err(|_| anyhow!(closed_error))?;
+    cancellable(cancel, async { display_rx.await.context(closed_error) }).await
+}
+
+async fn session_reconnect_display(
+    resolved: &ResolvedConnection,
+    reporter: &mut ConnectionProgressReporter,
+    cancel: &CancellationToken,
+    sender: &std::sync::mpsc::Sender<ViewerWindowEvent>,
+    retry: &mut tokio::sync::mpsc::UnboundedReceiver<RetryRequest>,
+) -> Result<ViewerDisplayHandle> {
+    wait_reconnect_display(
+        resolved,
+        reporter,
+        cancel,
+        sender,
+        retry,
+        resolved.profile.audio_only,
+        ConnectionProgress::working(
+            1,
+            "等待被控端重新上线",
+            "被控端切换了系统会话（例如有人登录），重新上线后自动连接",
+        ),
+        "等待窗口已关闭",
+    )
+    .await
+}
+
 async fn update_reconnect_display(
     resolved: &ResolvedConnection,
     reporter: &mut ConnectionProgressReporter,
@@ -680,18 +753,16 @@ async fn update_reconnect_display(
     retry: &mut tokio::sync::mpsc::UnboundedReceiver<RetryRequest>,
     update_started: std::time::Instant,
 ) -> Result<ViewerDisplayHandle> {
-    let (reconnect, display_rx) =
-        window_reconnect(resolved.summary.alias.clone(), false, None, reporter, retry);
-    reporter(ConnectionProgress::updating(update_started));
-    if let Some(background) = resolved.background.clone() {
-        reporter(ConnectionProgress::background(background));
-    }
-    sender
-        .send(reconnect)
-        .map_err(|_| anyhow!("更新等待窗口已关闭"))?;
-    cancellable(cancel, async {
-        display_rx.await.context("更新等待窗口已关闭")
-    })
+    wait_reconnect_display(
+        resolved,
+        reporter,
+        cancel,
+        sender,
+        retry,
+        false,
+        ConnectionProgress::updating(update_started),
+        "更新等待窗口已关闭",
+    )
     .await
 }
 

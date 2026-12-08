@@ -139,6 +139,10 @@ struct Api {
 
 impl Api {
     fn get() -> Result<&'static Self> {
+        // 登录界面服务以独立系统用户运行且没有声音服务，禁止加载 libpulse 以免持续报错刷屏。
+        if crate::platform::host_service::resident::is_owner() {
+            anyhow::bail!("登录界面上没有可录制的桌面声音");
+        }
         static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
         API.get_or_init(|| unsafe { Self::load() }.map_err(|error| format!("{error:#}")))
             .as_ref()
