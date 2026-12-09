@@ -76,8 +76,12 @@ pub(super) struct CenterUi {
     pub(super) components: components::Manager,
     page: Page,
     device_lists: [devices::ListUi; 2],
-    detail_id: Option<String>,
+    detail_key: Option<DeviceKey>,
     detail_parent: Page,
+    settings_edition: Edition,
+    assist_edition: Edition,
+    diagnostics_edition: Edition,
+    guest_assist_edition: Edition,
     wallpapers: crate::application::wallpaper::Wallpapers,
     edit: Option<DeviceEdit>,
     power: Option<power::PowerConfirmation>,
@@ -91,23 +95,24 @@ pub(super) struct CenterUi {
     #[cfg(target_os = "linux")]
     login_screen: unattended_linux::ViewState,
     host_assist_password: Option<host_assist::PasswordEditor>,
-    host_assist_settings_open: bool,
+    host_assist_settings_edition: Option<Edition>,
     host_assist_show_code: bool,
     guest_assist_open: bool,
     /// 远端终端面板本次打开后是否已经自动新建过，避免空列表时反复开窗。
-    pub(super) terminal_auto_target: Option<String>,
+    pub(super) terminal_auto_target: Option<DeviceKey>,
     /// 当前打开着终端面板的设备，用来告诉服务观察者还在。
-    pub(super) terminal_popup_target: Option<String>,
+    pub(super) terminal_popup_target: Option<DeviceKey>,
     /// 上一次给终端服务续期的时刻；面板开着时每两秒一次。
     pub(super) terminal_last_touch: Option<Instant>,
     /// 从设备列表「应用窗口」跳转到详情页时自动展开应用窗口面板。
-    pub(super) open_atlas_popup: Option<String>,
+    pub(super) open_atlas_popup: Option<DeviceKey>,
     pub(super) shortcuts: crate::application::viewer_shortcuts::Editor,
 
     plugins: crate::plugins::Manager,
 }
 
 struct DeviceEdit {
+    edition: Edition,
     device: DeviceInfo,
     alias: String,
     action: EditAction,
@@ -124,23 +129,76 @@ pub(super) struct TagDraft {
 }
 
 impl CenterUi {
+    pub(super) fn set_active_edition(&mut self, edition: Edition) {
+        self.settings_edition = edition;
+        self.assist_edition = edition;
+        self.diagnostics_edition = edition;
+        self.guest_assist_edition = edition;
+    }
+
+    pub(super) fn sync_edition_tabs(&mut self, settings: EditionSettings) {
+        let fallback = settings.first_enabled();
+        for slot in [
+            &mut self.settings_edition,
+            &mut self.assist_edition,
+            &mut self.diagnostics_edition,
+            &mut self.guest_assist_edition,
+        ] {
+            if !settings.is_enabled(*slot) {
+                *slot = fallback;
+            }
+        }
+    }
+
+    pub(super) fn active_settings_edition(&self, settings: Option<EditionSettings>) -> Edition {
+        match settings {
+            Some(s) if s.is_enabled(self.settings_edition) => self.settings_edition,
+            Some(s) => s.first_enabled(),
+            None => self.settings_edition,
+        }
+    }
+
+    pub(super) fn active_assist_edition(&self, settings: Option<EditionSettings>) -> Edition {
+        match settings {
+            Some(s) if s.is_enabled(self.assist_edition) => self.assist_edition,
+            Some(s) => s.first_enabled(),
+            None => self.assist_edition,
+        }
+    }
+
+    pub(super) fn active_diagnostics_edition(&self, settings: Option<EditionSettings>) -> Edition {
+        match settings {
+            Some(s) if s.is_enabled(self.diagnostics_edition) => self.diagnostics_edition,
+            Some(s) => s.first_enabled(),
+            None => self.diagnostics_edition,
+        }
+    }
+
+    pub(super) fn active_guest_assist_edition(&self, settings: Option<EditionSettings>) -> Edition {
+        match settings {
+            Some(s) if s.is_enabled(self.guest_assist_edition) => self.guest_assist_edition,
+            Some(s) => s.first_enabled(),
+            None => self.guest_assist_edition,
+        }
+    }
+
     pub(super) fn clear_host_assist(&mut self) {
         self.host_assist_password = None;
-        self.host_assist_settings_open = false;
+        self.host_assist_settings_edition = None;
         self.host_assist_show_code = false;
     }
-    pub(super) fn open_details(&mut self, id: String) {
+    pub(super) fn open_details(&mut self, key: DeviceKey) {
         if self.page != Page::DeviceDetails {
             self.detail_parent = self.page;
         }
-        self.detail_id = Some(id);
+        self.detail_key = Some(key);
         self.page = Page::DeviceDetails;
     }
     pub(super) fn close_details(&mut self) {
         if self.page == Page::DeviceDetails {
             self.page = self.detail_parent;
         }
-        self.detail_id = None;
+        self.detail_key = None;
         self.edit = None;
         self.power = None;
         self.terminal_auto_target = None;
@@ -148,11 +206,23 @@ impl CenterUi {
         self.terminal_last_touch = None;
         self.open_atlas_popup = None;
     }
+    pub(super) fn close_details_for(&mut self, edition: Edition) {
+        if self.detail_key.as_ref().is_some_and(|k| k.edition == edition) {
+            self.close_details();
+        }
+        if self.edit.as_ref().is_some_and(|e| e.edition == edition) {
+            self.edit = None;
+        }
+        if self.host_assist_settings_edition == Some(edition) {
+            self.host_assist_settings_edition = None;
+        }
+    }
     pub(super) fn finish_device_operation(&mut self) {
         self.edit = None;
         self.power = None;
     }
-    pub(super) fn clear_wallpapers(&mut self) {
+    pub(super) fn clear_wallpapers_for(&mut self, edition: Edition) {
+        let _ = edition;
         self.wallpapers.clear();
     }
     pub(super) fn clear_tag_filters(&mut self) {
@@ -506,84 +576,6 @@ fn login_qr_area(
     rect
 }
 
-fn login_surface(
-    root: &mut egui::Ui,
-    brand_texture: &egui::TextureHandle,
-    mut content: impl FnMut(&mut egui::Ui, LoginMethod),
-) {
-    egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(BG).inner_margin(24))
-        .show(root, |ui| {
-            let bounds = ui.available_rect_before_wrap();
-            let card = egui::Rect::from_center_size(
-                bounds.center(),
-                vec2(
-                    800.0_f32.min(bounds.width()),
-                    510.0_f32.min(bounds.height()),
-                ),
-            );
-            let painter = ui.painter();
-            painter.rect_filled(
-                card.translate(vec2(0.0, 8.0)),
-                theme::PANEL_RADIUS,
-                Color32::from_black_alpha(28),
-            );
-            painter.rect_filled(card, theme::PANEL_RADIUS, crate::ui::theme::SURFACE);
-            painter.rect_stroke(
-                card,
-                theme::PANEL_RADIUS,
-                Stroke::new(1.0, LINE),
-                egui::StrokeKind::Inside,
-            );
-            let title = painter.layout_no_wrap(
-                crate::APP_NAME.into(),
-                FontId::proportional(crate::ui::theme::TITLE),
-                TEXT,
-            );
-            let brand_width = 36.0 + 12.0 + title.size().x;
-            let brand = egui::Rect::from_min_size(
-                egui::pos2(card.center().x - brand_width * 0.5, card.top() + 34.0),
-                vec2(36.0, 36.0),
-            );
-            crate::ui::branding::paint(painter, brand, brand_texture);
-            painter.galley(
-                brand.right_center() + vec2(12.0, -title.size().y * 0.5),
-                title,
-                TEXT,
-            );
-            painter.vline(
-                card.center().x,
-                (card.top() + 106.0)..=(card.bottom() - 34.0),
-                Stroke::new(1.0, LINE),
-            );
-            for (method, center_x, heading) in [
-                (LoginMethod::Qr, card.center().x - 192.0, "扫码登录"),
-                (LoginMethod::Phone, card.center().x + 192.0, "短信登录"),
-            ] {
-                let column = egui::Rect::from_min_max(
-                    egui::pos2(center_x - 160.0, card.top() + 104.0),
-                    egui::pos2(center_x + 160.0, card.bottom() - 24.0),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .id_salt(heading)
-                        .max_rect(column)
-                        .layout(egui::Layout::top_down(Align::Center)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.label(
-                            RichText::new(heading)
-                                .size(crate::ui::theme::SECTION)
-                                .strong(),
-                        );
-                        ui.add_space(18.0);
-                        content(ui, method);
-                    },
-                );
-            }
-        });
-}
-
 #[derive(Default, PartialEq, Eq)]
 enum QrAction {
     #[default]
@@ -649,15 +641,39 @@ fn qr_form(
     action
 }
 impl DeviceCenterApp {
-    fn needs_login(&self) -> bool {
-        self.devices.is_none() && self.catalog.is_none()
+    pub(super) fn edition_tab_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        current: Edition,
+        mut on_select: impl FnMut(&mut Self, Edition),
+    ) {
+        ui.horizontal(|ui| {
+            for edition in Edition::ALL {
+                if !self.is_edition_enabled(edition) {
+                    continue;
+                }
+                let selected = current == edition;
+                let label = format!("{}（{}）", edition.label(), edition.brand_name());
+                if ui.selectable_label(selected, label).clicked() && !selected {
+                    on_select(self, edition);
+                }
+            }
+        });
     }
 
     pub(super) fn draw_center(&mut self, ui: &mut egui::Ui) {
         self.center_ui.wallpapers.poll(ui.ctx());
-        if self.needs_login() {
-            if self.login_restoring {
-                self.loading_page(ui);
+        if self.needs_edition_choice {
+            self.edition_picker_page(ui);
+            return;
+        }
+        if !self.any_signed_in() {
+            let restoring = self
+                .enabled_editions()
+                .into_iter()
+                .find(|edition| self.edition_state(*edition).login_restoring);
+            if let Some(edition) = restoring {
+                self.loading_page(ui, edition);
             } else {
                 self.login_page(ui);
             }
@@ -673,13 +689,17 @@ impl DeviceCenterApp {
         if self.center_ui.page != previous_page
             && matches!(self.center_ui.page, Page::Assist | Page::Favorites)
         {
-            self.request_assist_refresh();
+            for edition in self.enabled_editions() {
+                if self.edition_state(edition).is_signed_in() {
+                    self.request_assist_refresh(edition);
+                }
+            }
         }
         if self.center_ui.page != Page::Shortcuts {
             self.center_ui.shortcuts.reset();
         }
         if self.center_ui.page != Page::DeviceDetails {
-            self.center_ui.detail_id = None;
+            self.center_ui.detail_key = None;
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(
@@ -806,7 +826,12 @@ impl DeviceCenterApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // 非模态：不弹确认框，点了直接卸载。
                         if ui.add(crate::ui::controls::secondary("结束")).clicked() {
-                            self.unmount_file_transfer_fuse();
+                            let fuse_ed = self
+                                .enabled_editions()
+                                .into_iter()
+                                .next()
+                                .unwrap_or(Edition::Domestic);
+                            self.unmount_file_transfer_fuse(fuse_ed);
                         }
                     });
                 });
@@ -859,15 +884,21 @@ impl DeviceCenterApp {
                 );
                 ui.add_space(24.0);
                 let count = self
-                    .devices
-                    .as_ref()
-                    .map(|list| {
-                        list.my_binded_devices
-                            .iter()
-                            .filter(|d| self.show_in_watching_list(d))
-                            .count()
+                    .enabled_editions()
+                    .into_iter()
+                    .map(|edition| {
+                        self.edition_state(edition)
+                            .devices
+                            .as_ref()
+                            .map(|list| {
+                                list.my_binded_devices
+                                    .iter()
+                                    .filter(|d| self.show_in_watching_list(edition, d))
+                                    .count()
+                            })
+                            .unwrap_or_default()
                     })
-                    .unwrap_or_default();
+                    .sum();
                 if nav_item(
                     ui,
                     Icon::Monitor,
@@ -879,11 +910,17 @@ impl DeviceCenterApp {
                 ) {
                     self.center_ui.page = Page::Mine;
                 }
+                let all_count = self
+                    .enabled_editions()
+                    .into_iter()
+                    .filter_map(|e| self.edition_state(e).catalog.as_ref())
+                    .map(|c| c.groups.entries().count())
+                    .reduce(|a, b| a + b);
                 if nav_item(
                     ui,
                     Icon::Monitor,
                     "全部设备",
-                    self.catalog.as_ref().map(|c| c.groups.entries().count()),
+                    all_count,
                     self.center_ui.page == Page::Management
                         || (self.center_ui.page == Page::DeviceDetails
                             && self.center_ui.detail_parent == Page::Management),
@@ -912,17 +949,31 @@ impl DeviceCenterApp {
                     self.center_ui.page == Page::Assist,
                 ) {
                     self.center_ui.page = Page::Assist;
-                    self.request_assist_refresh();
+                    for edition in self.enabled_editions() {
+                        if self.edition_state(edition).is_signed_in() {
+                            self.request_assist_refresh(edition);
+                        }
+                    }
                 }
+                let fav_count = self
+                    .enabled_editions()
+                    .into_iter()
+                    .filter_map(|e| self.edition_state(e).assist.lists.as_ref())
+                    .map(|l| l.favorites.len())
+                    .reduce(|a, b| a + b);
                 if nav_item(
                     ui,
                     Icon::Star,
                     "收藏设备",
-                    self.assist.lists.as_ref().map(|l| l.favorites.len()),
+                    fav_count,
                     self.center_ui.page == Page::Favorites,
                 ) {
                     self.center_ui.page = Page::Favorites;
-                    self.request_assist_refresh();
+                    for edition in self.enabled_editions() {
+                        if self.edition_state(edition).is_signed_in() {
+                            self.request_assist_refresh(edition);
+                        }
+                    }
                 }
                 ui.add_space(14.0);
                 ui.separator();
@@ -987,10 +1038,12 @@ impl DeviceCenterApp {
                     ui.add_space(8.0);
                     #[cfg(windows)]
                     {
-                        let active = self
-                            .host
-                            .as_ref()
-                            .is_some_and(|h| h.status().session_active);
+                        let active = self.enabled_editions().into_iter().any(|e| {
+                            self.edition_state(e)
+                                .host
+                                .as_ref()
+                                .is_some_and(|h| h.status().session_active)
+                        });
                         self.center_ui.components.button(ui, active);
                     }
                 });
@@ -998,81 +1051,218 @@ impl DeviceCenterApp {
     }
 
     fn draw_account_footer(&mut self, ui: &mut egui::Ui) {
-        let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
+        let dual = self.dual_enabled();
+        let footer_height = if dual { 108.0 } else { 76.0 };
+        let (bounds, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), footer_height), Sense::hover());
         let left = bounds.left() + 6.0;
         let right = bounds.right() - 6.0;
         ui.painter()
             .hline(left..=right, bounds.top(), Stroke::new(1.0, LINE));
 
-        let account = if self.logout_pending {
-            "正在退出账号…"
-        } else if self.account_name.trim().is_empty() {
-            "已登录"
-        } else {
-            &self.account_name
-        };
-        let account = self
-            .membership_profile
-            .as_ref()
-            .filter(|_| !self.logout_pending)
-            .and_then(|rx| rx.borrow().and_then(|profile| profile.tier))
-            .map(|tier| format!("{account} · {}", tier.label()))
-            .unwrap_or_else(|| account.to_owned());
-        let account_row = egui::Rect::from_min_max(
-            egui::pos2(left, bounds.top() + 16.0),
-            egui::pos2(right - 34.0, bounds.top() + 44.0),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(account_row)
-                .layout(egui::Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&account)
-                            .size(crate::ui::theme::BODY)
-                            .color(TEXT),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(account);
-            },
-        );
-
-        let exit = egui::Rect::from_center_size(
-            egui::pos2(right - 12.0, account_row.center().y),
-            vec2(28.0, 28.0),
-        );
-        if self.logout_pending {
-            egui::Spinner::new().paint_at(ui, exit.shrink(5.0));
-        } else {
-            let response = ui
-                .interact(exit, ui.id().with("account-logout"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("退出账号");
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "退出账号")
-            });
-            if response.hovered() {
-                ui.painter().rect_filled(exit, 5.0, SURFACE);
-            }
-            paint_icon(
-                ui.painter(),
-                exit,
-                Icon::Logout,
-                if response.hovered() { TEXT } else { MUTED },
+        if !dual {
+            let edition = self
+                .edition_settings
+                .map_or(Edition::Domestic, |s| s.first_enabled());
+            let state = self.edition_state(edition);
+            let logout_pending = state.logout_pending;
+            let account = if logout_pending {
+                "正在退出账号…"
+            } else if state.account_name.trim().is_empty() {
+                "已登录"
+            } else {
+                &state.account_name
+            };
+            let account = state
+                .membership_profile
+                .as_ref()
+                .filter(|_| !logout_pending)
+                .and_then(|rx| rx.borrow().and_then(|profile| profile.tier))
+                .map(|tier| format!("{account} · {}", tier.label()))
+                .unwrap_or_else(|| account.to_owned());
+            let account_row = egui::Rect::from_min_max(
+                egui::pos2(left, bounds.top() + 16.0),
+                egui::pos2(right - 34.0, bounds.top() + 44.0),
             );
-            if response.clicked() {
-                self.logout();
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(account_row)
+                    .layout(egui::Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&account)
+                                .size(crate::ui::theme::BODY)
+                                .color(TEXT),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&account);
+                },
+            );
+            let exit = egui::Rect::from_center_size(
+                egui::pos2(right - 12.0, account_row.center().y),
+                vec2(28.0, 28.0),
+            );
+            if logout_pending {
+                egui::Spinner::new().paint_at(ui, exit.shrink(5.0));
+            } else {
+                let response = ui
+                    .interact(exit, ui.id().with(("account-logout", edition)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("退出账号");
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "退出账号")
+                });
+                if response.hovered() {
+                    ui.painter().rect_filled(exit, 5.0, SURFACE);
+                }
+                paint_icon(
+                    ui.painter(),
+                    exit,
+                    Icon::Logout,
+                    if response.hovered() { TEXT } else { MUTED },
+                );
+                if response.clicked() {
+                    self.logout(edition);
+                }
             }
+            let state = self.edition_state(edition);
+            let (presence, color) = if state.host.as_ref().is_some_and(|h| h.status().connected) {
+                ("正在被控", GREEN)
+            } else {
+                presence_text(&state.presence)
+            };
+            let baseline = bounds.top() + 62.0;
+            ui.painter()
+                .circle_filled(egui::pos2(left + 3.0, baseline), 3.0, color);
+            let presence_rect = ui.painter().text(
+                egui::pos2(left + 13.0, baseline),
+                egui::Align2::LEFT_CENTER,
+                presence,
+                FontId::proportional(crate::ui::theme::TINY),
+                MUTED,
+            );
+            self.draw_version(
+                ui,
+                egui::Rect::from_min_max(
+                    egui::pos2((presence_rect.right() + 8.0).min(right), baseline - 11.0),
+                    egui::pos2(right, baseline + 11.0),
+                ),
+            );
+            return;
         }
 
-        let (presence, color) = if self.host.as_ref().is_some_and(|h| h.status().connected) {
+        for (row_idx, edition) in Edition::ALL.into_iter().enumerate() {
+            let y = bounds.top() + 12.0 + row_idx as f32 * 30.0;
+            let row_rect = egui::Rect::from_min_max(
+                egui::pos2(left, y),
+                egui::pos2(right - 32.0, y + 26.0),
+            );
+            let (signed_in, logout_pending, account_label) = {
+                let state = self.edition_state(edition);
+                let signed = state.is_signed_in();
+                let name = if state.logout_pending {
+                    "正在退出…".to_owned()
+                } else if !signed {
+                    "未登录".to_owned()
+                } else if state.account_name.trim().is_empty() {
+                    "已登录".to_owned()
+                } else {
+                    state.account_name.clone()
+                };
+                (signed, state.logout_pending, name)
+            };
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(row_rect)
+                    .layout(egui::Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.label(
+                        RichText::new(edition.short_label())
+                            .size(crate::ui::theme::TINY)
+                            .color(MUTED),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&account_label)
+                                .size(crate::ui::theme::SMALL)
+                                .color(if signed_in { TEXT } else { MUTED }),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(format!("{}：{}", edition.label(), account_label));
+                },
+            );
+            let action_rect = egui::Rect::from_center_size(
+                egui::pos2(right - 12.0, row_rect.center().y),
+                vec2(26.0, 24.0),
+            );
+            if logout_pending {
+                egui::Spinner::new().paint_at(ui, action_rect.shrink(5.0));
+            } else if signed_in {
+                let response = ui
+                    .interact(
+                        action_rect,
+                        ui.id().with(("account-logout", edition)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("退出{}账号", edition.label()));
+                if response.hovered() {
+                    ui.painter().rect_filled(action_rect, 4.0, SURFACE);
+                }
+                paint_icon(
+                    ui.painter(),
+                    action_rect,
+                    Icon::Logout,
+                    if response.hovered() { TEXT } else { MUTED },
+                );
+                if response.clicked() {
+                    self.logout(edition);
+                }
+            } else {
+                let response = ui
+                    .interact(
+                        action_rect,
+                        ui.id().with(("account-login-open", edition)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("登录{}", edition.label()));
+                if response.hovered() {
+                    ui.painter().rect_filled(action_rect, 4.0, SURFACE);
+                }
+                ui.painter().text(
+                    action_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "登录",
+                    FontId::proportional(crate::ui::theme::TINY),
+                    BLUE,
+                );
+                if response.clicked() {
+                    self.login_modal_edition = Some(edition);
+                }
+            }
+        }
+        let any_controlled = self.enabled_editions().into_iter().any(|e| {
+            self.edition_state(e)
+                .host
+                .as_ref()
+                .is_some_and(|h| h.status().connected)
+        });
+        let any_online = self
+            .enabled_editions()
+            .into_iter()
+            .any(|e| matches!(self.edition_state(e).presence, PresenceState::Online));
+        let (presence, color) = if any_controlled {
             ("正在被控", GREEN)
+        } else if any_online {
+            ("双版待命", GREEN)
         } else {
-            presence_text(&self.presence)
+            presence_text(&self.edition_state(Edition::Domestic).presence)
         };
-        let baseline = bounds.top() + 62.0;
+        let baseline = bounds.top() + 92.0;
         ui.painter()
             .circle_filled(egui::pos2(left + 3.0, baseline), 3.0, color);
         let presence_rect = ui.painter().text(
@@ -1234,7 +1424,8 @@ impl DeviceCenterApp {
             ui.ctx(),
             "device-operation-progress",
             "设备操作",
-            self.mutation_pending.then_some("正在处理设备操作…"),
+            self.any_mutation_pending()
+                .then_some("正在处理设备操作…"),
         );
         if self.status.kind.is_alert() {
             let icon = match self.status.kind {
@@ -1364,16 +1555,25 @@ impl DeviceCenterApp {
                 ui.add_space(16.0);
                 ui.add(crate::ui::controls::secondary(label)).clicked()
             });
-            if self.devices.is_none() && !self.refresh_pending {
+            let all_refresh_idle = self
+                .enabled_editions()
+                .into_iter()
+                .all(|e| {
+                    let s = self.edition_state(e);
+                    s.devices.is_none() && !s.refresh_pending
+                });
+            let any_login_running = self.active_login_running();
+            let any_logout_pending = self.any_logout_pending();
+            if all_refresh_idle {
                 ui.add_space(16.0);
                 if ui
                     .add_enabled(
-                        !self.login_running && !self.logout_pending && !self.has_viewers(),
+                        !any_login_running && !any_logout_pending && !self.has_viewers(),
                         primary("刷新"),
                     )
                     .clicked()
                 {
-                    self.request_refresh();
+                    self.request_refresh(None);
                 }
             }
             clicked
@@ -1400,8 +1600,81 @@ impl DeviceCenterApp {
         ui.add_space(18.0);
         self.alert(ui);
         crate::ui::controls::page_scroll("center-settings-scroll").show(ui, |ui| {
+            section(ui, "服务版本");
+            if let Some(settings) = self.edition_settings {
+                for (edition, name, hint) in [
+                    (
+                        Edition::Domestic,
+                        "国内版（UU 远程）",
+                        "使用网易 UU 远程服务与国内版账号，关闭后保留本地凭据",
+                    ),
+                    (
+                        Edition::International,
+                        "国际版（StarDesk）",
+                        "使用 StarDesk 国际版服务与海外账号，关闭后保留本地凭据",
+                    ),
+                ] {
+                    let mut enabled = settings.is_enabled(edition);
+                    let can_disable = settings.can_disable(edition);
+                    let can_toggle = (!enabled || can_disable) && !self.maintenance_busy();
+                    form_row(ui, name, hint, |ui| {
+                        let resp = ui
+                            .add_enabled_ui(can_toggle, |ui| {
+                                crate::ui::controls::switch(ui, &mut enabled)
+                            })
+                            .inner;
+                        if !can_toggle && enabled && !can_disable {
+                            resp.on_disabled_hover_text("至少需要保留一个启用的服务版本");
+                        } else if resp.changed() {
+                            self.set_edition_enabled(edition, enabled);
+                        }
+                    });
+                }
+            }
             self.startup_settings(ui);
-            self.host_settings(ui);
+            section(ui, "账号与被控设置");
+            let settings_edition = self
+                .center_ui
+                .active_settings_edition(self.edition_settings);
+            if self.dual_enabled() {
+                self.edition_tab_bar(ui, settings_edition, |app, next| {
+                    app.center_ui.settings_edition = next;
+                });
+                ui.add_space(8.0);
+            }
+            let (signed_in, account_display, logout_pending) = {
+                let state = self.edition_state(settings_edition);
+                (
+                    state.is_signed_in(),
+                    if state.account_name.trim().is_empty() {
+                        "已登录".to_owned()
+                    } else {
+                        state.account_name.clone()
+                    },
+                    state.logout_pending,
+                )
+            };
+            form_row(
+                ui,
+                &format!("{}账号", settings_edition.label()),
+                settings_edition.brand_name(),
+                |ui| {
+                    if logout_pending {
+                        ui.label(RichText::new("正在退出…").color(MUTED));
+                    } else if signed_in {
+                        ui.horizontal(|ui| {
+                            if ui.button("退出登录").clicked() {
+                                self.logout(settings_edition);
+                            }
+                            ui.label(RichText::new(&account_display).color(MUTED));
+                        });
+                    } else if ui.add(primary("立即登录")).clicked() {
+                        self.login_modal_edition = Some(settings_edition);
+                    }
+                },
+            );
+            self.host_settings(ui, settings_edition);
+            self.host_media_settings(ui);
             self.device_card_settings(ui);
             self.notification_settings(ui);
             section(ui, "本机作为主控");
@@ -1573,10 +1846,12 @@ impl DeviceCenterApp {
             );
             #[cfg(windows)]
             {
-                let active = self
-                    .host
-                    .as_ref()
-                    .is_some_and(|h| h.status().session_active);
+                let active = self.enabled_editions().into_iter().any(|e| {
+                    self.edition_state(e)
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.status().session_active)
+                });
                 self.center_ui.components.management(ui, active);
             }
         });
@@ -1603,9 +1878,14 @@ impl DeviceCenterApp {
         if self.host_assist_dialog(ctx) {
             return;
         }
-        if self.needs_login() {
-            self.logout_confirmation = false;
+        if self.needs_edition_choice || !self.any_signed_in() {
+            self.logout_confirmation = None;
             self.takeover_confirmation = None;
+            self.login_modal_edition = None;
+            return;
+        }
+        if self.login_modal_edition.is_some() {
+            self.login_modal_dialog(ctx);
             return;
         }
         if self.takeover_confirmation.is_some() {
@@ -1619,40 +1899,43 @@ impl DeviceCenterApp {
         } else if self.tag_sync.is_some() {
             self.tag_sync_dialog(ctx);
         }
-        if self.logout_confirmation {
+        if self.logout_confirmation.is_some() {
             self.logout_dialog(ctx);
         }
         if self.center_ui.edit.is_none()
             && self.center_ui.power.is_none()
             && self.center_ui.page != Page::DeviceDetails
-            && !self.logout_confirmation
+            && self.logout_confirmation.is_none()
         {
             self.assist_dialogs(ctx);
         }
     }
 
     fn takeover_dialog(&mut self, ctx: &egui::Context) {
-        let Some((generation, device, mode)) = self.takeover_confirmation.take() else {
+        let Some((edition, generation, device, mode)) = self.takeover_confirmation.take() else {
             return;
         };
-        if generation != self.login_generation || self.logout_pending || self.mutation_pending {
+        let state = self.edition_state(edition);
+        if generation != state.login_generation || state.logout_pending || state.mutation_pending {
             return;
         }
-        match crate::session::controller::takeover::confirmation(ctx, &device) {
+        match crate::session::controller::takeover::confirmation(ctx, edition, &device) {
             Some(true) => {
-                if !self.is_viewing_target(&device.device_id) {
+                let key = DeviceKey::new(edition, &device.device_id);
+                if !self.is_viewing_target(edition, &device.device_id) {
                     self.status = StatusMessage::warning("设备已不在可观看清单中，请刷新后重试");
-                } else if let Some(issue) = self.viewer_action_issue(&device) {
+                } else if let Some(issue) = self.viewer_action_issue(&key, &device) {
                     self.status = StatusMessage::warning(issue);
                 } else {
                     let approval =
                         crate::session::controller::takeover::Approval::confirmed(&device);
                     if mode == LaunchMode::AppWindows {
-                        self.open_details(device.device_id.clone());
-                        self.center_ui.open_atlas_popup = Some(device.device_id.clone());
-                        self.start_app_windows_with_takeover(device, Some(approval));
+                        self.open_details(key.clone());
+                        self.center_ui.open_atlas_popup = Some(key);
+                        self.start_app_windows_with_takeover(edition, device, Some(approval));
                     } else {
                         self.spawn_viewer_with_takeover(
+                            edition,
                             display_alias(&device).to_owned(),
                             Some(device.device_id),
                             None,
@@ -1663,7 +1946,7 @@ impl DeviceCenterApp {
                 }
             }
             Some(false) => {}
-            None => self.takeover_confirmation = Some((generation, device, mode)),
+            None => self.takeover_confirmation = Some((edition, generation, device, mode)),
         }
     }
 
@@ -1671,6 +1954,9 @@ impl DeviceCenterApp {
         let Some(mut edit) = self.center_ui.edit.take() else {
             return;
         };
+        let edition = edit.edition;
+        let key = DeviceKey::new(edition, &edit.device.device_id);
+        let mutation_pending = self.edition_state(edition).mutation_pending;
         let mut commit = false;
         let mut cancel = false;
         let rename = matches!(edit.action, EditAction::Rename);
@@ -1715,7 +2001,7 @@ impl DeviceCenterApp {
                             .any(char::is_control)
                             .then_some("名称不能包含换行或控制字符"),
                     );
-                    if let Some(catalog) = &self.catalog
+                    if let Some(catalog) = &self.edition_state(edition).catalog
                         && edit.device.device_id == catalog.groups.current_device_id
                         && ui
                             .button(format!("使用短名  {}", catalog.suggested_name))
@@ -1723,10 +2009,8 @@ impl DeviceCenterApp {
                     {
                         edit.alias = catalog.suggested_name.clone();
                     }
-                } else {
-                    if self.viewer_for_device(&edit.device.device_id).is_some() {
-                        ui.colored_label(AMBER, "当前观看将结束。");
-                    }
+                } else if self.viewer_for_device(&key).is_some() {
+                    ui.colored_label(AMBER, "当前观看将结束。");
                 }
                 let (accept, dismiss) = crate::ui::controls::dialog_actions(
                     ui,
@@ -1737,7 +2021,7 @@ impl DeviceCenterApp {
                             "确认移除"
                         })
                         .enabled(
-                            !self.mutation_pending
+                            !mutation_pending
                                 && (!rename
                                     || (!edit.alias.trim().is_empty()
                                         && edit.alias != edit.device.alias
@@ -1753,10 +2037,12 @@ impl DeviceCenterApp {
         if commit {
             let change = match edit.action {
                 EditAction::Rename => DeviceMutation::Rename {
+                    edition,
                     id: edit.device.device_id,
                     alias: edit.alias.trim().to_owned(),
                 },
                 EditAction::Remove => DeviceMutation::Remove {
+                    edition,
                     id: edit.device.device_id,
                 },
             };
@@ -1865,7 +2151,117 @@ impl DeviceCenterApp {
         }
     }
 
-    fn loading_page(&self, root: &mut egui::Ui) {
+    fn edition_picker_page(&mut self, root: &mut egui::Ui) {
+        let mut chosen = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(24))
+            .show(root, |ui| {
+                let bounds = ui.available_rect_before_wrap();
+                let card = egui::Rect::from_center_size(
+                    bounds.center(),
+                    vec2(760.0_f32.min(bounds.width()), 430.0_f32.min(bounds.height())),
+                );
+                let painter = ui.painter();
+                painter.rect_filled(
+                    card.translate(vec2(0.0, 8.0)),
+                    theme::PANEL_RADIUS,
+                    Color32::from_black_alpha(28),
+                );
+                painter.rect_filled(card, theme::PANEL_RADIUS, SURFACE);
+                painter.rect_stroke(
+                    card,
+                    theme::PANEL_RADIUS,
+                    Stroke::new(1.0, LINE),
+                    egui::StrokeKind::Inside,
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("edition-picker")
+                        .max_rect(card.shrink(32.0))
+                        .layout(egui::Layout::top_down(Align::Center)),
+                    |ui| {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                            crate::ui::branding::paint(ui.painter(), icon_rect, &self.brand_texture);
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(crate::APP_NAME)
+                                    .size(crate::ui::theme::TITLE)
+                                    .strong(),
+                            );
+                        });
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("选择服务版本")
+                                .size(crate::ui::theme::TITLE)
+                                .strong(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("请选择先使用的服务版本；稍后可在「连接设置」中开启双版本同时使用")
+                                .color(MUTED),
+                        );
+                        ui.add_space(26.0);
+                        ui.columns(2, |columns| {
+                            for (idx, (edition, title, subtitle, desc, btn)) in [
+                                (
+                                    Edition::Domestic,
+                                    "国内版（UU 远程）",
+                                    "网易 UU 远程服务",
+                                    "使用网易 UU 远程账号，支持扫码与手机号短信登录。",
+                                    "进入国内版",
+                                ),
+                                (
+                                    Edition::International,
+                                    "国际版（StarDesk）",
+                                    "StarDesk 海外服务",
+                                    "使用 StarDesk 账号，支持 Google 账号与邮箱验证码登录。",
+                                    "进入国际版",
+                                ),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let ui = &mut columns[idx];
+                                crate::ui::controls::section_frame()
+                                    .inner_margin(egui::Margin::same(22))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_min_height(190.0);
+                                        ui.label(
+                                            RichText::new(title)
+                                                .size(crate::ui::theme::SECTION)
+                                                .strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(subtitle).small().color(BLUE));
+                                        ui.add_space(12.0);
+                                        ui.add(egui::Label::new(RichText::new(desc).color(MUTED)).wrap());
+                                        ui.add_space(20.0);
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width(), theme::CONTROL_HEIGHT],
+                                                primary(btn),
+                                            )
+                                            .clicked()
+                                        {
+                                            chosen = Some(edition);
+                                        }
+                                    });
+                            }
+                        });
+                    },
+                );
+            });
+        if let Some(edition) = chosen {
+            self.select_initial_edition(edition);
+        }
+    }
+
+    fn loading_page(&self, root: &mut egui::Ui, edition: Edition) {
+        let state = self.edition_state(edition);
+        let dual = self.dual_enabled();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
             .show(root, |ui| {
@@ -1876,10 +2272,15 @@ impl DeviceCenterApp {
                     egui::Rect::from_center_size(center - vec2(0.0, 192.0), vec2(88.0, 88.0)),
                     &self.brand_texture,
                 );
+                let heading = if dual {
+                    format!("{} · {}", crate::APP_NAME, edition.label())
+                } else {
+                    format!("{} · {}", crate::APP_NAME, edition.brand_name())
+                };
                 ui.painter().text(
                     center - vec2(0.0, 128.0),
                     egui::Align2::CENTER_CENTER,
-                    crate::APP_NAME,
+                    heading,
                     FontId::proportional(crate::ui::theme::TITLE),
                     TEXT,
                 );
@@ -1894,9 +2295,9 @@ impl DeviceCenterApp {
                         .max_rect(rect)
                         .layout(egui::Layout::top_down(Align::Min)),
                 );
-                let current = self.startup_stage.index();
+                let current = state.startup_stage.index();
                 content.horizontal(|ui| {
-                    ui.strong(self.startup_stage.title());
+                    ui.strong(state.startup_stage.title());
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.weak(format!(
                             "步骤 {} / {}",
@@ -1905,12 +2306,12 @@ impl DeviceCenterApp {
                         ));
                     });
                 });
-                let detail = if self.startup_stage == StartupStage::Devices
+                let detail = if state.startup_stage == StartupStage::Devices
                     && !ui.ctx().input(|i| i.focused)
                 {
-                    "窗口不在前台，设备清单刷新已暂停；返回窗口后继续加载。"
+                    "窗口不在前台，设备清单刷新已暂停；返回窗口后继续加载。".to_owned()
                 } else {
-                    self.startup_stage.detail()
+                    state.startup_stage.detail_for(edition)
                 };
                 content.add(
                     egui::Label::new(
@@ -1962,7 +2363,7 @@ impl DeviceCenterApp {
                             let status = if index < current {
                                 "已完成".into()
                             } else if active {
-                                let elapsed = self.startup_stage_since.elapsed().as_secs();
+                                let elapsed = state.startup_stage_since.elapsed().as_secs();
                                 if elapsed >= 3 {
                                     format!("进行中 · {elapsed} 秒")
                                 } else {
@@ -1983,25 +2384,233 @@ impl DeviceCenterApp {
             });
     }
 
+    fn draw_edition_login_columns(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        edition: Edition,
+        col_width: f32,
+        total_height: f32,
+    ) {
+        let mut qr_action = QrAction::None;
+        let mut phone_action = PhoneAction::default();
+        let mut email_action = EmailAction::default();
+        let mut google_action = GoogleAction::default();
+        let locked = {
+            let state = self.edition_state(edition);
+            state.login_restoring
+                || state.logout_pending
+                || self.has_viewers_for(edition)
+                || state.mutation_pending
+        };
+        if edition == Edition::Domestic {
+            let need_auto_qr = {
+                let state = self.edition_state(edition);
+                !locked
+                    && !state.qr_running
+                    && state.login_qr.is_none()
+                    && state.login_error.is_none()
+            };
+            if need_auto_qr {
+                self.begin_login(edition);
+            }
+        }
+        let available = ui.available_rect_before_wrap();
+        let center_x = available.center().x;
+        let col_offset = (col_width * 0.5 + 24.0).min(available.width() * 0.25 + 8.0);
+        let painter = ui.painter();
+        painter.vline(
+            center_x,
+            (available.top() + 8.0)..=(available.top() + total_height),
+            Stroke::new(1.0, LINE),
+        );
+        match edition {
+            Edition::Domestic => {
+                for (method, cx, heading) in [
+                    (LoginMethod::Qr, center_x - col_offset, "扫码登录"),
+                    (LoginMethod::Phone, center_x + col_offset, "短信登录"),
+                ] {
+                    let column = egui::Rect::from_min_max(
+                        egui::pos2(cx - col_width * 0.5, available.top()),
+                        egui::pos2(cx + col_width * 0.5, available.top() + total_height),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt((edition, heading))
+                            .max_rect(column)
+                            .layout(egui::Layout::top_down(Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.label(
+                                RichText::new(heading)
+                                    .size(crate::ui::theme::SECTION)
+                                    .strong(),
+                            );
+                            ui.add_space(18.0);
+                            match method {
+                                LoginMethod::Qr => {
+                                    let state = self.edition_state(edition);
+                                    qr_action = qr_form(
+                                        ui,
+                                        state.login_qr.as_ref(),
+                                        state.login_restoring || state.qr_running,
+                                        !locked,
+                                        &state.login_status,
+                                        state.login_error.as_deref(),
+                                    );
+                                }
+                                LoginMethod::Phone => {
+                                    let state = self.edition_mut(edition);
+                                    let running = state.phone.sending || state.phone.submitting;
+                                    phone_action = phone_form(
+                                        ui,
+                                        &mut state.phone,
+                                        locked || running,
+                                        running && !locked,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        },
+                    );
+                }
+            }
+            Edition::International => {
+                for (method, cx, heading) in [
+                    (LoginMethod::Google, center_x - col_offset, "Google 登录"),
+                    (LoginMethod::Email, center_x + col_offset, "邮箱验证码登录"),
+                ] {
+                    let column = egui::Rect::from_min_max(
+                        egui::pos2(cx - col_width * 0.5, available.top()),
+                        egui::pos2(cx + col_width * 0.5, available.top() + total_height),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt((edition, heading))
+                            .max_rect(column)
+                            .layout(egui::Layout::top_down(Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.label(
+                                RichText::new(heading)
+                                    .size(crate::ui::theme::SECTION)
+                                    .strong(),
+                            );
+                            ui.add_space(18.0);
+                            match method {
+                                LoginMethod::Google => {
+                                    let state = self.edition_state(edition);
+                                    google_action = google_form(ui, ctx, &state.google, locked);
+                                }
+                                LoginMethod::Email => {
+                                    let state = self.edition_mut(edition);
+                                    let running = state.email.sending || state.email.submitting;
+                                    email_action = email_form(
+                                        ui,
+                                        &mut state.email,
+                                        locked || running,
+                                        running && !locked,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        if phone_action.cancel {
+            self.cancel_phone_login();
+        } else if qr_action == QrAction::Start {
+            self.begin_login(edition);
+        } else if phone_action.send {
+            self.request_sms_code();
+        } else if phone_action.submit {
+            self.submit_sms_login();
+        } else if google_action.cancel {
+            self.cancel_google_login();
+        } else if google_action.start {
+            self.start_google_login();
+        } else if email_action.cancel {
+            self.cancel_email_login();
+        } else if email_action.send {
+            self.request_email_code();
+        } else if email_action.submit {
+            self.submit_email_login();
+        }
+    }
+
+    fn login_modal_dialog(&mut self, ctx: &egui::Context) {
+        let Some(edition) = self.login_modal_edition else {
+            return;
+        };
+        if self.edition_state(edition).is_signed_in() || !self.is_edition_enabled(edition) {
+            self.login_modal_edition = None;
+            return;
+        }
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::new(("edition-login-modal", edition)))
+            .frame(dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(740.0_f32.min(ctx.content_rect().width() - 48.0));
+                close = crate::ui::controls::dialog_header(
+                    ui,
+                    &format!("登录{}（{}）", edition.label(), edition.brand_name()),
+                    crate::ui::controls::DialogIcon::Info,
+                    true,
+                );
+                ui.add_space(8.0);
+                let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 360.0), Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+                self.draw_edition_login_columns(&mut child, ctx, edition, 310.0, 350.0);
+            });
+        if close || response.should_close() {
+            self.cancel_login(edition);
+            self.login_modal_edition = None;
+        }
+    }
+
     fn login_page(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        let dual = self.dual_enabled();
         if self.center_ui.guest_assist_open {
+            let guest_edition = self
+                .center_ui
+                .active_guest_assist_edition(self.edition_settings);
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(32))
                 .show(root, |ui| {
-                    if ui.add(crate::ui::controls::secondary("返回登录")).clicked() {
-                        self.center_ui.guest_assist_open = false;
-                    }
-                    ui.add_space(24.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(crate::ui::controls::secondary("返回登录")).clicked() {
+                            self.center_ui.guest_assist_open = false;
+                        }
+                    });
+                    ui.add_space(20.0);
                     ui.heading("远程协助");
+                    if dual {
+                        ui.add_space(6.0);
+                        self.edition_tab_bar(ui, guest_edition, |app, next| {
+                            app.center_ui.guest_assist_edition = next;
+                        });
+                    }
+                    ui.add_space(6.0);
                     ui.label(
-                        RichText::new("无需登录，将设备 ID 和验证码分享给协助你的人。")
-                            .color(MUTED),
+                        RichText::new(format!(
+                            "无需登录，将{}设备 ID 和验证码分享给协助你的人。",
+                            guest_edition.brand_name()
+                        ))
+                        .color(MUTED),
                     );
                     ui.add_space(20.0);
-                    if self.host.as_ref().is_some_and(|h| h.is_guest()) {
-                        self.host_assist_controls(ui);
+                    if self
+                        .edition_state(guest_edition)
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.is_guest())
+                    {
+                        self.host_assist_controls(ui, guest_edition);
                         self.notification_settings(ui);
-                        if let Some(host) = &self.host {
+                        if let Some(host) = &self.edition_state(guest_edition).host {
                             let status = host.status();
                             ui.add_space(12.0);
                             ui.label(if status.connected {
@@ -2035,47 +2644,345 @@ impl DeviceCenterApp {
                         .clicked()
                     {
                         self.center_ui.guest_assist_open = true;
+                        self.center_ui.guest_assist_edition = self.active_login_edition;
                     }
                 });
             });
-        let locked = self.login_restoring
-            || self.logout_pending
-            || self.has_viewers()
-            || self.mutation_pending;
-        // First restore saved credentials. Once the login page is idle,
-        // request QR automatically; failures require an explicit refresh.
-        if !locked && !self.qr_running && self.login_qr.is_none() && self.login_error.is_none() {
-            self.begin_login();
+        if !self.is_edition_enabled(self.active_login_edition)
+            && let Some(first) = self.enabled_editions().into_iter().next()
+        {
+            self.active_login_edition = first;
         }
-        let mut qr_action = QrAction::None;
-        let mut phone_action = PhoneAction::default();
-        login_surface(root, &self.brand_texture, |ui, method| match method {
-            LoginMethod::Qr => {
-                qr_action = qr_form(
-                    ui,
-                    self.login_qr.as_ref(),
-                    self.login_restoring || self.qr_running,
-                    !locked,
-                    &self.login_status,
-                    self.login_error.as_deref(),
+        let edition = self.active_login_edition;
+        let mut switch_picker = false;
+        let mut picked_tab = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(24))
+            .show(root, |ui| {
+                let bounds = ui.available_rect_before_wrap();
+                let card = egui::Rect::from_center_size(
+                    bounds.center(),
+                    vec2(800.0_f32.min(bounds.width()), 530.0_f32.min(bounds.height())),
                 );
-            }
-            LoginMethod::Phone => {
-                let running = self.phone.sending || self.phone.submitting;
-                phone_action =
-                    phone_form(ui, &mut self.phone, locked || running, running && !locked);
-            }
-        });
-        if phone_action.cancel {
-            self.cancel_phone_login();
-        } else if qr_action == QrAction::Start {
-            self.begin_login();
-        } else if phone_action.send {
-            self.request_sms_code();
-        } else if phone_action.submit {
-            self.submit_sms_login();
+                let painter = ui.painter();
+                painter.rect_filled(
+                    card.translate(vec2(0.0, 8.0)),
+                    theme::PANEL_RADIUS,
+                    Color32::from_black_alpha(28),
+                );
+                painter.rect_filled(card, theme::PANEL_RADIUS, SURFACE);
+                painter.rect_stroke(
+                    card,
+                    theme::PANEL_RADIUS,
+                    Stroke::new(1.0, LINE),
+                    egui::StrokeKind::Inside,
+                );
+                let heading_text = format!("{} · {}", crate::APP_NAME, edition.brand_name());
+                let title = painter.layout_no_wrap(
+                    heading_text,
+                    FontId::proportional(crate::ui::theme::TITLE),
+                    TEXT,
+                );
+                let brand_width = 36.0 + 12.0 + title.size().x;
+                let brand = egui::Rect::from_min_size(
+                    egui::pos2(card.center().x - brand_width * 0.5, card.top() + 28.0),
+                    vec2(36.0, 36.0),
+                );
+                crate::ui::branding::paint(painter, brand, &self.brand_texture);
+                painter.galley(
+                    brand.right_center() + vec2(12.0, -title.size().y * 0.5),
+                    title,
+                    TEXT,
+                );
+                if !dual {
+                    let top_left = egui::Rect::from_min_size(
+                        card.min + vec2(20.0, 20.0),
+                        vec2(130.0, theme::CONTROL_HEIGHT),
+                    );
+                    let mut back_ui = ui.new_child(egui::UiBuilder::new().max_rect(top_left));
+                    if back_ui
+                        .add(crate::ui::controls::secondary("← 切换版本"))
+                        .clicked()
+                    {
+                        switch_picker = true;
+                    }
+                }
+                let content_top = if dual {
+                    let tab_rect = egui::Rect::from_min_max(
+                        egui::pos2(card.left() + 24.0, card.top() + 74.0),
+                        egui::pos2(card.right() - 24.0, card.top() + 108.0),
+                    );
+                    let mut tab_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(tab_rect)
+                            .layout(egui::Layout::top_down(Align::Center)),
+                    );
+                    tab_ui.horizontal(|ui| {
+                        for item in Edition::ALL {
+                            if !self.is_edition_enabled(item) {
+                                continue;
+                            }
+                            let label = format!("{}（{}）", item.label(), item.brand_name());
+                            if ui.selectable_label(edition == item, label).clicked() && edition != item
+                            {
+                                picked_tab = Some(item);
+                            }
+                        }
+                    });
+                    card.top() + 118.0
+                } else {
+                    card.top() + 98.0
+                };
+                let body_rect = egui::Rect::from_min_max(
+                    egui::pos2(card.left() + 24.0, content_top),
+                    egui::pos2(card.right() - 24.0, card.bottom() - 20.0),
+                );
+                let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+                self.draw_edition_login_columns(
+                    &mut body_ui,
+                    &ctx,
+                    edition,
+                    320.0,
+                    (body_rect.height() - 10.0).max(200.0),
+                );
+            });
+        if switch_picker {
+            self.cancel_login(edition);
+            self.needs_edition_choice = true;
+        } else if let Some(next) = picked_tab {
+            self.active_login_edition = next;
         }
     }
+}
+
+#[derive(Default)]
+struct GoogleAction {
+    start: bool,
+    cancel: bool,
+}
+
+fn google_form(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    google: &GoogleForm,
+    locked: bool,
+) -> GoogleAction {
+    let mut action = GoogleAction::default();
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.label(
+            RichText::new("通过系统浏览器完成 Google 账号授权，授权成功后将自动登录 StarDesk。")
+                .color(MUTED),
+        );
+        ui.add_space(6.0);
+        if google.running {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.0));
+                ui.label(
+                    RichText::new(if google.status.is_empty() {
+                        "正在等待 Google 授权…"
+                    } else {
+                        &google.status
+                    })
+                    .size(theme::COMPACT_TEXT),
+                );
+            });
+            if let Some(url) = &google.auth_url {
+                ui.add_space(4.0);
+                if ui
+                    .add_sized(
+                        [width, theme::CONTROL_HEIGHT],
+                        crate::ui::controls::secondary("重新打开浏览器授权"),
+                    )
+                    .clicked()
+                {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+                let copied_id = ui.id().with("google-url-copied");
+                let copied = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<Instant>(copied_id))
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                if ui
+                    .add_sized(
+                        [width, theme::CONTROL_HEIGHT],
+                        crate::ui::controls::secondary(if copied {
+                            "已复制授权链接"
+                        } else {
+                            "复制授权链接"
+                        }),
+                    )
+                    .clicked()
+                {
+                    ctx.copy_text(url.clone());
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(copied_id, Instant::now()));
+                }
+            }
+            ui.add_space(4.0);
+            action.cancel = ui
+                .add_sized([width, theme::CONTROL_HEIGHT], login_button("取消"))
+                .clicked();
+        } else {
+            action.start = ui
+                .add_enabled_ui(!locked, |ui| {
+                    ui.add_sized(
+                        [width, theme::CONTROL_HEIGHT],
+                        login_button("使用 Google 账号登录")
+                            .fill(BLUE)
+                            .stroke(Stroke::NONE),
+                    )
+                })
+                .inner
+                .clicked();
+            if let Some(err) = &google.error {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(err)
+                            .size(theme::COMPACT_TEXT)
+                            .color(AMBER),
+                    )
+                    .wrap(),
+                );
+            } else if !google.status.is_empty() {
+                ui.label(
+                    RichText::new(&google.status)
+                        .size(theme::COMPACT_TEXT)
+                        .color(MUTED),
+                );
+            }
+        }
+    });
+    action
+}
+
+#[derive(Default)]
+struct EmailAction {
+    send: bool,
+    submit: bool,
+    cancel: bool,
+}
+
+fn email_form(
+    ui: &mut egui::Ui,
+    email: &mut EmailForm,
+    busy: bool,
+    can_cancel: bool,
+) -> EmailAction {
+    let before = email.contact().ok();
+    let mut action = EmailAction::default();
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        ui.label(RichText::new("邮箱地址").color(MUTED));
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.add_sized(
+                [width, theme::CONTROL_HEIGHT],
+                singleline_input(&mut email.address)
+                    .hint_text("请输入邮箱地址")
+                    .char_limit(128),
+            );
+        });
+        if email.contact().ok() != before {
+            email.code.clear();
+            email.status.clear();
+            email.error = None;
+        }
+        ui.add_space(14.0);
+        ui.label(RichText::new("验证码").color(MUTED));
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                let response = ui.add_sized(
+                    [
+                        width - theme::AUTH_CODE_ACTION_WIDTH - 8.0,
+                        theme::CONTROL_HEIGHT,
+                    ],
+                    singleline_input(&mut email.code)
+                        .hint_text("6位邮箱验证码")
+                        .char_limit(6),
+                );
+                if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    action.submit = email.can_submit();
+                }
+            });
+            let remaining = email.remaining();
+            let label = if email.sending {
+                "发送中…".into()
+            } else if remaining > 0 {
+                format!("{remaining}秒后重发")
+            } else {
+                "获取验证码".into()
+            };
+            action.send = ui
+                .add_enabled(
+                    !busy && remaining == 0 && email.agreed && email.contact().is_ok(),
+                    login_button(&label)
+                        .min_size(vec2(theme::AUTH_CODE_ACTION_WIDTH, theme::CONTROL_HEIGHT)),
+                )
+                .clicked();
+        });
+        ui.add_space(12.0);
+        ui.add_enabled_ui(!busy, |ui| {
+            let profile = Edition::International.profile();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().interact_size.y = 20.0;
+                ui.checkbox(
+                    &mut email.agreed,
+                    RichText::new("我已阅读并同意").size(crate::ui::theme::SMALL),
+                );
+                ui.hyperlink_to(
+                    RichText::new("用户协议").size(crate::ui::theme::SMALL),
+                    profile.terms_url,
+                );
+                ui.label(RichText::new("和").size(crate::ui::theme::SMALL));
+                ui.hyperlink_to(
+                    RichText::new("隐私政策").size(crate::ui::theme::SMALL),
+                    profile.privacy_url,
+                );
+            });
+        });
+        ui.add_space(18.0);
+        action.submit |= ui
+            .add_enabled_ui(!busy && email.can_submit(), |ui| {
+                ui.add_sized(
+                    [width, theme::CONTROL_HEIGHT],
+                    login_button(if busy && !email.sending {
+                        "正在登录…"
+                    } else {
+                        "登录"
+                    })
+                    .fill(BLUE)
+                    .stroke(Stroke::NONE),
+                )
+            })
+            .inner
+            .clicked();
+        if !busy && !email.status.is_empty() {
+            crate::ui::controls::notice(
+                ui.ctx(),
+                "email-login-result",
+                "登录提示",
+                if email.error.is_some() {
+                    crate::ui::controls::DialogIcon::Error
+                } else {
+                    crate::ui::controls::DialogIcon::Info
+                },
+                std::mem::take(&mut email.status),
+            );
+        }
+        if can_cancel {
+            ui.add_space(8.0);
+            action.cancel = ui
+                .add_sized(
+                    [width, theme::CONTROL_HEIGHT],
+                    login_button("取消").frame(false),
+                )
+                .clicked();
+        }
+    });
+    action
 }
 
 #[derive(Default)]
@@ -2219,19 +3126,25 @@ fn phone_form(
 
 impl DeviceCenterApp {
     fn logout_dialog(&mut self, ctx: &egui::Context) {
+        let Some(edition) = self.logout_confirmation else {
+            return;
+        };
         let mut confirm = false;
         let mut cancel = false;
-        let response = egui::Modal::new(egui::Id::new("center-logout"))
+        let response = egui::Modal::new(egui::Id::new(("center-logout", edition)))
             .frame(dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(410.0);
                 cancel = crate::ui::controls::dialog_header(
                     ui,
-                    "退出登录？",
+                    &format!("退出{}登录？", edition.label()),
                     crate::ui::controls::DialogIcon::Warning,
                     true,
                 );
-                ui.label("当前连接将结束，本机设备也会从账号中移除。");
+                ui.label(format!(
+                    "{}当前连接将结束，本机设备也会从该账号中移除。",
+                    edition.label()
+                ));
                 let (accept, dismiss) = crate::ui::controls::dialog_actions(
                     ui,
                     Some(crate::ui::controls::DialogAction::new("退出登录").danger(true)),
@@ -2241,13 +3154,14 @@ impl DeviceCenterApp {
                 cancel |= dismiss;
             });
         if confirm {
-            self.logout_confirmation = false;
-            self.logout_pending = true;
-            self.cancel_login();
-            self.stop_viewer();
-            self.status = StatusMessage::info("正在结束观看并退出账号…");
+            self.cancel_login(edition);
+            self.confirm_logout(edition);
+            self.status = StatusMessage::info(format!(
+                "正在结束{}观看并退出账号…",
+                edition.label()
+            ));
         } else if cancel || response.should_close() {
-            self.logout_confirmation = false;
+            self.logout_confirmation = None;
         }
     }
 }

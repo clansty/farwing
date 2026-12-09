@@ -2,6 +2,7 @@ use super::*;
 use crate::features::host::assist::{Action, Mode, Passwords, Settings};
 
 pub(super) struct PasswordEditor {
+    edition: Edition,
     generation: u64,
     passwords: Passwords,
     code: String,
@@ -16,9 +17,10 @@ struct CardAction {
     retry: bool,
 }
 
-fn share_text(id: &str, settings: &Settings) -> String {
+fn share_text(edition: Edition, id: &str, settings: &Settings) -> String {
+    let brand = edition.brand_name();
     let mut text = format!(
-        "我正在使用 OpenUUYC，邀请你远程协助我的电脑。\n\n设备 ID：{}\n",
+        "我正在使用 OpenUUYC（{brand}），邀请你远程协助我的电脑。\n\n设备 ID：{}\n",
         assist_components::grouped_id(id)
     );
     if !settings.mode.needs_password() {
@@ -33,12 +35,15 @@ fn share_text(id: &str, settings: &Settings) -> String {
             text.push_str("本次连接需要密码验证和我的本机确认。\n");
         }
     }
-    text.push_str("\n打开 OpenUUYC 或网易 UU 远程，在“远程协助”中输入设备 ID 发起连接。\nOpenUUYC 下载：https://github.com/djkcyl/openuuyc/releases");
+    text.push_str(&format!(
+        "\n打开 OpenUUYC 或 {brand}，在“远程协助”中输入设备 ID 发起连接。\nOpenUUYC 下载：https://github.com/djkcyl/openuuyc/releases"
+    ));
     text
 }
 
 fn local_card(
     ui: &mut egui::Ui,
+    edition: Edition,
     snapshot: &crate::features::host::assist::Snapshot,
     saving: bool,
     show_code: &mut bool,
@@ -195,8 +200,11 @@ fn local_card(
                                     )
                                     .clicked()
                                 {
-                                    ui.ctx()
-                                        .copy_text(share_text(&snapshot.connect_id, settings));
+                                    ui.ctx().copy_text(share_text(
+                                        edition,
+                                        &snapshot.connect_id,
+                                        settings,
+                                    ));
                                     ui.ctx().data_mut(|data| {
                                         data.insert_temp(copied_id, (Instant::now(), fingerprint))
                                     });
@@ -226,22 +234,26 @@ fn local_card(
 }
 
 impl DeviceCenterApp {
-    fn edit_assist_password(&mut self, passwords: Passwords) {
-        self.center_ui.host_assist_settings_open = false;
+    fn edit_assist_password(&mut self, edition: Edition, passwords: Passwords) {
+        self.center_ui.host_assist_settings_edition = None;
+        let generation = self.edition_state(edition).login_generation;
         self.center_ui.host_assist_password = Some(PasswordEditor {
-            generation: self.login_generation,
+            edition,
+            generation,
             passwords,
             code: String::new(),
             confirmation: String::new(),
             visible: false,
         });
     }
-    fn host_assist_action(&mut self, action: Action) {
+    fn host_assist_action(&mut self, edition: Edition, action: Action) {
+        let generation = self.edition_state(edition).login_generation;
         if self
             .worker
             .commands
             .send(GuiCommand::HostAssist {
-                generation: self.login_generation,
+                edition,
+                generation,
                 action,
             })
             .is_err()
@@ -250,13 +262,14 @@ impl DeviceCenterApp {
         }
     }
 
-    pub(super) fn host_assist_controls(&mut self, ui: &mut egui::Ui) {
-        let Some(host) = self.host.clone() else {
+    pub(super) fn host_assist_controls(&mut self, ui: &mut egui::Ui, edition: Edition) {
+        let Some(host) = self.edition_state(edition).host.clone() else {
             return;
         };
         let snapshot = host.assistance.snapshot();
         let action = local_card(
             ui,
+            edition,
             &snapshot,
             host.status().saving,
             &mut self.center_ui.host_assist_show_code,
@@ -269,15 +282,15 @@ impl DeviceCenterApp {
         }
         if settings != snapshot.settings {
             match host.set_assistance(settings) {
-                Ok(()) => self.save_host_settings(),
+                Ok(()) => self.save_host_settings(edition),
                 Err(error) => self.status = StatusMessage::error(error.to_string()),
             }
         }
         if action.settings {
-            self.center_ui.host_assist_settings_open = true;
+            self.center_ui.host_assist_settings_edition = Some(edition);
         }
         if action.retry {
-            self.host_assist_action(Action::Refresh);
+            self.host_assist_action(edition, Action::Refresh);
         }
     }
     pub(super) fn host_assist_dialog(&mut self, ctx: &egui::Context) -> bool {
@@ -291,10 +304,12 @@ impl DeviceCenterApp {
         let Some(mut editor) = self.center_ui.host_assist_password.take() else {
             return false;
         };
-        if editor.generation != self.login_generation || self.logout_pending {
+        let edition = editor.edition;
+        let state = self.edition_state(edition);
+        if editor.generation != state.login_generation || state.logout_pending {
             return false;
         }
-        let Some(host) = self.host.clone() else {
+        let Some(host) = state.host.clone() else {
             return false;
         };
         let mut save = false;
@@ -345,7 +360,7 @@ impl DeviceCenterApp {
                 cancel |= dismiss;
             });
         if save {
-            self.center_ui.host_assist_settings_open = true;
+            self.center_ui.host_assist_settings_edition = Some(edition);
             self.center_ui.host_assist_show_code = false;
             let mut settings = host.assistance.settings();
             settings.custom_code = std::mem::take(&mut editor.code);
@@ -354,22 +369,23 @@ impl DeviceCenterApp {
                 settings.mode = Mode::Password;
             }
             match host.set_assistance(settings) {
-                Ok(()) => self.save_host_settings(),
+                Ok(()) => self.save_host_settings(edition),
                 Err(error) => self.status = StatusMessage::error(error.to_string()),
             }
         } else if !cancel && !response.should_close() {
             self.center_ui.host_assist_password = Some(editor);
         } else {
-            self.center_ui.host_assist_settings_open = true;
+            self.center_ui.host_assist_settings_edition = Some(edition);
         }
         true
     }
 
     fn assist_settings_dialog(&mut self, ctx: &egui::Context) -> bool {
-        if !self.center_ui.host_assist_settings_open {
+        let Some(edition) = self.center_ui.host_assist_settings_edition else {
             return false;
-        }
-        let Some(host) = self.host.clone() else {
+        };
+        let Some(host) = self.edition_state(edition).host.clone() else {
+            self.center_ui.host_assist_settings_edition = None;
             return false;
         };
         let original = host.assistance.settings();
@@ -411,7 +427,7 @@ impl DeviceCenterApp {
                             });
                         if selected != settings.passwords {
                             if selected.custom() && settings.custom_code.is_empty() {
-                                self.edit_assist_password(selected);
+                                self.edit_assist_password(edition, selected);
                             } else {
                                 settings.passwords = selected;
                             }
@@ -439,6 +455,7 @@ impl DeviceCenterApp {
                                     .clicked()
                                 {
                                     self.edit_assist_password(
+                                        edition,
                                         if settings.passwords == Passwords::Random {
                                             Passwords::Custom
                                         } else {
@@ -472,19 +489,19 @@ impl DeviceCenterApp {
             });
         if clipboard != original_clipboard {
             match host.set_clipboard_settings(clipboard) {
-                Ok(()) => self.save_host_settings(),
+                Ok(()) => self.save_host_settings(edition),
                 Err(error) => self.status = StatusMessage::error(error.to_string()),
             }
         }
         if settings != original {
             self.center_ui.host_assist_show_code = false;
             match host.set_assistance(settings) {
-                Ok(()) => self.save_host_settings(),
+                Ok(()) => self.save_host_settings(edition),
                 Err(error) => self.status = StatusMessage::error(error.to_string()),
             }
         }
         if close || modal.should_close() {
-            self.center_ui.host_assist_settings_open = false;
+            self.center_ui.host_assist_settings_edition = None;
         }
         true
     }

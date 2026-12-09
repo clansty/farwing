@@ -1,14 +1,16 @@
 use super::*;
 impl DeviceCenterApp {
-    pub(super) fn fetch_diagnostics(&mut self, device: crate::account::api::DeviceInfo) {
-        if self.logout_pending || self.mutation_pending {
+    pub(super) fn fetch_diagnostics(&mut self, edition: Edition, device: crate::account::api::DeviceInfo) {
+        let state = self.edition_state(edition);
+        if state.logout_pending || state.mutation_pending {
             return;
         }
         if self
             .worker
             .commands
             .send(GuiCommand::Diagnostics {
-                generation: self.login_generation,
+                edition,
+                generation: self.edition_state(edition).login_generation,
                 device,
                 options: self.media,
             })
@@ -47,6 +49,7 @@ pub(super) fn button_label(snapshot: Option<&crate::diagnostics::remote::Snapsho
 
 pub(super) fn popup(
     response: &egui::Response,
+    edition: Edition,
     controller: &str,
     target: &str,
     snapshot: Option<&crate::diagnostics::remote::Snapshot>,
@@ -90,7 +93,7 @@ pub(super) fn popup(
                         });
                     }
                     if ui.button("取消获取").clicked() {
-                        crate::diagnostics::remote::service::cancel(controller, target);
+                        crate::diagnostics::remote::service::cancel(edition, controller, target);
                     }
                     ui.ctx().request_repaint_after(Duration::from_millis(100));
                 }

@@ -56,13 +56,25 @@ impl DeviceCenterApp {
             state.error = Some(format!("保存设备名片设置失败：{error:#}"));
             return;
         }
+        let targets: Vec<_> = self
+            .enabled_editions()
+            .into_iter()
+            .filter(|edition| self.edition_state(*edition).is_signed_in())
+            .collect();
+        let state = &mut self.center_ui.device_card;
         state.settings = Some(settings);
         let (tx, rx) = std::sync::mpsc::channel();
         state.pending = Some(rx);
         state.error = None;
         let context = ui.ctx().clone();
         std::thread::spawn(move || {
-            let _ = tx.send(reporting::refresh().map_err(|error| format!("{error:#}")));
+            let mut result = Ok(());
+            for edition in targets {
+                if let Err(error) = reporting::refresh(edition) {
+                    result = Err(format!("{error:#}"));
+                }
+            }
+            let _ = tx.send(result);
             context.request_repaint();
         });
     }

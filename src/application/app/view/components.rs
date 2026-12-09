@@ -394,24 +394,28 @@ impl DeviceCenterApp {
             return;
         }
         if std::mem::take(&mut self.center_ui.components.completed)
-            && self.needs_login()
-            && !self.logout_pending
+            && !self.any_signed_in()
+            && !self.any_logout_pending()
+            && self.is_edition_enabled(Edition::Domestic)
+            && self.active_login_edition == Edition::Domestic
         {
-            self.begin_login();
+            self.begin_login(Edition::Domestic);
         }
-        if self.needs_login() || self.logout_pending {
+        if !self.any_signed_in() || self.any_logout_pending() {
             self.center_ui.components.confirm = None;
             self.center_ui.components.audio_confirm = None;
             return;
         }
-        let active = self
-            .host
-            .as_ref()
-            .is_some_and(|h| h.status().session_active);
+        let active = self.enabled_editions().into_iter().any(|e| {
+            self.edition_state(e)
+                .host
+                .as_ref()
+                .is_some_and(|h| h.status().session_active)
+        });
         self.center_ui.components.dialogs(
             ctx,
             active,
-            !self.needs_login() && self.center_ui.page == Page::Mine,
+            self.any_signed_in() && self.center_ui.page == Page::Mine,
         );
     }
 }

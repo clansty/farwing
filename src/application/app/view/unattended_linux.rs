@@ -96,8 +96,19 @@ impl ViewState {
 
 impl DeviceCenterApp {
     pub(super) fn login_screen_settings(&mut self, ui: &mut egui::Ui) {
-        let allowed = self.host.as_ref().is_some_and(|host| host.allowed());
-        let signed_in = self.host.as_ref().is_some_and(|host| !host.is_guest());
+        let enabled = self.enabled_editions();
+        let allowed = enabled.iter().any(|edition| {
+            self.edition_state(*edition)
+                .host
+                .as_ref()
+                .is_some_and(|host| host.allowed())
+        });
+        let signed_in = enabled.iter().any(|edition| {
+            self.edition_state(*edition)
+                .host
+                .as_ref()
+                .is_some_and(|host| !host.is_guest())
+        });
         let state = &mut self.center_ui.login_screen;
         state.poll(ui.ctx());
         let busy = state.job.as_ref().map(|(job, _)| *job);

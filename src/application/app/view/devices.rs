@@ -29,6 +29,7 @@ impl Sort {
 pub(super) struct ListUi {
     search: String,
     filter: Filter,
+    edition: Option<Edition>,
     sort: Sort,
     /// 选中的标签，全部命中才显示；一个都没选就是不过滤。
     tags: Vec<String>,
@@ -48,8 +49,8 @@ impl ListUi {
         // 清单还没读回来时无从判断有没有交集，按新增处理。
         let has_overlap = match rows {
             Some(rows) if !self.tags.is_empty() => rows.iter().any(|entry| {
-                let device_tags =
-                    store.map_or(&[][..], |store| store.tags(&entry.device.device_id));
+                let tag_key = entry.edition.tag_key(&entry.device.device_id);
+                let device_tags = store.map_or(&[][..], |store| store.tags(&tag_key));
                 std::iter::once(tag)
                     .chain(self.tags.iter().map(String::as_str))
                     .all(|wanted| device_tags.iter().any(|existing| existing == wanted))
@@ -64,6 +65,7 @@ impl ListUi {
 }
 
 struct Entry {
+    edition: Edition,
     device: DeviceInfo,
     group: usize,
     current: bool,
@@ -83,6 +85,14 @@ struct Entry {
 }
 
 impl Entry {
+    fn key(&self) -> DeviceKey {
+        DeviceKey::new(self.edition, &self.device.device_id)
+    }
+
+    fn tag_key(&self) -> String {
+        self.edition.tag_key(&self.device.device_id)
+    }
+
     fn has_menu(&self) -> bool {
         self.viewing || self.has_ports || !self.power_items.is_empty()
     }
@@ -121,7 +131,7 @@ impl DeviceCenterApp {
             return counts;
         };
         for entry in rows.into_iter().flatten() {
-            for tag in store.tags(&entry.device.device_id) {
+            for tag in store.tags(&entry.tag_key()) {
                 *counts.entry(tag.clone()).or_default() += 1;
             }
         }
@@ -132,18 +142,16 @@ impl DeviceCenterApp {
     }
 
     /// 详情页那个输入框的文本。换设备时先把上一台的草稿落盘，再按存储里的值重建。
-    pub(super) fn tag_draft(&mut self, id: &str) -> &mut String {
-        if !self.tag_draft.as_ref().is_some_and(|draft| draft.id == id) {
+    pub(super) fn tag_draft(&mut self, key: &DeviceKey) -> &mut String {
+        let tag_key = key.edition.tag_key(&key.id);
+        if !self.tag_draft.as_ref().is_some_and(|draft| draft.id == tag_key) {
             self.flush_tag_draft();
             let text = self
                 .tags
                 .as_ref()
-                .map(|store| store.tags(id).join(" "))
+                .map(|store| store.tags(&tag_key).join(" "))
                 .unwrap_or_default();
-            self.tag_draft = Some(TagDraft {
-                id: id.to_owned(),
-                text,
-            });
+            self.tag_draft = Some(TagDraft { id: tag_key, text });
         }
         &mut self
             .tag_draft
@@ -180,36 +188,48 @@ impl DeviceCenterApp {
     }
 
     fn device_entries(&self, management: bool) -> Option<Vec<Entry>> {
-        let mut devices = Vec::new();
-        if management {
-            let catalog = self.catalog.as_ref()?;
-            devices.extend(catalog.groups.desktop_devices.iter().map(|d| (d, 0)));
-            devices.extend(catalog.groups.mobile_devices.iter().map(|d| (d, 1)));
-            devices.extend(catalog.groups.tv_devices.iter().map(|d| (d, 2)));
-        } else {
-            devices.extend(
-                all_devices(self.devices.as_ref()?)
-                    .filter(|(_, d)| self.show_in_watching_list(d))
-                    .map(|(_, d)| (d, 0)),
-            );
+        let mut raw_devices = Vec::new();
+        let mut any_source_ready = false;
+        for edition in self.enabled_editions() {
+            let state = self.edition_state(edition);
+            if management {
+                if let Some(catalog) = state.catalog.as_ref() {
+                    any_source_ready = true;
+                    raw_devices.extend(catalog.groups.desktop_devices.iter().map(|d| (edition, d, 0)));
+                    raw_devices.extend(catalog.groups.mobile_devices.iter().map(|d| (edition, d, 1)));
+                    raw_devices.extend(catalog.groups.tv_devices.iter().map(|d| (edition, d, 2)));
+                }
+            } else if let Some(devices) = state.devices.as_ref() {
+                any_source_ready = true;
+                raw_devices.extend(
+                    all_devices(devices)
+                        .filter(|(_, d)| self.show_in_watching_list(edition, d))
+                        .map(|(_, d)| (edition, d, 0)),
+                );
+            }
         }
-        let controller_id = self
-            .devices
-            .as_ref()
-            .map(|list| list.current_device.device_id.as_str())
-            .unwrap_or("");
+        if !any_source_ready {
+            return None;
+        }
         Some(
-            devices
+            raw_devices
                 .into_iter()
-                .map(|(device, group)| {
+                .map(|(edition, device, group)| {
+                    let state = self.edition_state(edition);
+                    let controller_id = state
+                        .devices
+                        .as_ref()
+                        .map(|list| list.current_device.device_id.as_str())
+                        .unwrap_or("");
                     let id = device.device_id.as_str();
-                    let own_session = self.viewer_for_device(id).is_some();
-                    let connect_issue = self.viewer_action_issue(device);
-                    let current = self
+                    let key = DeviceKey::new(edition, id);
+                    let own_session = self.viewer_for_device(&key).is_some();
+                    let connect_issue = self.viewer_action_issue(&key, device);
+                    let current = state
                         .catalog
                         .as_ref()
                         .is_some_and(|c| c.groups.current_device_id == id);
-                    let has_ports = self.devices.as_ref().is_some_and(|list| {
+                    let has_ports = state.devices.as_ref().is_some_and(|list| {
                         list.my_binded_devices.iter().any(|d| {
                             d.device_id == id
                                 && d.device_id != list.current_device.device_id
@@ -218,7 +238,7 @@ impl DeviceCenterApp {
                     });
                     let controllable_online =
                         device.is_connected() && device.controllable && device.controlled_support;
-                    let transfer_issue = if self.logout_pending {
+                    let transfer_issue = if state.logout_pending {
                         Some("正在退出账号")
                     } else if !controllable_online {
                         Some("设备需要在线且允许连接")
@@ -228,15 +248,16 @@ impl DeviceCenterApp {
                     let transferring = has_ports
                         && !controller_id.is_empty()
                         && crate::features::file_transfer::service::is_transferring(
+                            edition,
                             controller_id,
                             id,
                         );
                     let port_service = if has_ports && !controller_id.is_empty() {
-                        crate::features::port_mapping::service::status(controller_id, id)
+                        crate::features::port_mapping::service::status(edition, controller_id, id)
                     } else {
                         None
                     };
-                    let port_issue = if self.logout_pending {
+                    let port_issue = if state.logout_pending {
                         Some("正在退出账号")
                     } else if port_service.is_none() && !controllable_online {
                         Some("设备需要在线且允许连接")
@@ -245,17 +266,21 @@ impl DeviceCenterApp {
                     };
                     let port_running = port_service.as_ref().is_some_and(|s| s.enabled);
                     let app_windows_active = !controller_id.is_empty()
-                        && crate::features::window_atlas::service::is_active(controller_id, id);
-                    let terminal_issue = if self.logout_pending {
+                        && crate::features::window_atlas::service::is_active(
+                            edition,
+                            controller_id,
+                            id,
+                        );
+                    let terminal_issue = if state.logout_pending {
                         Some("正在退出账号")
-                    } else if self.mutation_pending {
+                    } else if state.mutation_pending {
                         Some("正在处理设备操作")
                     } else if !controllable_online {
                         Some("设备需要在线且允许连接")
                     } else {
                         None
                     };
-                    let owned = self
+                    let owned = state
                         .catalog
                         .as_ref()
                         .is_some_and(|c| c.groups.entries().any(|(_, d)| d.device_id == id));
@@ -280,7 +305,7 @@ impl DeviceCenterApp {
                             .map(|action| {
                                 (
                                     action,
-                                    self.power_available(device, action)
+                                    self.power_available(edition, device, action)
                                         .err()
                                         .map(|e| e.to_string()),
                                 )
@@ -290,13 +315,14 @@ impl DeviceCenterApp {
                         Vec::new()
                     };
                     Entry {
+                        edition,
                         device: device.clone(),
                         group,
                         current,
-                        viewing: !management && self.is_viewing_target(id),
+                        viewing: !management && self.is_viewing_target(edition, id),
                         own_session,
                         connect_issue,
-                        takeover: self.needs_takeover(device),
+                        takeover: self.needs_takeover(edition, device),
                         has_ports,
                         transfer_issue,
                         transferring,
@@ -305,7 +331,7 @@ impl DeviceCenterApp {
                         terminal_issue,
                         app_windows_active,
                         power_items,
-                        status: self.device_status(device),
+                        status: self.device_status(&key, device),
                     }
                 })
                 .collect(),
@@ -313,17 +339,50 @@ impl DeviceCenterApp {
     }
 
     fn device_list(&mut self, ui: &mut egui::Ui, management: bool) {
+        let dual = self.dual_enabled();
         let rows = self.device_entries(management);
         let index = usize::from(management);
-        let count = rows.as_ref().map_or(0, Vec::len);
-        let online = rows
+        if !dual {
+            self.center_ui.device_lists[index].edition = None;
+        }
+        let edition_filter = if dual {
+            self.center_ui.device_lists[index].edition
+        } else {
+            None
+        };
+        let edition_filtered_rows: Option<Vec<&Entry>> = rows.as_ref().map(|r| {
+            r.iter()
+                .filter(|e| edition_filter.is_none_or(|ed| e.edition == ed))
+                .collect()
+        });
+        let total_count = rows.as_ref().map_or(0, Vec::len);
+        let domestic_count = rows
+            .as_ref()
+            .map_or(0, |r| r.iter().filter(|e| e.edition == Edition::Domestic).count());
+        let intl_count = rows.as_ref().map_or(0, |r| {
+            r.iter()
+                .filter(|e| e.edition == Edition::International)
+                .count()
+        });
+        let count = edition_filtered_rows.as_ref().map_or(0, Vec::len);
+        let online = edition_filtered_rows
             .as_ref()
             .map_or(0, |r| r.iter().filter(|e| e.device.is_connected()).count());
-        let offline = rows.as_ref().map_or(0, |r| {
+        let offline = edition_filtered_rows.as_ref().map_or(0, |r| {
             r.iter()
                 .filter(|e| e.device.status == "DISCONNECTED")
                 .count()
         });
+        let refresh_pending = self
+            .enabled_editions()
+            .into_iter()
+            .any(|e| self.edition_state(e).refresh_pending);
+        let any_logout_pending = self.any_logout_pending();
+        let refreshed_at = self
+            .enabled_editions()
+            .into_iter()
+            .filter_map(|e| self.edition_state(e).refreshed_at)
+            .max();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
@@ -342,17 +401,17 @@ impl DeviceCenterApp {
             });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let response = ui.add_enabled(
-                    !self.refresh_pending && !self.logout_pending,
-                    egui::Button::new(if self.refresh_pending {
+                    !refresh_pending && !any_logout_pending,
+                    egui::Button::new(if refresh_pending {
                         "刷新中…"
                     } else {
                         "刷新设备"
                     }),
                 );
                 if response.clicked() {
-                    self.request_refresh();
+                    self.request_refresh(None);
                 }
-                if let Some(at) = self.refreshed_at {
+                if let Some(at) = refreshed_at {
                     response
                         .on_hover_text(format!("上次状态更新于 {} 秒前", at.elapsed().as_secs()));
                 }
@@ -388,13 +447,23 @@ impl DeviceCenterApp {
                 });
         });
         ui.add_space(8.0);
-        // 状态和标签同一行；标签多的账号这里会自然折到第二行。
+        // 状态、版本与标签同一行；标签多的账号这里会自然折到第二行。
         let active_tags = self.center_ui.device_lists[index].tags.clone();
         let tag_counts = self.tag_counts(rows.as_deref(), &active_tags);
         let tag_rows = rows.as_deref();
         let tag_store = self.tags.as_ref();
         let state = &mut self.center_ui.device_lists[index];
         ui.horizontal_wrapped(|ui| {
+            if dual {
+                for (target, label, n) in [
+                    (None, "全部版本", total_count),
+                    (Some(Edition::Domestic), "国内版", domestic_count),
+                    (Some(Edition::International), "国际版", intl_count),
+                ] {
+                    ui.selectable_value(&mut state.edition, target, format!("{label}  {n}"));
+                }
+                ui.add_space(8.0);
+            }
             for (filter, label, n) in [
                 (Filter::All, "全部", count),
                 (Filter::Online, "在线", online),
@@ -420,15 +489,27 @@ impl DeviceCenterApp {
         });
         let query = state.search.trim().to_lowercase();
         let filter = state.filter;
+        let edition_filter = if dual { state.edition } else { None };
         let sort = state.sort;
         ui.add_space(16.0);
         self.alert(ui);
+        let catalog_error = self
+            .enabled_editions()
+            .into_iter()
+            .filter_map(|e| {
+                self.edition_state(e)
+                    .catalog_error
+                    .as_deref()
+                    .map(|err| format!("{}：{err}", e.label()))
+            })
+            .collect::<Vec<_>>();
+        let catalog_error_text = (!catalog_error.is_empty()).then(|| catalog_error.join("；"));
         crate::ui::controls::observe_notice(
             ui.ctx(),
             "catalog-error",
             "设备清单未更新",
             crate::ui::controls::DialogIcon::Warning,
-            self.catalog_error.as_deref().filter(|_| management),
+            catalog_error_text.as_deref().filter(|_| management),
         );
         let Some(mut rows) = rows else {
             self.empty_state(ui, "正在读取设备清单…", None);
@@ -439,13 +520,14 @@ impl DeviceCenterApp {
         let store = self.tags.as_ref();
         rows.retain(|e| {
             let d = &e.device;
-            let tags = store.map_or(&[][..], |store| store.tags(&d.device_id));
+            let tags = store.map_or(&[][..], |store| store.tags(&e.tag_key()));
             let visible = match filter {
                 Filter::All => true,
                 Filter::Online => d.is_connected(),
                 Filter::Offline => d.status == "DISCONNECTED",
             };
             visible
+                && edition_filter.is_none_or(|ed| e.edition == ed)
                 && selected_tags
                     .iter()
                     .all(|wanted| tags.iter().any(|tag| tag == wanted))
@@ -455,6 +537,8 @@ impl DeviceCenterApp {
                         &d.device_id,
                         &d.platform_label(),
                         &d.version_name,
+                        e.edition.label(),
+                        e.edition.brand_name(),
                     ]
                     .iter()
                     .any(|value| value.to_lowercase().contains(&query))
@@ -475,22 +559,24 @@ impl DeviceCenterApp {
                         .to_lowercase()
                         .cmp(&display_alias(&b.device).to_lowercase())
                 })
+                .then_with(|| a.edition.cmp(&b.edition))
                 .then_with(|| a.device.device_id.cmp(&b.device.device_id))
         });
         if rows.is_empty() {
             let clear_filters = self.empty_state(
                 ui,
-                if count == 0 {
+                if total_count == 0 {
                     "暂无设备"
                 } else {
                     "没有符合条件的设备"
                 },
-                (count > 0).then_some("清除搜索和筛选"),
+                (total_count > 0).then_some("清除搜索和筛选"),
             );
             if clear_filters {
                 let state = &mut self.center_ui.device_lists[index];
                 state.search.clear();
                 state.filter = Filter::All;
+                state.edition = None;
                 state.clear_tags();
             }
             return;
@@ -516,14 +602,15 @@ impl DeviceCenterApp {
                     ui.add_space(6.0);
                 }
                 for entry in entries {
-                    let selected =
-                        self.selected_device_id.as_deref() == Some(&entry.device.device_id);
-                    let tags = store.map(|store| store.tags(&entry.device.device_id));
+                    let key = entry.key();
+                    let selected = self.selected_device.as_ref() == Some(&key);
+                    let tags = store.map(|store| store.tags(&entry.tag_key()));
                     if let Some(action) = ui
-                        .push_id(&entry.device.device_id, |ui| {
+                        .push_id((entry.edition, &entry.device.device_id), |ui| {
                             row(
                                 ui,
                                 entry,
+                                dual,
                                 selected,
                                 tags,
                                 &mut self.center_ui.wallpapers,
@@ -532,52 +619,58 @@ impl DeviceCenterApp {
                         })
                         .inner
                     {
-                        picked = Some((entry.device.device_id.clone(), action));
+                        picked = Some((key, action));
                     }
                     ui.add_space(6.0);
                 }
                 ui.add_space(12.0);
             }
         });
-        if let Some((id, action)) = picked {
+        if let Some((key, action)) = picked {
+            let edition = key.edition;
             match action {
-                Action::Details => self.open_details(id),
+                Action::Details => self.open_details(key),
                 Action::Connect => {
-                    self.selected_device_id = Some(id);
+                    self.selected_device = Some(key);
                     self.start_viewer();
                 }
                 Action::Audio => {
-                    self.selected_device_id = Some(id);
+                    self.selected_device = Some(key);
                     self.start_viewer_mode(LaunchMode::AudioOnly);
                 }
                 Action::AppWindows => {
-                    self.selected_device_id = Some(id.clone());
-                    if let Some(device) = self.detail_device(&id).cloned() {
-                        let already_active = self.devices.as_ref().is_some_and(|list| {
-                            crate::features::window_atlas::service::is_active(
-                                &list.current_device.device_id,
-                                &id,
-                            )
-                        });
-                        let need_takeover = !already_active && self.needs_takeover(&device);
+                    self.selected_device = Some(key.clone());
+                    if let Some(device) = self.detail_device(&key).cloned() {
+                        let already_active = self
+                            .edition_state(edition)
+                            .devices
+                            .as_ref()
+                            .is_some_and(|list| {
+                                crate::features::window_atlas::service::is_active(
+                                    edition,
+                                    &list.current_device.device_id,
+                                    &key.id,
+                                )
+                            });
+                        let need_takeover = !already_active && self.needs_takeover(edition, &device);
                         if !need_takeover {
-                            self.open_details(id.clone());
-                            self.center_ui.open_atlas_popup = Some(id);
+                            self.open_details(key.clone());
+                            self.center_ui.open_atlas_popup = Some(key);
                         }
-                        self.start_app_windows_with_takeover(device, None);
+                        self.start_app_windows_with_takeover(edition, device, None);
                     }
                 }
                 Action::DisconnectAppWindows => {
-                    self.disconnect_app_windows(&id);
+                    self.disconnect_app_windows(&key);
                 }
-                Action::Files => self.open_file_transfer(id),
+                Action::Files => self.open_file_transfer(key),
                 #[cfg(target_os = "linux")]
-                Action::FuseMount => self.mount_file_transfer_fuse(id),
-                Action::Ports => self.open_port_mapping(id),
-                Action::Terminal => self.launch_remote_terminal(&id, None),
+                Action::FuseMount => self.mount_file_transfer_fuse(key),
+                Action::Ports => self.open_port_mapping(key),
+                Action::Terminal => self.launch_remote_terminal(edition, &key.id, None),
                 Action::Power(power_action) => {
-                    if let Some(device) = self.detail_device(&id).cloned() {
-                        self.begin_power(device, power_action);
+                    if let Some(device) = self.detail_device(&key).cloned() {
+                        self.begin_power(edition, device, power_action);
                     }
                 }
             }
@@ -604,6 +697,7 @@ fn action_menu_item(ui: &mut egui::Ui, label: &str, detail: &str, issue: Option<
 fn row(
     ui: &mut egui::Ui,
     entry: &Entry,
+    dual: bool,
     selected: bool,
     tags: Option<&[String]>,
     wallpapers: &mut crate::application::wallpaper::Wallpapers,
@@ -618,7 +712,7 @@ fn row(
     if !ui.is_rect_visible(rect) {
         return None;
     }
-    let texture = wallpapers.texture(ui.ctx(), &device.device_id, &device.wallpaper_url);
+    let texture = wallpapers.texture(ui.ctx(), &entry.tag_key(), &device.wallpaper_url);
     let fill = if selected {
         crate::ui::theme::SELECTED
     } else if response.hovered() {
@@ -667,15 +761,35 @@ fn row(
         rect.min + vec2(148.0, 18.0),
         egui::pos2(name_right, rect.top() + 70.0),
     )));
-    name.add(
-        egui::Label::new(
-            RichText::new(display_alias(device))
-                .size(crate::ui::theme::SECTION)
-                .strong(),
+    name.horizontal(|ui| {
+        if dual {
+            let (bg, fg) = match entry.edition {
+                Edition::Domestic => (theme::SELECTED, theme::ACCENT),
+                Edition::International => (Color32::from_rgb(232, 244, 240), Color32::from_rgb(21, 128, 97)),
+            };
+            egui::Frame::new()
+                .fill(bg)
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(5, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(entry.edition.short_label())
+                            .size(crate::ui::theme::TINY)
+                            .color(fg)
+                            .strong(),
+                    );
+                });
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(display_alias(device))
+                    .size(crate::ui::theme::SECTION)
+                    .strong(),
+            )
+            .truncate(),
         )
-        .truncate(),
-    )
-    .on_hover_text(display_alias(device));
+        .on_hover_text(display_alias(device));
+    });
     // 标签跟着 ID 一行显示，不额外占高度；太长的部分由 truncate 截掉。
     let mut id_line = format!(
         "{}{}",

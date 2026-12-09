@@ -380,45 +380,34 @@ impl DeviceCenterApp {
             self.flush_tag_draft();
             return;
         }
-        let Some(id) = self.center_ui.detail_id.clone() else {
+        let Some(key) = self.center_ui.detail_key.clone() else {
             self.center_ui.close_details();
             return;
         };
-        if self.detail_device(&id).is_none() {
+        if !self.is_edition_enabled(key.edition) || self.detail_device(&key).is_none() {
             self.flush_tag_draft();
-            self.extra_details.remove(&id);
-            if self.detail_pending.as_deref() == Some(&id) {
-                self.detail_pending = None;
+            let state = self.edition_mut(key.edition);
+            state.extra_details.remove(&key.id);
+            if state.detail_pending.as_deref() == Some(&key.id) {
+                state.detail_pending = None;
             }
             self.center_ui.close_details();
         }
     }
 
-    pub(super) fn detail_device(&self, id: &str) -> Option<&DeviceInfo> {
-        self.devices
-            .as_ref()
-            .and_then(|list| {
-                all_devices(list)
-                    .find(|(_, d)| d.device_id == id)
-                    .map(|(_, d)| d)
-            })
-            .or_else(|| {
-                self.catalog.as_ref().and_then(|catalog| {
-                    catalog
-                        .groups
-                        .entries()
-                        .find(|(_, d)| d.device_id == id)
-                        .map(|(_, d)| d)
-                })
-            })
+    pub(super) fn detail_device(&self, key: &DeviceKey) -> Option<&DeviceInfo> {
+        self.device_for_key(key)
     }
 
     pub(super) fn device_details_page(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.center_ui.detail_id.clone() else {
+        let Some(key) = self.center_ui.detail_key.clone() else {
             self.center_ui.close_details();
             return;
         };
-        let Some(device) = self.detail_device(&id).cloned() else {
+        let edition = key.edition;
+        let id = key.id.clone();
+        let wp_key = edition.tag_key(&id);
+        let Some(device) = self.detail_device(&key).cloned() else {
             self.center_ui.close_details();
             return;
         };
@@ -441,13 +430,15 @@ impl DeviceCenterApp {
         let mut terminal_retry = false;
         let mut terminal_disconnect = false;
         let mut diagnostics = false;
-        let controller_id = self
+        let state = self.edition_state(edition);
+        let controller_id = state
             .devices
             .as_ref()
             .map(|list| list.current_device.device_id.clone())
             .unwrap_or_default();
-        let diagnostic_state = crate::diagnostics::remote::service::snapshot(&controller_id, &id);
-        let has_ports = self.devices.as_ref().is_some_and(|list| {
+        let diagnostic_state =
+            crate::diagnostics::remote::service::snapshot(edition, &controller_id, &id);
+        let has_ports = state.devices.as_ref().is_some_and(|list| {
             list.my_binded_devices.iter().any(|d| {
                 d.device_id == id
                     && d.device_id != list.current_device.device_id
@@ -455,16 +446,16 @@ impl DeviceCenterApp {
             })
         });
         let has_diagnostics = has_ports && device.platform == 1;
-        let texture = self
-            .center_ui
-            .wallpapers
-            .texture(ui.ctx(), &id, &device.wallpaper_url);
+        let texture =
+            self.center_ui
+                .wallpapers
+                .texture(ui.ctx(), &wp_key, &device.wallpaper_url);
         // 返回按钮没有衬底，直接压在壁纸左上角：浅色壁纸要把墨色换深。
         let ink = texture
             .as_ref()
             .and_then(|t| {
                 let uv = device_visuals::detail_header_uv(t.size_vec2(), viewport.x, HEADER_HEIGHT);
-                self.center_ui.wallpapers.mean_luma(&id, uv)
+                self.center_ui.wallpapers.mean_luma(&wp_key, uv)
             })
             .filter(|luma| *luma > LIGHT_WALLPAPER_LUMA)
             .map(|_| theme::TEXT_ON_LIGHT);
@@ -482,21 +473,18 @@ impl DeviceCenterApp {
             )
             .clicked();
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let pending = self.edition_state(edition).detail_pending.as_deref() == Some(&id);
                 refresh = ui
                     .add_enabled(
-                        self.detail_pending.as_deref() != Some(&id),
-                        egui::Button::new(if self.detail_pending.as_deref() == Some(&id) {
-                            "刷新中…"
-                        } else {
-                            "刷新详情"
-                        }),
+                        !pending,
+                        egui::Button::new(if pending { "刷新中…" } else { "刷新详情" }),
                     )
                     .clicked();
             });
         });
         if self.center_ui.edit.is_none()
             && self.center_ui.power.is_none()
-            && !self.logout_confirmation
+            && self.logout_confirmation.is_none()
             && !self.exit_requested
             && self.takeover_confirmation.is_none()
             && !egui::Popup::is_any_open(ui.ctx())
@@ -510,35 +498,38 @@ impl DeviceCenterApp {
             return;
         }
         if refresh {
-            self.center_ui.wallpapers.refresh(&id);
-            self.extra_details.remove(&id);
-            self.detail_pending = Some(id.clone());
+            self.center_ui.wallpapers.refresh(&wp_key);
+            let st = self.edition_mut(edition);
+            st.extra_details.remove(&id);
+            st.detail_pending = Some(id.clone());
             if self
                 .worker
                 .commands
-                .send(GuiCommand::Detail(id.clone()))
+                .send(GuiCommand::Detail(key.clone()))
                 .is_err()
             {
-                self.detail_pending = None;
+                self.edition_mut(edition).detail_pending = None;
             }
         }
-        let current = self
+        let state = self.edition_state(edition);
+        let current = state
             .catalog
             .as_ref()
             .is_some_and(|c| c.groups.current_device_id == id)
-            || self
+            || state
                 .devices
                 .as_ref()
                 .is_some_and(|l| l.current_device.device_id == id);
-        let owned = self
+        let owned = state
             .catalog
             .as_ref()
             .is_some_and(|c| c.groups.entries().any(|(_, d)| d.device_id == id));
-        let detail = self
+        let detail = state
             .extra_details
             .get(&id)
             .or_else(|| {
-                self.catalog
+                state
+                    .catalog
                     .as_ref()
                     .and_then(|c| c.details.get(&id))
                     .map(|d| &d.value)
@@ -546,7 +537,7 @@ impl DeviceCenterApp {
             .cloned();
         let wallpaper_note = if device.wallpaper_url.is_empty() {
             "未提供桌面壁纸"
-        } else if self.center_ui.wallpapers.failed(&id) {
+        } else if self.center_ui.wallpapers.failed(&wp_key) {
             "壁纸暂时无法加载"
         } else {
             "正在加载桌面壁纸…"
@@ -575,28 +566,43 @@ impl DeviceCenterApp {
         let mut commit_tags = false;
         let mut power = None;
         let mut exit_account = false;
+        let detail_err = detail
+            .as_ref()
+            .and_then(|result| result.as_ref().err())
+            .cloned();
+        let refresh_err = state
+            .catalog
+            .as_ref()
+            .and_then(|c| c.details.get(&id))
+            .and_then(|d| d.refresh_error.as_deref())
+            .map(str::to_owned);
+        let own_device = state
+            .devices
+            .as_ref()
+            .is_some_and(|list| list.current_device.device_id == id);
+        let policy_host = state
+            .host
+            .clone()
+            .filter(|h| !h.is_guest() && !own_device);
+        let edition_logout_pending = state.logout_pending;
+        let edition_mutation_pending = state.mutation_pending;
         self.alert(ui);
         crate::ui::controls::observe_notice(
             ui.ctx(),
-            ("device-detail-error", &id),
+            ("device-detail-error", &key),
             "硬件信息读取失败",
             crate::ui::controls::DialogIcon::Warning,
-            detail
-                .as_ref()
-                .and_then(|result| result.as_ref().err())
-                .map(String::as_str),
+            detail_err.as_deref(),
         );
         crate::ui::controls::observe_notice(
             ui.ctx(),
-            ("device-detail-refresh", &id),
+            ("device-detail-refresh", &key),
             "硬件信息刷新失败",
             crate::ui::controls::DialogIcon::Warning,
-            self.catalog
-                .as_ref()
-                .and_then(|c| c.details.get(&id))
-                .and_then(|d| d.refresh_error.as_deref()),
+            refresh_err.as_deref(),
         );
-        crate::ui::controls::page_scroll(("device-details-page", &id)).show(ui, |ui| {
+        let viewing = self.is_viewing_target(edition, &id);
+        crate::ui::controls::page_scroll(("device-details-page", &key)).show(ui, |ui| {
             let width = ui.available_width();
             // Heights and spacing are logical pixels, independent of the viewport.
             let pad = 20.0;
@@ -604,7 +610,6 @@ impl DeviceCenterApp {
             let card_h = 116.0;
             let card_y = hero_h - 24.0;
             let has_power = owned && !current && matches!(device.platform, 1 | 4);
-            let viewing = self.is_viewing_target(&id);
             let power_y = card_y + card_h + 16.0;
             let info_y = if has_power || has_ports || viewing {
                 power_y + theme::CONTROL_HEIGHT + 24.0
@@ -612,9 +617,10 @@ impl DeviceCenterApp {
                 card_y + card_h + 24.0
             };
             let row_h = 42.0;
-            let table_bottom = info_y + 28.0 + row_h * 4.0;
-            let divider_y = table_bottom + 24.0;
+            let info_rows = if policy_host.is_some() { 5.0 } else { 4.0 };
+            let table_bottom = info_y + 28.0 + row_h * info_rows;
             // 标签直接就地编辑，放在「设备管理」按钮行上面，它不弹对话框。
+            let divider_y = table_bottom + 24.0;
             let tags_y = divider_y + 20.0;
             let footer_y = tags_y + theme::CONTROL_HEIGHT + 16.0;
             let body_h = if owned {
@@ -684,7 +690,7 @@ impl DeviceCenterApp {
                 .truncate(),
             )
             .on_hover_text(display_alias(&device));
-            let status = self.device_status(&device);
+            let status = self.device_status(&key, &device);
             crate::ui::controls::device_status_badge(
                 ui,
                 egui::Rect::from_min_size(
@@ -699,8 +705,11 @@ impl DeviceCenterApp {
                     egui::pos2(title_x, card.top() + 88.0),
                     card.max - vec2(15.0, 5.0),
                 )));
-            let mut summary_text = format!("{os}   |   设备 ID: {id}   |   客户端版本: {version}");
-            if let Some(tags) = self.tags.as_ref().map(|store| store.tags(&id))
+            let mut summary_text = format!(
+                "{}   |   {os}   |   设备 ID: {id}   |   客户端版本: {version}",
+                edition.label()
+            );
+            if let Some(tags) = self.tags.as_ref().map(|store| store.tags(&wp_key))
                 && !tags.is_empty()
             {
                 summary_text.push_str("   |   标签: ");
@@ -728,19 +737,19 @@ impl DeviceCenterApp {
                     vec2(156.0, theme::CONTROL_HEIGHT),
                 );
                 let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                let issue = self.viewer_action_issue(&device);
-                let own_session = self.viewer_for_device(&id).is_some();
+                let issue = self.viewer_action_issue(&key, &device);
+                let own_session = self.viewer_for_device(&key).is_some();
                 let button = detail_button(
                     &mut button_ui,
                     if own_session {
                         "打开观看窗口"
-                    } else if self.needs_takeover(&device) {
+                    } else if self.needs_takeover(edition, &device) {
                         "接管设备"
                     } else {
                         "连接设备"
                     },
                     Glyph::Monitor,
-                    !self.mutation_pending && !self.logout_pending && issue.is_none(),
+                    !edition_mutation_pending && !edition_logout_pending && issue.is_none(),
                     rect.size(),
                     ButtonTone::Primary,
                 );
@@ -770,7 +779,7 @@ impl DeviceCenterApp {
                         vec2(button_w, theme::CONTROL_HEIGHT),
                     );
                     let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                    let issue = self.power_available(&device, action).err();
+                    let issue = self.power_available(edition, &device, action).err();
                     let button = detail_button(
                         &mut button_ui,
                         action.label(),
@@ -796,18 +805,18 @@ impl DeviceCenterApp {
                     at(pad + (power_count + 1) as f32 * (button_w + gap), power_y),
                     vec2(button_w, theme::CONTROL_HEIGHT),
                 );
-                let transferring = self.devices.as_ref().is_some_and(|list| {
-                    crate::features::file_transfer::service::is_transferring(
-                        &list.current_device.device_id,
+                let transferring = !controller_id.is_empty()
+                    && crate::features::file_transfer::service::is_transferring(
+                        edition,
+                        &controller_id,
                         &id,
-                    )
-                });
+                    );
                 let mut file_ui = ui.new_child(egui::UiBuilder::new().max_rect(file_rect));
                 let file_button = detail_button(
                     &mut file_ui,
                     "文件传输",
                     Glyph::Files,
-                    !self.logout_pending
+                    !edition_logout_pending
                         && device.is_connected()
                         && device.controllable
                         && device.controlled_support,
@@ -840,10 +849,10 @@ impl DeviceCenterApp {
                     ),
                     vec2(button_w, theme::CONTROL_HEIGHT),
                 );
-                let popup_id = egui::Id::new(("terminal-popup", &id));
+                let popup_id = egui::Id::new(("terminal-popup", &key));
                 let popup_was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
                 let state =
-                    crate::features::terminal::service::snapshot(&controller_id, &id);
+                    crate::features::terminal::service::snapshot(edition, &controller_id, &id);
                 let terminal_active = state.as_ref().is_some_and(|state| {
                     matches!(
                         state.phase,
@@ -857,7 +866,7 @@ impl DeviceCenterApp {
                     &mut terminal_ui,
                     "终端",
                     Glyph::Terminal,
-                    !self.logout_pending
+                    !edition_logout_pending
                         && device.is_connected()
                         && device.controllable
                         && device.controlled_support,
@@ -1012,33 +1021,29 @@ impl DeviceCenterApp {
                     });
                 let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
                 if popup_open && state.is_some() {
-                    self.center_ui.terminal_popup_target = Some(id.clone());
+                    self.center_ui.terminal_popup_target = Some(key.clone());
                     if self
                         .center_ui
                         .terminal_last_touch
                         .is_none_or(|touched| touched.elapsed() >= Duration::from_secs(2))
                     {
                         self.center_ui.terminal_last_touch = Some(Instant::now());
-                        crate::features::terminal::service::touch(&controller_id, &id);
+                        crate::features::terminal::service::touch(edition, &controller_id, &id);
                     }
                 } else if !popup_open {
                     self.center_ui.terminal_popup_target = None;
                     self.center_ui.terminal_last_touch = None;
                 }
-                let auto_target = self.center_ui.terminal_auto_target.as_deref();
-                if manual_new
-                    || (popup_open
-                        && empty_ready
-                        && auto_target != Some(id.as_str()))
-                {
-                    self.center_ui.terminal_auto_target = Some(id.clone());
-                    self.launch_remote_terminal(&id, None);
-                } else if !popup_open && auto_target == Some(id.as_str()) {
+                let is_auto = self.center_ui.terminal_auto_target.as_ref() == Some(&key);
+                if manual_new || (popup_open && empty_ready && !is_auto) {
+                    self.center_ui.terminal_auto_target = Some(key.clone());
+                    self.launch_remote_terminal(edition, &id, None);
+                } else if !popup_open && is_auto {
                     self.center_ui.terminal_auto_target = None;
                 }
                 if let Some(session) = launch_session {
-                    self.center_ui.terminal_auto_target = Some(id.clone());
-                    self.launch_remote_terminal(&id, Some(session));
+                    self.center_ui.terminal_auto_target = Some(key.clone());
+                    self.launch_remote_terminal(edition, &id, Some(session));
                 }
                 terminal_retry |= retry;
                 let rect = egui::Rect::from_min_size(
@@ -1046,15 +1051,12 @@ impl DeviceCenterApp {
                     vec2(button_w, theme::CONTROL_HEIGHT),
                 );
                 let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                let service = self.devices.as_ref().and_then(|list| {
-                    crate::features::port_mapping::service::status(
-                        &list.current_device.device_id,
-                        &id,
-                    )
-                });
+                let service = (!controller_id.is_empty()).then(|| {
+                    crate::features::port_mapping::service::status(edition, &controller_id, &id)
+                }).flatten();
                 let running = service.as_ref().is_some_and(|s| s.enabled);
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
-                let available = !self.logout_pending
+                let available = !edition_logout_pending
                     && (service.is_some()
                         || (device.is_connected()
                             && device.controllable
@@ -1083,12 +1085,12 @@ impl DeviceCenterApp {
                     vec2(button_w, theme::CONTROL_HEIGHT),
                 );
                 let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                let issue = self.viewer_action_issue(&device);
+                let issue = self.viewer_action_issue(&key, &device);
                 let button = detail_button(
                     &mut button_ui,
                     "仅音频",
                     Glyph::Headphones,
-                    !self.mutation_pending && !self.logout_pending && issue.is_none(),
+                    !edition_mutation_pending && !edition_logout_pending && issue.is_none(),
                     rect.size(),
                     ButtonTone::Normal,
                 );
@@ -1109,7 +1111,7 @@ impl DeviceCenterApp {
                 );
                 let mut app_ui = ui.new_child(egui::UiBuilder::new().max_rect(app_rect));
                 let app_service =
-                    crate::features::window_atlas::service::snapshot(&controller_id, &id);
+                    crate::features::window_atlas::service::snapshot(edition, &controller_id, &id);
                 let app_active = app_service.as_ref().is_some_and(|s| {
                     matches!(
                         s.phase,
@@ -1117,12 +1119,12 @@ impl DeviceCenterApp {
                             | crate::features::window_atlas::service::Phase::Ready
                     )
                 });
-                let app_issue = if self.logout_pending {
+                let app_issue = if edition_logout_pending {
                     Some("正在退出账号".to_owned())
-                } else if self.mutation_pending {
+                } else if edition_mutation_pending {
                     Some("正在处理设备操作".to_owned())
                 } else if app_service.is_none() {
-                    self.connection_issue(&device).err()
+                    self.connection_issue(edition, &device).err()
                 } else {
                     None
                 };
@@ -1141,8 +1143,8 @@ impl DeviceCenterApp {
                 if app_button.clicked() && !app_active {
                     app_windows_start = true;
                 }
-                let app_popup_id = egui::Id::new(("app-windows-popup", &id));
-                if self.center_ui.open_atlas_popup.as_deref() == Some(id.as_str()) {
+                let app_popup_id = egui::Id::new(("app-windows-popup", &key));
+                if self.center_ui.open_atlas_popup.as_ref() == Some(&key) {
                     self.center_ui.open_atlas_popup = None;
                     egui::Popup::open_id(ui.ctx(), app_popup_id);
                 }
@@ -1434,10 +1436,12 @@ impl DeviceCenterApp {
                     false,
                 );
             }
+            let edition_value = format!("{}（{}）", edition.label(), edition.brand_name());
             for (i, (label, value, glyph, copy)) in [
                 ("操作系统", os.as_str(), Glyph::System, false),
                 ("设备 ID", id.as_str(), Glyph::Monitor, true),
                 ("客户端版本", version, Glyph::Version, false),
+                ("服务版本", edition_value.as_str(), Glyph::Version, false),
             ]
             .into_iter()
             .enumerate()
@@ -1448,17 +1452,13 @@ impl DeviceCenterApp {
                 );
                 specification(ui, rect, label, value, glyph, copy);
             }
-            // 「设备信息」那一列空出来的最后一行正好放这条：这台设备能不能控制本机。
-            let own_device = self
-                .devices
-                .as_ref()
-                .is_some_and(|list| list.current_device.device_id == id);
-            if let Some(host) = self.host.clone().filter(|h| !h.is_guest() && !own_device) {
+            // 「设备信息」最后一栏：这台设备能不能控制本机。
+            if let Some(host) = policy_host {
                 use crate::features::host::policy::DevicePolicy;
                 let current = host.device_policies().get(&id).copied().unwrap_or_default();
                 let mut selected = current;
                 let rect = egui::Rect::from_min_size(
-                    egui::pos2(right, canvas.top() + info_y + 28.0 + 3.0 * row_h),
+                    egui::pos2(right, canvas.top() + info_y + 28.0 + 4.0 * row_h),
                     vec2(right_w, row_h),
                 );
                 let mut row = ui.new_child(
@@ -1475,7 +1475,7 @@ impl DeviceCenterApp {
                     "这台设备能否远程控制本机；跟随全局即按被控设置里的「允许被控」，设为允许则在那个开关关掉时也放行",
                 );
                 row.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt(("device-policy", &id))
+                    egui::ComboBox::from_id_salt(("device-policy", &key))
                         .width(132.0)
                         .selected_text(selected.label())
                         .show_ui(ui, |ui| {
@@ -1486,7 +1486,7 @@ impl DeviceCenterApp {
                 });
                 if selected != current {
                     match host.set_device_policy(&id, selected) {
-                        Ok(()) => self.save_host_settings(),
+                        Ok(()) => self.save_host_settings(edition),
                         Err(error) => self.status = StatusMessage::error(error.to_string()),
                     }
                 }
@@ -1525,7 +1525,7 @@ impl DeviceCenterApp {
                 );
                 let field_width = (card.width() * 0.4).clamp(200.0, 420.0);
                 let enabled = self.tags.is_some();
-                let draft = self.tag_draft(&id);
+                let draft = self.tag_draft(&key);
                 let response = tag_row
                     .add_enabled_ui(enabled, |ui| {
                         ui.add_sized(
@@ -1561,7 +1561,7 @@ impl DeviceCenterApp {
                         .layout(egui::Layout::left_to_right(Align::Center)),
                 );
                 footer.spacing_mut().item_spacing.x = 16.0;
-                footer.add_enabled_ui(!self.mutation_pending && !self.logout_pending, |ui| {
+                footer.add_enabled_ui(!edition_mutation_pending && !edition_logout_pending, |ui| {
                     if detail_button(
                         ui,
                         "重命名设备",
@@ -1601,6 +1601,7 @@ impl DeviceCenterApp {
                         }
                         diagnostics |= super::remote_diagnostics::popup(
                             &button,
+                            edition,
                             &controller_id,
                             &id,
                             diagnostic_state.as_ref(),
@@ -1637,47 +1638,49 @@ impl DeviceCenterApp {
             }
         });
         if diagnostics {
-            self.fetch_diagnostics(device.clone());
+            self.fetch_diagnostics(edition, device.clone());
         }
         if ports {
-            self.open_port_mapping(id.clone());
+            self.open_port_mapping(key.clone());
         }
         if files {
-            self.open_file_transfer(id.clone());
+            self.open_file_transfer(key.clone());
         }
         if terminal_disconnect {
-            if let Some(done) = crate::features::terminal::service::stop(&controller_id, &id) {
+            if let Some(done) =
+                crate::features::terminal::service::stop(edition, &controller_id, &id)
+            {
                 let _ = self
                     .worker
                     .commands
-                    .send(super::GuiCommand::TerminalStopped { done });
+                    .send(super::GuiCommand::TerminalStopped { edition, done });
             }
             self.center_ui.terminal_popup_target = None;
             self.center_ui.terminal_last_touch = None;
             self.center_ui.terminal_auto_target = None;
         } else if terminal_retry {
-            let _ = crate::features::terminal::service::stop(&controller_id, &id);
+            let _ = crate::features::terminal::service::stop(edition, &controller_id, &id);
             self.center_ui.terminal_popup_target = None;
             self.center_ui.terminal_last_touch = None;
-            self.start_terminal_service(device.clone());
+            self.start_terminal_service(edition, device.clone());
         } else if terminal_start {
-            self.start_terminal_service(device.clone());
+            self.start_terminal_service(edition, device.clone());
         }
         #[cfg(target_os = "linux")]
         if fuse_mount {
-            self.mount_file_transfer_fuse(id.clone());
+            self.mount_file_transfer_fuse(key.clone());
         }
         if app_windows_disconnect {
-            self.disconnect_app_windows(&id);
+            self.disconnect_app_windows(&key);
         }
         if app_windows_retry {
-            self.disconnect_app_windows(&id);
-            self.start_app_windows_with_takeover(device.clone(), None);
+            self.disconnect_app_windows(&key);
+            self.start_app_windows_with_takeover(edition, device.clone(), None);
         } else if app_windows_start {
-            self.start_app_windows_with_takeover(device.clone(), None);
+            self.start_app_windows_with_takeover(edition, device.clone(), None);
         }
         if connect || launch_mode.is_some() {
-            self.selected_device_id = Some(id);
+            self.selected_device = Some(key);
             self.start_viewer_mode(launch_mode.unwrap_or(LaunchMode::Desktop));
         }
         if commit_tags {
@@ -1685,16 +1688,17 @@ impl DeviceCenterApp {
         }
         if let Some(action) = edit {
             self.center_ui.edit = Some(DeviceEdit {
+                edition,
                 alias: device.alias.clone(),
                 device: device.clone(),
                 action,
             });
         }
         if let Some(action) = power {
-            self.begin_power(device, action);
+            self.begin_power(edition, device, action);
         }
         if exit_account {
-            self.logout();
+            self.logout(edition);
         }
     }
 }

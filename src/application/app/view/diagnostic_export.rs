@@ -92,11 +92,26 @@ impl DeviceCenterApp {
     }
     fn diagnostic_bundle_input(&self) -> Input {
         use serde_json::json;
-        let mut private_values = vec![self.account_name.clone()];
-        if let Some(devices) = &self.devices {
-            for device in std::iter::once(&devices.current_device).chain(&devices.my_binded_devices)
-            {
-                private_values.extend([device.device_id.clone(), display_alias(device).to_owned()]);
+        let mut private_values = Vec::new();
+        let mut hosts = Vec::new();
+        for edition in self.enabled_editions() {
+            let state = self.edition_state(edition);
+            if !state.account_name.is_empty() {
+                private_values.push(state.account_name.clone());
+            }
+            if let Some(devices) = &state.devices {
+                for device in
+                    std::iter::once(&devices.current_device).chain(&devices.my_binded_devices)
+                {
+                    private_values
+                        .extend([device.device_id.clone(), display_alias(device).to_owned()]);
+                }
+            }
+            if let Some(host) = &state.host {
+                hosts.push(json!({
+                    "edition": edition.code(),
+                    "status": host.status(),
+                }));
             }
         }
         for (label, value) in &self.diagnostics.rows {
@@ -104,15 +119,48 @@ impl DeviceCenterApp {
                 private_values.push(value.clone());
             }
         }
-        let viewers:Vec<_>=self.viewers.active.iter().filter_map(|entry|entry.handle.info()).map(|v|{
-            if let Some(target)=&v.target{private_values.extend([target.device_id.clone(),target.alias.clone()]);}
-            json!({"connection":v.connection,"decoder":v.decoder,"video_format":v.video_format,"remote_encoder":v.remote_encoder,"remote_capture":v.remote_capture,"playing":v.playing})
-        }).collect();
-        let host = self.host.as_ref().map(|h| h.status());
+        let viewers: Vec<_> = self
+            .viewers
+            .active
+            .iter()
+            .filter_map(|entry| entry.handle.info().map(|v| (entry.edition, v)))
+            .map(|(edition, v)| {
+                if let Some(target) = &v.target {
+                    private_values.extend([target.device_id.clone(), target.alias.clone()]);
+                }
+                json!({
+                    "edition": edition.code(),
+                    "connection": v.connection,
+                    "decoder": v.decoder,
+                    "video_format": v.video_format,
+                    "remote_encoder": v.remote_encoder,
+                    "remote_capture": v.remote_capture,
+                    "playing": v.playing,
+                })
+            })
+            .collect();
+        let enabled_editions: Vec<_> = self
+            .enabled_editions()
+            .into_iter()
+            .map(|e| e.code())
+            .collect();
+        let host = hosts.first().and_then(|v| v.get("status").cloned());
         let decoding=self.diagnostics.probe.as_ref().map(|r|json!({"message":r.message,"backends":r.backends.iter().map(|b|json!({"backend":b.name,"device":b.device,"sizes":b.sizes,"formats":b.rows.iter().map(|r|json!({"format":r.format,"results":r.cells.iter().map(|c|json!({"status":c.status.label(),"detail":c.detail})).collect::<Vec<_>>()})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
         Input {
             private_values,
-            summary: json!({"graphics":self.diagnostics.graphics,"local_display":{"width":self.local_display.width,"height":self.local_display.height,"refresh_hz":self.local_display.refresh_hz},"viewers":viewers,"host":host,"decoder_checks":decoding}),
+            summary: json!({
+                "enabled_editions": enabled_editions,
+                "graphics": self.diagnostics.graphics,
+                "local_display": {
+                    "width": self.local_display.width,
+                    "height": self.local_display.height,
+                    "refresh_hz": self.local_display.refresh_hz
+                },
+                "viewers": viewers,
+                "host": host,
+                "hosts": hosts,
+                "decoder_checks": decoding
+            }),
         }
     }
 }

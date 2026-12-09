@@ -32,7 +32,7 @@ fn issue_label(error: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct ViewState {
-    open: bool,
+    edition: Option<Edition>,
     generation: u64,
     selected: Option<AdapterKey>,
     confirmed: bool,
@@ -41,8 +41,8 @@ pub(super) struct ViewState {
     error: Option<String>,
 }
 impl DeviceCenterApp {
-    fn wol_setup_action(&mut self, action: Action, ctx: &egui::Context) {
-        let Some(host) = self.host.clone() else {
+    fn wol_setup_action(&mut self, edition: Edition, action: Action, ctx: &egui::Context) {
+        let Some(host) = self.edition_state(edition).host.clone() else {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -55,8 +55,9 @@ impl DeviceCenterApp {
             ctx.request_repaint();
         });
     }
-    pub(super) fn wol_setup_entry(&mut self, ui: &mut egui::Ui) {
-        let Some(host) = self.host.as_ref().filter(|h| !h.is_guest()) else {
+    pub(super) fn wol_setup_entry(&mut self, ui: &mut egui::Ui, edition: Edition) {
+        let state = self.edition_state(edition);
+        let Some(host) = state.host.as_ref().filter(|h| !h.is_guest()) else {
             return;
         };
         let status = host.status().wol_setup;
@@ -74,24 +75,25 @@ impl DeviceCenterApp {
         });
         if open {
             self.center_ui.wol_setup = ViewState {
-                open: true,
-                generation: self.login_generation,
+                edition: Some(edition),
+                generation: state.login_generation,
                 ..Default::default()
             };
-            self.wol_setup_action(Action::Check, ui.ctx());
+            self.wol_setup_action(edition, Action::Check, ui.ctx());
         }
     }
     pub(super) fn wol_setup_dialog(&mut self, ctx: &egui::Context) {
-        if !self.center_ui.wol_setup.open {
+        let Some(edition) = self.center_ui.wol_setup.edition else {
             return;
-        }
-        if self.center_ui.wol_setup.generation != self.login_generation
-            || self.host.as_ref().is_none_or(|h| h.is_guest())
+        };
+        let edition_state = self.edition_state(edition);
+        if self.center_ui.wol_setup.generation != edition_state.login_generation
+            || edition_state.host.as_ref().is_none_or(|h| h.is_guest())
         {
             self.center_ui.wol_setup = Default::default();
             return;
         }
-        let host = self.host.as_ref().unwrap();
+        let host = edition_state.host.as_ref().unwrap();
         let status = host.status().wol_setup;
         // 总开关或单台设备的放行都算「同账号控制开着」；协助开着不算。
         let allowed = host.remotely_controllable();
@@ -184,10 +186,10 @@ impl DeviceCenterApp {
             });
         });
         if close || modal.should_close() {
-            self.center_ui.wol_setup.open = false;
+            self.center_ui.wol_setup.edition = None;
         }
         if let Some(action) = action {
-            self.wol_setup_action(action, ctx);
+            self.wol_setup_action(edition, action, ctx);
         }
     }
 }

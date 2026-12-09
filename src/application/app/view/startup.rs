@@ -74,11 +74,13 @@ impl DeviceCenterApp {
             }
             self.center_ui.startup.refresh();
         }
-        let wol_enabled = self
-            .host
-            .as_ref()
-            .filter(|host| !host.is_guest())
-            .is_some_and(|host| host.status().wol_setup.enabled == Some(true));
+        let wol_enabled = self.enabled_editions().into_iter().any(|edition| {
+            self.edition_state(edition)
+                .host
+                .as_ref()
+                .filter(|host| !host.is_guest())
+                .is_some_and(|host| host.status().wol_setup.enabled == Some(true))
+        });
         match &self.center_ui.startup.startup {
             Some(Err(error)) => {
                 ui.colored_label(AMBER, format!("无法读取开机自启设置：{error}"));

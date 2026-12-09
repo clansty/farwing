@@ -8,48 +8,78 @@ impl DeviceCenterApp {
     /// 填好设备 ID 和验证码，然后走与手动输入完全一样的连接流程。界面还在登录、
     /// 登出或别的写操作时先排队；未登录就只填内容，不代替用户按下连接。
     pub(in crate::application::app) fn tick_assist_link(&mut self) {
-        let settled = self.assist.password_prompt.is_none()
-            && !self.assist.busy
-            && !self.logout_pending
-            && !self.login_running
-            && !self.login_restoring
-            && !self.mutation_pending
-            && !self.exit_requested;
+        let settled = !self.needs_edition_choice
+            && !self.exit_requested
+            && !self.editions.iter().any(|state| {
+                state.assist.password_prompt.is_some()
+                    || state.assist.busy
+                    || state.logout_pending
+                    || state.login_running
+                    || state.login_restoring
+                    || state.mutation_pending
+            });
         let Some(activation) = assist_link::take(settled) else {
             return;
         };
         let link = match activation {
             assist_link::Activation::Failed(message) => {
                 // 登录页不画协助弹窗，未登录时把原因留在登录页上。
-                if self.needs_login() {
-                    self.login_error = Some(message);
+                if !self.any_signed_in() {
+                    self.edition_mut(self.active_login_edition).login_error = Some(message);
                 } else {
-                    self.assist.fail(message);
+                    self.edition_mut(self.center_ui.assist_edition)
+                        .assist
+                        .fail(message);
                 }
                 return;
             }
             assist_link::Activation::Link(link) => link,
         };
-        self.center_ui.page = Page::Assist;
-        if self.needs_login() {
-            self.assist.connect_id.clone_from(&link.connect_id);
-            self.assist.direct_code.clone_from(&link.code);
-            self.assist.code.clear();
-            self.assist.message = "协助链接已填入，登录后点「连接」开始".into();
-            self.assist.message_until = None;
+        if !self.is_edition_enabled(link.edition) {
+            let notice = format!(
+                "收到{}远程协助链接，请在设置中开启该版本后再试",
+                link.edition.label()
+            );
+            if !self.any_signed_in() {
+                self.edition_mut(self.active_login_edition).login_error = Some(notice);
+            } else {
+                self.status = StatusMessage::warning(notice);
+            }
             return;
         }
-        self.request_assist_connect(link.connect_id, link.code);
+        self.center_ui.assist_edition = link.edition;
+        self.center_ui.page = Page::Assist;
+        if !self.edition_state(link.edition).is_signed_in() {
+            {
+                let assist = &mut self.edition_mut(link.edition).assist;
+                assist.connect_id.clone_from(&link.connect_id);
+                assist.direct_code.clone_from(&link.code);
+                assist.code.clear();
+                assist.message = "协助链接已填入，登录后点「连接」开始".into();
+                assist.message_until = None;
+            }
+            if !self.any_signed_in() {
+                self.active_login_edition = link.edition;
+            } else {
+                self.login_modal_edition = Some(link.edition);
+            }
+            return;
+        }
+        self.request_assist_connect(link.edition, link.connect_id, link.code);
     }
 
     pub(super) fn assist_page(&mut self, ui: &mut egui::Ui, favorites: bool) {
-        if let Some(deadline) = self.assist.message_until {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.assist.message.clear();
-                self.assist.message_until = None;
-            } else {
-                ui.ctx().request_repaint_after(remaining);
+        let edition = self.center_ui.active_assist_edition(self.edition_settings);
+        {
+            let assist = &mut self.edition_mut(edition).assist;
+            if let Some(deadline) = assist.message_until {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    assist.message.clear();
+                    assist.message_until = None;
+                } else {
+                    ui.ctx().request_repaint_after(remaining);
+                }
             }
         }
         ui.horizontal(|ui| {
@@ -64,40 +94,91 @@ impl DeviceCenterApp {
                 .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if self.assist.loading {
-                    ui.add_sized(
-                        [theme::CONTROL_HEIGHT, theme::CONTROL_HEIGHT],
-                        egui::Spinner::new().size(18.0),
-                    );
-                } else if assist_components::glyph(ui, Icon::Refresh, "刷新记录", MUTED).clicked()
-                {
-                    self.request_assist_refresh();
-                }
-                if favorites
-                    && ui
-                        .add_enabled(!self.assist.busy, login_button("添加收藏"))
+                let signed_in = self.edition_state(edition).is_signed_in();
+                if signed_in {
+                    if self.edition_state(edition).assist.loading {
+                        ui.add_sized(
+                            [theme::CONTROL_HEIGHT, theme::CONTROL_HEIGHT],
+                            egui::Spinner::new().size(18.0),
+                        );
+                    } else if assist_components::glyph(ui, Icon::Refresh, "刷新记录", MUTED)
                         .clicked()
-                {
-                    self.assist.favorite_editor = Some(FavoriteEditor {
-                        id: String::new(),
-                        remark: String::new(),
-                        editing: false,
-                        code: String::new(),
-                        code_changed: false,
-                    });
+                    {
+                        self.request_assist_refresh(edition);
+                    }
+                    if favorites
+                        && ui
+                            .add_enabled(
+                                !self.edition_state(edition).assist.busy,
+                                login_button("添加收藏"),
+                            )
+                            .clicked()
+                    {
+                        self.edition_mut(edition).assist.favorite_editor = Some(FavoriteEditor {
+                            id: String::new(),
+                            remark: String::new(),
+                            editing: false,
+                            code: String::new(),
+                            code_changed: false,
+                        });
+                    }
                 }
                 self.active_view(ui);
             });
         });
-        self.assist_page_notices(ui, favorites);
+        if self.dual_enabled() {
+            ui.add_space(6.0);
+            self.edition_tab_bar(ui, edition, |app, next| {
+                app.center_ui.assist_edition = next;
+            });
+        }
+        if !self.edition_state(edition).is_signed_in() {
+            ui.add_space(28.0);
+            crate::ui::controls::section_frame()
+                .inner_margin(egui::Margin::same(24))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "当前未登录{}（{}）",
+                                edition.label(),
+                                edition.brand_name()
+                            ))
+                            .size(theme::SECTION)
+                            .strong(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "登录后可使用{}的{}功能。",
+                                edition.brand_name(),
+                                if favorites { "收藏设备" } else { "远程协助" }
+                            ))
+                            .color(MUTED),
+                        );
+                        ui.add_space(14.0);
+                        if ui
+                            .add(primary(&format!("登录{}", edition.label())))
+                            .clicked()
+                        {
+                            self.login_modal_edition = Some(edition);
+                        }
+                    });
+                });
+            return;
+        }
+        self.assist_page_notices(ui, edition, favorites);
         ui.add_space(18.0);
-        let available = !self.assist.busy && !self.logout_pending && !self.mutation_pending;
+        let available = {
+            let state = self.edition_state(edition);
+            !state.assist.busy && !state.logout_pending && !state.mutation_pending
+        };
         let mut connect = None;
         if favorites {
-            connect = self.assist_favorite_records(ui, available);
+            connect = self.assist_favorite_records(ui, edition, available);
         } else {
-            crate::ui::controls::page_scroll("assist-page").show(ui, |ui| {
-                self.host_assist_controls(ui);
+            crate::ui::controls::page_scroll(("assist-page", edition)).show(ui, |ui| {
+                self.host_assist_controls(ui, edition);
                 ui.add_space(16.0);
                 crate::ui::controls::section_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -112,25 +193,31 @@ impl DeviceCenterApp {
                         .inner_margin(theme::ASSIST_CARD_MARGIN)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
-                            let (changed, requested) = assist_components::connect_inputs(
-                                ui,
-                                &mut self.assist.connect_id,
-                                &mut self.assist.direct_code,
-                                available,
-                            );
-                            if changed {
-                                self.assist.connect_error = None;
-                            }
-                            if requested {
-                                connect = Some((
-                                    self.assist.connect_id.clone(),
-                                    self.assist.direct_code.clone(),
-                                ));
+                            let (changed, requested, pair) = {
+                                let assist = &mut self.edition_mut(edition).assist;
+                                let (changed, requested) = assist_components::connect_inputs(
+                                    ui,
+                                    &mut assist.connect_id,
+                                    &mut assist.direct_code,
+                                    available,
+                                );
+                                if changed {
+                                    assist.connect_error = None;
+                                }
+                                let pair = requested.then(|| {
+                                    (assist.connect_id.clone(), assist.direct_code.clone())
+                                });
+                                (changed, requested, pair)
+                            };
+                            let _ = (changed, requested);
+                            if let Some(pair) = pair {
+                                connect = Some(pair);
                             }
                             ui.add_space(20.0);
                             ui.separator();
                             ui.add_space(8.0);
-                            if let Some(recent) = self.assist_recent_records(ui, available) {
+                            if let Some(recent) = self.assist_recent_records(ui, edition, available)
+                            {
                                 connect = Some(recent);
                             }
                         });
@@ -138,16 +225,18 @@ impl DeviceCenterApp {
             });
         }
         if let Some((id, code)) = connect {
-            self.request_assist_connect(id, code);
+            self.request_assist_connect(edition, id, code);
         }
     }
 
     fn assist_recent_records(
         &mut self,
         ui: &mut egui::Ui,
+        edition: Edition,
         available: bool,
     ) -> Option<(String, String)> {
         let mut items = self
+            .edition_state(edition)
             .assist
             .lists
             .as_ref()
@@ -169,12 +258,12 @@ impl DeviceCenterApp {
                     )
                     .clicked()
                 {
-                    self.assist.delete_prompt = Some(DeletePrompt::Recent);
+                    self.edition_mut(edition).assist.delete_prompt = Some(DeletePrompt::Recent);
                 }
             });
         });
         if items.is_empty() {
-            self.assist_records_empty(ui, false);
+            self.assist_records_empty(ui, edition, false);
         }
         let mut connect = None;
         if let Some((index, action)) = assist_components::recent_grid(ui, &items, available) {
@@ -184,15 +273,15 @@ impl DeviceCenterApp {
                     connect = Some((item.connect_id.clone(), String::new()))
                 }
                 assist_components::RecentAction::Remove => {
-                    self.assist.delete_prompt =
+                    self.edition_mut(edition).assist.delete_prompt =
                         Some(DeletePrompt::Device(SavedKind::Recent, item.clone()))
                 }
                 assist_components::RecentAction::Favorite if item.is_favorite => {
-                    self.assist.delete_prompt =
+                    self.edition_mut(edition).assist.delete_prompt =
                         Some(DeletePrompt::Device(SavedKind::Favorites, item.clone()))
                 }
                 assist_components::RecentAction::Favorite => {
-                    self.assist.favorite_editor = Some(FavoriteEditor {
+                    self.edition_mut(edition).assist.favorite_editor = Some(FavoriteEditor {
                         id: item.connect_id.clone(),
                         remark: item.remark.clone(),
                         editing: false,
@@ -205,11 +294,12 @@ impl DeviceCenterApp {
         connect
     }
 
-    fn assist_records_empty(&self, ui: &mut egui::Ui, favorites: bool) {
+    fn assist_records_empty(&self, ui: &mut egui::Ui, edition: Edition, favorites: bool) {
+        let assist = &self.edition_state(edition).assist;
         ui.label(
-            RichText::new(if self.assist.loading && self.assist.lists.is_none() {
+            RichText::new(if assist.loading && assist.lists.is_none() {
                 "正在读取记录…"
-            } else if self.assist.lists.is_none() && self.assist.last_list_error.is_some() {
+            } else if assist.lists.is_none() && assist.last_list_error.is_some() {
                 "记录读取失败，请刷新重试"
             } else if favorites {
                 "暂无收藏"
@@ -223,9 +313,11 @@ impl DeviceCenterApp {
     fn assist_favorite_records(
         &mut self,
         ui: &mut egui::Ui,
+        edition: Edition,
         available: bool,
     ) -> Option<(String, String)> {
         let mut items = self
+            .edition_state(edition)
             .assist
             .lists
             .as_ref()
@@ -237,12 +329,12 @@ impl DeviceCenterApp {
                 .then_with(|| a.connect_id.cmp(&b.connect_id))
         });
         if items.is_empty() {
-            self.assist_records_empty(ui, true);
+            self.assist_records_empty(ui, edition, true);
         }
         let mut connect = None;
-        crate::ui::controls::page_scroll("assist-favorites").show(ui, |ui| {
+        crate::ui::controls::page_scroll(("assist-favorites", edition)).show(ui, |ui| {
             for item in &items {
-                ui.push_id(&item.publisher_device_id, |ui| {
+                ui.push_id((edition, &item.publisher_device_id), |ui| {
                     egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(12, 10))
                         .show(ui, |ui| {
@@ -290,10 +382,11 @@ impl DeviceCenterApp {
                                         )
                                         .clicked()
                                         {
-                                            self.assist.delete_prompt = Some(DeletePrompt::Device(
-                                                SavedKind::Favorites,
-                                                item.clone(),
-                                            ));
+                                            self.edition_mut(edition).assist.delete_prompt =
+                                                Some(DeletePrompt::Device(
+                                                    SavedKind::Favorites,
+                                                    item.clone(),
+                                                ));
                                         }
                                         if assist_components::glyph(
                                             ui,
@@ -303,13 +396,14 @@ impl DeviceCenterApp {
                                         )
                                         .clicked()
                                         {
-                                            self.assist.favorite_editor = Some(FavoriteEditor {
-                                                id: item.connect_id.clone(),
-                                                remark: item.remark.clone(),
-                                                editing: true,
-                                                code: item.saved_code.clone(),
-                                                code_changed: false,
-                                            });
+                                            self.edition_mut(edition).assist.favorite_editor =
+                                                Some(FavoriteEditor {
+                                                    id: item.connect_id.clone(),
+                                                    remark: item.remark.clone(),
+                                                    editing: true,
+                                                    code: item.saved_code.clone(),
+                                                    code_changed: false,
+                                                });
                                         }
                                     });
                                 });
@@ -321,58 +415,73 @@ impl DeviceCenterApp {
         });
         connect
     }
-    fn assist_page_notices(&mut self, ui: &mut egui::Ui, favorites: bool) {
-        if let Some((_, deadline)) = &self.assist.connect_error {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.assist.connect_error = None;
-            } else {
-                ui.ctx().request_repaint_after(remaining);
+    fn assist_page_notices(&mut self, ui: &mut egui::Ui, edition: Edition, favorites: bool) {
+        {
+            let assist = &mut self.edition_mut(edition).assist;
+            if let Some((_, deadline)) = &assist.connect_error {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    assist.connect_error = None;
+                } else {
+                    ui.ctx().request_repaint_after(remaining);
+                }
             }
         }
+        let connect_err = self
+            .edition_state(edition)
+            .assist
+            .connect_error
+            .as_ref()
+            .map(|(message, _)| message.clone())
+            .filter(|_| !favorites);
         crate::ui::controls::observe_notice(
             ui.ctx(),
-            "assist-connect-error",
+            ("assist-connect-error", edition),
             "远程协助",
             crate::ui::controls::DialogIcon::Warning,
-            self.assist
-                .connect_error
-                .as_ref()
-                .map(|(message, _)| message.as_str())
-                .filter(|_| !favorites),
+            connect_err.as_deref(),
         );
-        if self.assist.querying {
+        if self.edition_state(edition).assist.querying {
+            let msg = self.edition_state(edition).assist.message.clone();
             if crate::ui::controls::observe_notice_action(
                 ui.ctx(),
-                "assist-query",
+                ("assist-query", edition),
                 "检查对端设备",
                 crate::ui::controls::DialogIcon::Waiting,
-                Some(&self.assist.message),
+                Some(&msg),
                 "取消连接",
             )
             .is_some()
             {
-                self.cancel_assist_check();
+                self.cancel_assist_check(edition);
             }
         } else {
-            crate::ui::controls::clear_notice(ui.ctx(), "assist-query");
-            if !self.assist.busy && !self.assist.message.is_empty() {
+            crate::ui::controls::clear_notice(ui.ctx(), ("assist-query", edition));
+            let assist = &mut self.edition_mut(edition).assist;
+            if !assist.busy && !assist.message.is_empty() {
+                let msg = std::mem::take(&mut assist.message);
+                assist.message_until = None;
                 crate::ui::controls::notice(
                     ui.ctx(),
-                    "assist-result",
+                    ("assist-result", edition),
                     "远程协助",
                     crate::ui::controls::DialogIcon::Info,
-                    std::mem::take(&mut self.assist.message),
+                    msg,
                 );
-                self.assist.message_until = None;
             }
         }
     }
 
     pub(super) fn assist_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(message) = &self.assist.error_dialog {
+        for edition in self.enabled_editions() {
+            self.assist_dialogs_for_edition(ctx, edition);
+        }
+    }
+
+    fn assist_dialogs_for_edition(&mut self, ctx: &egui::Context, edition: Edition) {
+        if let Some(message) = self.edition_state(edition).assist.error_dialog.clone() {
             let mut close = false;
-            let response = egui::Modal::new(egui::Id::new("assist-error"))
+            let response = egui::Modal::new(egui::Id::new(("assist-error", edition)))
                 .frame(dialog_frame())
                 .show(ctx, |ui| {
                     ui.set_width(400.0);
@@ -382,7 +491,7 @@ impl DeviceCenterApp {
                         crate::ui::controls::DialogIcon::Error,
                         true,
                     );
-                    ui.add(egui::Label::new(message).wrap());
+                    ui.add(egui::Label::new(&message).wrap());
                     close |= crate::ui::controls::dialog_actions(
                         ui,
                         Some(crate::ui::controls::DialogAction::new("知道了")),
@@ -391,14 +500,14 @@ impl DeviceCenterApp {
                     .0;
                 });
             if close || response.should_close() {
-                self.assist.error_dialog = None;
+                self.edition_mut(edition).assist.error_dialog = None;
             }
             return;
         }
-        if let Some(mut pending) = self.assist.password_prompt.take() {
+        if let Some(mut pending) = self.edition_mut(edition).assist.password_prompt.take() {
             let mut submit = false;
             let mut cancel = false;
-            let response = egui::Modal::new(egui::Id::new("assist-password"))
+            let response = egui::Modal::new(egui::Id::new(("assist-password", edition)))
                 .frame(dialog_frame())
                 .show(ctx, |ui| {
                     ui.set_width(360.0);
@@ -410,9 +519,10 @@ impl DeviceCenterApp {
                     );
                     ui.label(RichText::new(&pending.id).color(MUTED));
                     ui.add_space(18.0);
+                    let code = &mut self.edition_mut(edition).assist.code;
                     let input = ui.add_sized(
                         [360.0, theme::CONTROL_HEIGHT],
-                        singleline_input(&mut self.assist.code)
+                        singleline_input(code)
                             .hint_text("输入对端设备验证码")
                             .char_limit(256),
                     );
@@ -420,36 +530,33 @@ impl DeviceCenterApp {
                         input.request_focus();
                         pending.focus = false;
                     }
-                    if input.has_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && !self.assist.code.is_empty()
+                    let has_code = !code.is_empty();
+                    if input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && has_code
                     {
                         submit = true;
                     }
                     let (accept, dismiss) = crate::ui::controls::dialog_actions(
                         ui,
-                        Some(
-                            crate::ui::controls::DialogAction::new("连接")
-                                .enabled(!self.assist.code.is_empty()),
-                        ),
+                        Some(crate::ui::controls::DialogAction::new("连接").enabled(has_code)),
                         Some("取消"),
                     );
                     submit |= accept;
                     cancel |= dismiss;
                 });
             if submit {
-                let code = std::mem::take(&mut self.assist.code);
-                self.launch_assist(pending, code);
+                let code = std::mem::take(&mut self.edition_mut(edition).assist.code);
+                self.launch_assist(edition, pending, code);
             } else if cancel || response.should_close() {
-                self.assist.code.clear();
+                self.edition_mut(edition).assist.code.clear();
             } else {
-                self.assist.password_prompt = Some(pending);
+                self.edition_mut(edition).assist.password_prompt = Some(pending);
             }
         }
-        if let Some(mut edit) = self.assist.favorite_editor.take() {
+        if let Some(mut edit) = self.edition_mut(edition).assist.favorite_editor.take() {
             let mut submit = false;
             let mut cancel = false;
-            let response = egui::Modal::new(egui::Id::new("assist-favorite-editor"))
+            let busy = self.edition_state(edition).assist.busy;
+            let response = egui::Modal::new(egui::Id::new(("assist-favorite-editor", edition)))
                 .frame(dialog_frame())
                 .show(ctx, |ui| {
                     ui.set_width(380.0);
@@ -498,7 +605,7 @@ impl DeviceCenterApp {
                         crate::ui::controls::dialog_actions(
                             ui,
                             Some(crate::ui::controls::DialogAction::new("保存").enabled(
-                                normalize_connect_id(&edit.id).is_ok() && !self.assist.busy,
+                                normalize_connect_id(&edit.id).is_ok() && !busy,
                             )),
                             Some("取消"),
                         );
@@ -506,19 +613,23 @@ impl DeviceCenterApp {
                     cancel |= dismiss;
                 });
             if submit {
-                self.request_assist_operation(AssistOperation::Save {
-                    id: edit.id,
-                    remark: edit.remark,
-                    code: edit.code_changed.then_some(edit.code),
-                });
+                self.request_assist_operation(
+                    edition,
+                    AssistOperation::Save {
+                        id: edit.id,
+                        remark: edit.remark,
+                        code: edit.code_changed.then_some(edit.code),
+                    },
+                );
             } else if !cancel && !response.should_close() {
-                self.assist.favorite_editor = Some(edit);
+                self.edition_mut(edition).assist.favorite_editor = Some(edit);
             }
         }
-        if let Some(prompt) = self.assist.delete_prompt.take() {
+        if let Some(prompt) = self.edition_mut(edition).assist.delete_prompt.take() {
             let mut submit = false;
             let mut cancel = false;
-            let response = egui::Modal::new(egui::Id::new("assist-delete-record"))
+            let busy = self.edition_state(edition).assist.busy;
+            let response = egui::Modal::new(egui::Id::new(("assist-delete-record", edition)))
                 .frame(dialog_frame())
                 .show(ctx, |ui| {
                     ui.set_width(380.0);
@@ -541,7 +652,7 @@ impl DeviceCenterApp {
                         ui,
                         Some(
                             crate::ui::controls::DialogAction::new("确认")
-                                .enabled(!self.assist.busy)
+                                .enabled(!busy)
                                 .danger(true),
                         ),
                         Some("取消"),
@@ -557,9 +668,9 @@ impl DeviceCenterApp {
                         publisher_id: item.publisher_device_id,
                     },
                 };
-                self.request_assist_operation(operation);
+                self.request_assist_operation(edition, operation);
             } else if !cancel && !response.should_close() {
-                self.assist.delete_prompt = Some(prompt);
+                self.edition_mut(edition).assist.delete_prompt = Some(prompt);
             }
         }
     }

@@ -38,25 +38,32 @@ impl DeviceCenterApp {
             self.notifications.reopen();
         }
     }
-    pub(super) fn save_host_settings(&mut self) {
+    pub(super) fn save_host_settings(&mut self, edition: Edition) {
+        let generation = self.edition_state(edition).login_generation;
         if self
             .worker
             .commands
             .send(GuiCommand::SaveHostSettings {
-                generation: self.login_generation,
+                edition,
+                generation,
             })
             .is_err()
         {
             self.status = StatusMessage::error("设置服务已停止，请重新打开程序后确认被控设置");
         }
     }
-    pub(super) fn host_settings(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn host_settings(&mut self, ui: &mut egui::Ui, edition: Edition) {
         ui.add_enabled_ui(!self.maintenance_busy(), |ui| {
-            self.host_settings_controls(ui)
+            self.host_settings_controls(ui, edition)
         });
         self.wol_setup_dialog(ui.ctx());
     }
-    fn host_access_settings(&mut self, ui: &mut egui::Ui, host: &crate::features::host::Handle) {
+    fn host_access_settings(
+        &mut self,
+        ui: &mut egui::Ui,
+        edition: Edition,
+        host: &crate::features::host::Handle,
+    ) {
         let guest = host.is_guest();
         let mut files = host.file_transfer_allowed();
         let mut ports = host.port_mapping_allowed();
@@ -99,7 +106,8 @@ impl DeviceCenterApp {
         } else {
             6 + 2 * usize::from(terminal_supported)
         };
-        let id = egui::Id::new(("host-access-settings", self.login_generation));
+        let generation = self.edition_state(edition).login_generation;
+        let id = egui::Id::new(("host-access-settings", edition, generation));
         let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
         form_row(
             ui,
@@ -193,7 +201,7 @@ impl DeviceCenterApp {
         }
         // A shell is the widest grant on this page: turning it on asks first,
         // and only the confirmation applies it.
-        let confirm_id = egui::Id::new(("host-terminal-confirm", self.login_generation));
+        let confirm_id = egui::Id::new(("host-terminal-confirm", edition, generation));
         if terminal && !before.4 {
             terminal = false;
             ui.data_mut(|data| data.insert_temp(confirm_id, true));
@@ -210,7 +218,7 @@ impl DeviceCenterApp {
         }
         // 让主控进本机用户自己的 shell 也要先问一次。
         let local_confirm_id =
-            egui::Id::new(("host-terminal-local-confirm", self.login_generation));
+            egui::Id::new(("host-terminal-local-confirm", edition, generation));
         if terminal_local && !before.6 {
             terminal_local = false;
             ui.data_mut(|data| data.insert_temp(local_confirm_id, true));
@@ -245,7 +253,7 @@ impl DeviceCenterApp {
             }
         }
         if changed {
-            self.save_host_settings();
+            self.save_host_settings(edition);
         }
         let status = host.status();
         if let Some(error) = status.clipboard.error {
@@ -256,9 +264,15 @@ impl DeviceCenterApp {
         }
     }
     /// 同账号设备的单独许可：总开关是默认值，这里只记住偏离它的选择。
-    fn host_device_policies(&mut self, ui: &mut egui::Ui, host: &crate::features::host::Handle) {
+    fn host_device_policies(
+        &mut self,
+        ui: &mut egui::Ui,
+        edition: Edition,
+        host: &crate::features::host::Handle,
+    ) {
         use crate::features::host::policy::DevicePolicy;
-        let Some(devices) = self.devices.as_ref() else {
+        let state = self.edition_state(edition);
+        let Some(devices) = state.devices.as_ref() else {
             return;
         };
         let policies = host.device_policies();
@@ -276,7 +290,7 @@ impl DeviceCenterApp {
             for (_, device) in all_devices(devices) {
                 push(device);
             }
-            if let Some(catalog) = self.catalog.as_ref() {
+            if let Some(catalog) = state.catalog.as_ref() {
                 for (_, device) in catalog.groups.entries() {
                     push(device);
                 }
@@ -296,7 +310,7 @@ impl DeviceCenterApp {
         } else {
             format!("{} 台单独设置", policies.len())
         };
-        let id = egui::Id::new(("host-device-policies", self.login_generation));
+        let id = egui::Id::new(("host-device-policies", edition, state.login_generation));
         let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
         form_row(ui, "设备权限", &summary, |ui| {
             if ui
@@ -354,16 +368,17 @@ impl DeviceCenterApp {
                     });
                     if selected != current {
                         match host.set_device_policy(&device, selected) {
-                            Ok(()) => self.save_host_settings(),
+                            Ok(()) => self.save_host_settings(edition),
                             Err(error) => self.status = StatusMessage::error(error.to_string()),
                         }
                     }
                 }
             });
     }
-    fn host_settings_controls(&mut self, ui: &mut egui::Ui) {
+    fn host_settings_controls(&mut self, ui: &mut egui::Ui, edition: Edition) {
         section(ui, "被控设置");
-        let host = self.host.clone();
+        let generation = self.edition_state(edition).login_generation;
+        let host = self.edition_state(edition).host.clone();
         let mut allowed = host.as_ref().is_some_and(|h| h.allowed());
         form_row(
             ui,
@@ -379,27 +394,101 @@ impl DeviceCenterApp {
                     && let Some(host) = host.as_ref()
                 {
                     host.set_allowed(allowed);
-                    self.save_host_settings();
+                    self.save_host_settings(edition);
                 }
             },
         );
         if let Some(host) = host.as_ref() {
-            self.host_device_policies(ui, host);
-            if host.request_audio_devices()
-                && self
+            self.host_device_policies(ui, edition, host);
+            self.host_access_settings(ui, edition, host);
+            if !host.is_guest() {
+                self.wol_setup_entry(ui, edition);
+            }
+        }
+        let status = host.as_ref().map(|host| host.status()).unwrap_or_default();
+
+        let message = if status.message.is_empty() {
+            "已禁止被控"
+        } else {
+            &status.message
+        };
+        let message = if status.saving {
+            format!("{message} · 正在保存设置…")
+        } else {
+            message.to_owned()
+        };
+        let action = if status.session_active {
+            Some("断开连接")
+        } else if allowed && !status.ready && status.error.is_some() {
+            Some("重试")
+        } else {
+            None
+        };
+        if crate::ui::controls::status_row(
+            ui,
+            &message,
+            if status.connected { GREEN } else { MUTED },
+            action,
+        ) && let Some(host) = host
+        {
+            if status.session_active {
+                host.disconnect();
+            } else {
+                host.retry();
+            }
+        }
+        for (source, error) in [
+            ("host-settings-error", status.settings_error),
+            ("host-session-error", status.error),
+        ] {
+            // Service maintenance intentionally stops the resident endpoint;
+            // its temporary polling failure is not a settings failure.
+            if self.maintenance_busy() {
+                crate::ui::controls::clear_notice(ui.ctx(), (source, edition, generation));
+                continue;
+            }
+            crate::ui::controls::observe_notice(
+                ui.ctx(),
+                (source, edition, generation),
+                &format!("{}被控设置", edition.label()),
+                crate::ui::controls::DialogIcon::Error,
+                error.as_deref(),
+            );
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+
+    pub(super) fn host_media_settings(&mut self, ui: &mut egui::Ui) {
+        let active_hosts: Vec<(Edition, crate::features::host::Handle)> = self
+            .enabled_editions()
+            .into_iter()
+            .filter_map(|ed| self.edition_state(ed).host.clone().map(|h| (ed, h)))
+            .collect();
+        let primary_host = self
+            .edition_state(self.center_ui.settings_edition)
+            .host
+            .clone()
+            .or_else(|| active_hosts.first().map(|(_, h)| h.clone()));
+        let Some(host) = primary_host else {
+            return;
+        };
+        if active_hosts.iter().any(|(_, h)| h.request_audio_devices()) {
+            for (edition, h) in &active_hosts {
+                let generation = self.edition_state(*edition).login_generation;
+                if self
                     .worker
                     .commands
                     .send(GuiCommand::RefreshHostAudioDevices {
-                        generation: self.login_generation,
+                        edition: *edition,
+                        generation,
                     })
                     .is_err()
-            {
-                host.audio_devices_failed();
+                {
+                    h.audio_devices_failed();
+                }
             }
-            self.host_access_settings(ui, host);
-            if !host.is_guest() {
-                self.wol_setup_entry(ui);
-            }
+        }
+        ui.add_enabled_ui(!self.maintenance_busy(), |ui| {
             section(ui, "画面与声音");
             let inventory = host.audio_devices();
             let mut quality = host.audio_quality();
@@ -413,9 +502,11 @@ impl DeviceCenterApp {
                 },
             );
             if quality_changed {
-                match host.set_audio_quality(quality) {
-                    Ok(()) => self.save_host_settings(),
-                    Err(error) => self.status = StatusMessage::error(error.to_string()),
+                for (edition, h) in &active_hosts {
+                    match h.set_audio_quality(quality) {
+                        Ok(()) => self.save_host_settings(*edition),
+                        Err(error) => self.status = StatusMessage::error(error.to_string()),
+                    }
                 }
             }
             let original_defaults = host.audio_defaults();
@@ -436,9 +527,11 @@ impl DeviceCenterApp {
                 },
             );
             if selected_defaults != original_defaults {
-                match host.set_audio_defaults(selected_defaults) {
-                    Ok(()) => self.save_host_settings(),
-                    Err(error) => self.status = StatusMessage::error(error.to_string()),
+                for (edition, h) in &active_hosts {
+                    match h.set_audio_defaults(selected_defaults) {
+                        Ok(()) => self.save_host_settings(*edition),
+                        Err(error) => self.status = StatusMessage::error(error.to_string()),
+                    }
                 }
             }
             if let Some(error) = host.status().microphone.routing_error {
@@ -492,9 +585,11 @@ impl DeviceCenterApp {
                     });
             });
             if selected_device != original_device {
-                match host.set_audio_device(selected_device) {
-                    Ok(()) => self.save_host_settings(),
-                    Err(error) => self.status = StatusMessage::error(error.to_string()),
+                for (edition, h) in &active_hosts {
+                    match h.set_audio_device(selected_device.clone()) {
+                        Ok(()) => self.save_host_settings(*edition),
+                        Err(error) => self.status = StatusMessage::error(error.to_string()),
+                    }
                 }
             }
             use crate::features::host::{EncoderCodec, EncoderMode, EncodingSettings};
@@ -633,63 +728,14 @@ impl DeviceCenterApp {
                     });
                 });
             if selected != original {
-                match host.set_encoding_settings(selected) {
-                    Ok(()) => self.save_host_settings(),
-                    Err(error) => self.status = StatusMessage::error(error.to_string()),
+                for (edition, h) in &active_hosts {
+                    match h.set_encoding_settings(selected) {
+                        Ok(()) => self.save_host_settings(*edition),
+                        Err(error) => self.status = StatusMessage::error(error.to_string()),
+                    }
                 }
             }
-        }
-        let status = host.as_ref().map(|host| host.status()).unwrap_or_default();
-
-        let message = if status.message.is_empty() {
-            "已禁止被控"
-        } else {
-            &status.message
-        };
-        let message = if status.saving {
-            format!("{message} · 正在保存设置…")
-        } else {
-            message.to_owned()
-        };
-        let action = if status.session_active {
-            Some("断开连接")
-        } else if allowed && !status.ready && status.error.is_some() {
-            Some("重试")
-        } else {
-            None
-        };
-        if crate::ui::controls::status_row(
-            ui,
-            &message,
-            if status.connected { GREEN } else { MUTED },
-            action,
-        ) && let Some(host) = host
-        {
-            if status.session_active {
-                host.disconnect();
-            } else {
-                host.retry();
-            }
-        }
-        for (source, error) in [
-            ("host-settings-error", status.settings_error),
-            ("host-session-error", status.error),
-        ] {
-            // Service maintenance intentionally stops the resident endpoint;
-            // its temporary polling failure is not a settings failure.
-            if self.maintenance_busy() {
-                crate::ui::controls::clear_notice(ui.ctx(), (source, self.login_generation));
-                continue;
-            }
-            crate::ui::controls::observe_notice(
-                ui.ctx(),
-                (source, self.login_generation),
-                "被控设置",
-                crate::ui::controls::DialogIcon::Error,
-                error.as_deref(),
-            );
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        });
     }
 }
 

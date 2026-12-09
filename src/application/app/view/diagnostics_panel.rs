@@ -96,8 +96,16 @@ impl DeviceCenterApp {
     }
 
     fn diagnostic_wol(&mut self, ui: &mut egui::Ui) {
-        self.wol_setup_entry(ui);
+        let edition = self.center_ui.active_diagnostics_edition(self.edition_settings);
+        if self.dual_enabled() {
+            self.edition_tab_bar(ui, edition, |app, next| {
+                app.center_ui.diagnostics_edition = next;
+            });
+            ui.add_space(6.0);
+        }
+        self.wol_setup_entry(ui, edition);
         ui.separator();
+        let host = self.edition_state(edition).host.clone();
         let state = &mut self.center_ui.diagnostics;
         if let Some(rx) = &state.wol_refresh {
             match rx.try_recv() {
@@ -112,7 +120,7 @@ impl DeviceCenterApp {
                 Err(_) => {}
             }
         }
-        let Some(host) = self.host.clone() else {
+        let Some(host) = host else {
             diagnostics_empty(ui, "请先登录并开启被控");
             return;
         };
@@ -136,7 +144,7 @@ impl DeviceCenterApp {
                 std::thread::spawn(move || {
                     use crate::platform::host_service::resident;
                     let result = if resident::managed() {
-                        resident::call(resident::Request::RefreshWol).map(|_| ())
+                        resident::call(resident::Request::RefreshWol { edition }).map(|_| ())
                     } else {
                         host.wol.refresh();
                         Ok(())
@@ -325,6 +333,13 @@ impl DeviceCenterApp {
 
     fn diagnostic_publication(&mut self, ui: &mut egui::Ui) {
         use crate::account::reporting;
+        let edition = self.center_ui.active_diagnostics_edition(self.edition_settings);
+        if self.dual_enabled() {
+            self.edition_tab_bar(ui, edition, |app, next| {
+                app.center_ui.diagnostics_edition = next;
+            });
+            ui.add_space(6.0);
+        }
         let state = &mut self.center_ui.diagnostics;
         if let Some(rx) = &state.publication_refresh {
             match rx.try_recv() {
@@ -353,7 +368,7 @@ impl DeviceCenterApp {
                 state.publication_error = None;
                 let context = ui.ctx().clone();
                 std::thread::spawn(move || {
-                    let result = reporting::refresh();
+                    let result = reporting::refresh(edition);
                     let _ = tx.send(result.map_err(|e| format!("{e:#}")));
                     context.request_repaint();
                 });
@@ -363,7 +378,7 @@ impl DeviceCenterApp {
             ui.colored_label(theme::RED, error);
         }
         ui.add_space(theme::DIAGNOSTICS_GAP);
-        let snapshot = reporting::snapshot();
+        let snapshot = reporting::snapshot(edition);
         let value = |s: &str| {
             if s.is_empty() {
                 "未读取".to_owned()
@@ -443,7 +458,7 @@ impl DeviceCenterApp {
         if !snapshot.wallpaper_url.is_empty() {
             if let Some(texture) = self.center_ui.wallpapers.texture(
                 ui.ctx(),
-                &snapshot.device_id,
+                &edition.tag_key(&snapshot.device_id),
                 &snapshot.wallpaper_url,
             ) {
                 let width = ui.available_width().min(640.0);
@@ -455,7 +470,16 @@ impl DeviceCenterApp {
     }
 
     fn diagnostic_encoding(&mut self, ui: &mut egui::Ui) {
-        let Some(caps) = self.host.as_ref().and_then(|host| host.capabilities()) else {
+        let Some(caps) = self
+            .enabled_editions()
+            .into_iter()
+            .find_map(|edition| {
+                self.edition_state(edition)
+                    .host
+                    .as_ref()
+                    .and_then(|host| host.capabilities())
+            })
+        else {
             diagnostics_empty(ui, "暂无有效编码能力，连接时会重新检查");
             return;
         };
@@ -669,19 +693,36 @@ impl DeviceCenterApp {
     }
 
     fn diagnostic_sessions(&self, ui: &mut egui::Ui) {
-        let host = self.host.as_ref().map(|host| host.status());
+        let dual = self.dual_enabled();
+        let hosts: Vec<_> = self
+            .enabled_editions()
+            .into_iter()
+            .filter_map(|edition| {
+                self.edition_state(edition)
+                    .host
+                    .as_ref()
+                    .map(|host| (edition, host.status(), host.capabilities()))
+            })
+            .collect();
         let viewing: Vec<_> = self
             .viewers
             .active
             .iter()
-            .filter_map(|s| s.handle.info().map(|info| (s.alias.clone(), info)))
+            .filter_map(|s| s.handle.info().map(|info| (s.edition, s.alias.clone(), info)))
             .collect();
-        if !host.as_ref().is_some_and(|host| host.session_active) && viewing.is_empty() {
+        if !hosts.iter().any(|(_, host, _)| host.session_active) && viewing.is_empty() {
             diagnostics_empty(ui, "暂无活动会话 · 连接后显示实际编解码信息");
             return;
         }
-        if let Some(host) = host {
-            ui.strong("本机被控");
+        for (idx, (edition, host, caps)) in hosts.into_iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(theme::DIAGNOSTICS_GAP);
+            }
+            if dual {
+                ui.strong(format!("本机被控 · {}", edition.label()));
+            } else {
+                ui.strong("本机被控");
+            }
             diagnostics_row(ui, "连接状态", &host.message);
             diagnostics_row(
                 ui,
@@ -781,12 +822,7 @@ impl DeviceCenterApp {
             if let Some(error) = &host.microphone.error {
                 diagnostics_row(ui, "麦克风状态", error);
             }
-            let adapters = self
-                .host
-                .as_ref()
-                .and_then(|host| host.capabilities())
-                .map(|caps| caps.adapters.clone())
-                .unwrap_or_default();
+            let adapters = caps.map(|caps| caps.adapters.clone()).unwrap_or_default();
             for (index, stream) in host.streams {
                 let Some(active) = stream.video else {
                     continue;
@@ -867,9 +903,13 @@ impl DeviceCenterApp {
                 );
             }
         }
-        for (alias, info) in viewing {
+        for (edition, alias, info) in viewing {
             ui.add_space(theme::DIAGNOSTICS_GAP);
-            ui.strong(format!("当前观看 · {alias}"));
+            if dual {
+                ui.strong(format!("当前观看 · {} · {alias}", edition.short_label()));
+            } else {
+                ui.strong(format!("当前观看 · {alias}"));
+            }
             for (label, value) in [
                 ("本机解码器", info.decoder),
                 ("接收码流", info.video_format),

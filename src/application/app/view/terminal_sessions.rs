@@ -12,10 +12,12 @@ impl DeviceCenterApp {
         // 时，页面照旧列出并结束会话，但不摆出必然失败的新建/打开按钮。
         let local_refusal = terminal::local_unavailable();
         // 被控设置的「允许主控接入本机终端会话」，决定主控能否看到本机开的会话。
-        let open_to_controller = self
-            .host
-            .as_ref()
-            .is_some_and(|host| host.terminal_local_allowed());
+        let open_to_controller = self.enabled_editions().into_iter().any(|edition| {
+            self.edition_state(edition)
+                .host
+                .as_ref()
+                .is_some_and(|host| host.terminal_local_allowed())
+        });
         // 会话可能在另一头被改名、附着、结束，前台命令也在变，页面每秒刷一次。
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         ui.horizontal(|ui| {
