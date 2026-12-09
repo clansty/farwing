@@ -10,6 +10,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use openuuyc::account::api;
 use openuuyc::account::client::AuthenticatedClient;
+use openuuyc::account::edition::Edition;
 use openuuyc::account::login;
 use openuuyc::application::app;
 use openuuyc::diagnostics::logging;
@@ -139,6 +140,9 @@ enum Commands {
     },
     /// 列出或接上本机正在运行的被控终端会话，或指定远端设备上的终端
     Terminal {
+        /// 服务版本（domestic 或 international）
+        #[arg(long, value_enum, default_value_t = Edition::Domestic)]
+        edition: Edition,
         /// 本机会话名或编号；远端会话使用 `--list` 显示的编号
         session: Option<String>,
         /// 只列出会话，不接入
@@ -165,6 +169,9 @@ enum Commands {
     /// 自测：同一进程里既开观看又开终端
     #[command(hide = true)]
     DualProbe {
+        /// 服务版本（domestic 或 international）
+        #[arg(long, value_enum, default_value_t = Edition::Domestic)]
+        edition: Edition,
         alias: String,
         /// 终端先连，观看后连
         #[arg(long)]
@@ -190,12 +197,23 @@ enum Commands {
         #[arg(long)]
         transport: Option<media::TransportChoice>,
     },
-    /// 恢复保存的登录态，或进行二维码登录
-    Login,
+    /// 恢复保存的登录态，或进行交互登录
+    Login {
+        /// 服务版本（domestic 或 international）
+        #[arg(long, value_enum, default_value_t = Edition::Domestic)]
+        edition: Edition,
+    },
     /// 以适合脚本处理的文本格式列出设备
-    Devices,
+    Devices {
+        /// 服务版本（domestic 或 international）
+        #[arg(long, value_enum, default_value_t = Edition::Domestic)]
+        edition: Edition,
+    },
     /// 打开指定设备的观看窗口，关闭窗口或按 Ctrl+C 退出
     Connect {
+        /// 服务版本（domestic 或 international）
+        #[arg(long, value_enum, default_value_t = Edition::Domestic)]
+        edition: Edition,
         /// 设备的完整名称（必须唯一且完全匹配）
         #[arg(required_unless_present = "device_id", conflicts_with = "device_id")]
         device: Option<String>,
@@ -422,6 +440,7 @@ fn main() -> Result<()> {
         }
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
         Commands::Terminal {
+            edition,
             session,
             list,
             new,
@@ -431,6 +450,7 @@ fn main() -> Result<()> {
         } => {
             if device.is_some() || device_id.is_some() {
                 openuuyc::application::terminal_controller(
+                    edition,
                     session.as_deref(),
                     list,
                     new,
@@ -484,21 +504,25 @@ fn main() -> Result<()> {
                 link,
             })
         }
-        Commands::Login => {
-            tokio::runtime::Runtime::new()?.block_on(login::interactive_login())?;
+        Commands::Login { edition } => {
+            tokio::runtime::Runtime::new()?.block_on(login::interactive_login(edition))?;
             Ok(())
         }
         Commands::DualProbe {
+            edition,
             alias,
             terminal_first,
             with_files,
         } => tokio::runtime::Runtime::new()?
-            .block_on(openuuyc::debug_dual_probe(&alias, terminal_first, with_files)),
+            .block_on(openuuyc::debug_dual_probe(edition, &alias, terminal_first, with_files)),
         Commands::NetTest { url, size, rounds } => tokio::runtime::Runtime::new()?.block_on(
             openuuyc::features::network_proxy::speed_test(&url, cli.socks5.as_deref(), size, rounds),
         ),
-        Commands::Devices => tokio::runtime::Runtime::new()?.block_on(print_devices()),
+        Commands::Devices { edition } => {
+            tokio::runtime::Runtime::new()?.block_on(print_devices(edition))
+        }
         Commands::Connect {
+            edition,
             device,
             device_id,
             mute,
@@ -527,6 +551,7 @@ fn main() -> Result<()> {
                 options.transport = transport;
             }
             tokio::runtime::Runtime::new()?.block_on(connect_device(
+                edition,
                 device,
                 options,
                 device_id,
@@ -556,9 +581,8 @@ fn parse_cli() -> std::result::Result<Cli, clap::Error> {
     use clap::{CommandFactory, FromArgMatches};
     let args: Vec<_> = std::env::args_os().collect();
     let has_link = args.iter().skip(1).any(|a| {
-        a.to_string_lossy()
-            .to_ascii_lowercase()
-            .starts_with("uuremote:")
+        let lower = a.to_string_lossy().to_ascii_lowercase();
+        lower.starts_with("uuremote:") || lower.starts_with("stardesk:")
     });
     // An OS protocol activation is a single argument, never a second command.
     // Clap diagnostics must not echo an invite or its verification code.
@@ -614,12 +638,14 @@ fn attach_parent_console() {
 }
 
 async fn connect_device(
+    edition: Edition,
     device: Option<String>,
     options: media::ConnectionMediaOptions,
     device_id: Option<String>,
     force_takeover: bool,
 ) -> Result<()> {
     controller::run_saved_viewer_window(
+        edition,
         device.unwrap_or_else(|| device_id.clone().expect("clap requires a target")),
         options,
         device_id,
@@ -628,8 +654,8 @@ async fn connect_device(
     .await
 }
 
-async fn print_devices() -> Result<()> {
-    let client = AuthenticatedClient::from_saved_session()?;
+async fn print_devices(edition: Edition) -> Result<()> {
+    let client = AuthenticatedClient::from_saved_session(edition)?;
     let devices = client.list_devices().await;
     client.close().await;
     let devices = devices?;

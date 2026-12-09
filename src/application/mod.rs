@@ -28,6 +28,7 @@ pub fn terminal_attach(session: Option<&str>, list: bool, new: bool) -> anyhow::
 
 /// 列出、新建或接入指定对端设备上的终端（命令行入口）。
 pub fn terminal_controller(
+    edition: crate::account::edition::Edition,
     session: Option<&str>,
     list: bool,
     new: bool,
@@ -35,7 +36,7 @@ pub fn terminal_controller(
     device_id: Option<String>,
     via_gui: bool,
 ) -> anyhow::Result<()> {
-    crate::features::terminal::cli::run(session, list, new, device, device_id, via_gui)
+    crate::features::terminal::cli::run(edition, session, list, new, device, device_id, via_gui)
 }
 
 /// Linux 唤醒后退出主循环并重新 exec 启动控制中心，以重建不被睡眠拖慢的 GPU 设备。

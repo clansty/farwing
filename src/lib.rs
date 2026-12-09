@@ -18,11 +18,13 @@ mod ui;
 
 /// 本机自测用：同一进程里既开观看又开终端，验证两者共用一条房间 socket。
 pub async fn debug_dual_probe(
+    edition: account::edition::Edition,
     alias: &str,
     terminal_first: bool,
     with_files: bool,
 ) -> anyhow::Result<()> {
-    let client = std::sync::Arc::new(account::client::AuthenticatedClient::from_saved_session()?);
+    let client =
+        std::sync::Arc::new(account::client::AuthenticatedClient::from_saved_session(edition)?);
     let list = client.list_devices().await?;
     let device = list
         .my_binded_devices
@@ -36,7 +38,7 @@ pub async fn debug_dual_probe(
         println!("终端先连：{} 条会话", handle.list().await?.len());
         let options = media::preferences::load()?;
         let (connection, _summary) =
-            session::controller::connect_saved_alias(alias, options).await?;
+            session::controller::connect_saved_alias(edition, alias, options).await?;
         println!("观看后连：已建立");
         drop(connection);
         println!("观看已关闭");
@@ -48,7 +50,8 @@ pub async fn debug_dual_probe(
         return Ok(());
     }
     let options = media::preferences::load()?;
-    let (connection, _summary) = session::controller::connect_saved_alias(alias, options).await?;
+    let (connection, _summary) =
+        session::controller::connect_saved_alias(edition, alias, options).await?;
     println!("观看会话已建立");
     let mut started = false;
     for _ in 0..15 {
@@ -110,7 +113,7 @@ pub async fn debug_dual_probe(
         tokio::time::sleep(std::time::Duration::from_secs(8)).await;
         println!(
             "文件传输后界面认为有观看会话：{}",
-            session::controller::has_gui_connection(&client.device_id(), &device.device_id)
+            session::controller::has_gui_connection(edition, &client.device_id(), &device.device_id)
         );
         println!("文件传输期间终端仍有 {} 条会话", handle.list().await?.len());
         drop(files);
