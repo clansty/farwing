@@ -51,21 +51,25 @@ impl NrdApi {
     }
 }
 
+fn validate_upload_url(edition: Edition, raw: &str) -> Result<reqwest::Url> {
+    let url =
+        reqwest::Url::parse(raw).map_err(|_| anyhow::anyhow!("invalid wallpaper upload URL"))?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        bail!("wallpaper upload requires an HTTPS URL without credentials");
+    }
+    if url.host_str() != Some(edition.profile().wallpaper_upload_host) {
+        bail!("unexpected wallpaper upload host");
+    }
+    Ok(url)
+}
+
 /// Raw bytes and the file grant only: no NRD identity, signature or user token.
 pub(crate) async fn upload_wallpaper(
     edition: Edition,
     grant: WallpaperGrant,
     image: bytes::Bytes,
 ) -> Result<UploadedWallpaper> {
-    let url = reqwest::Url::parse(&grant.req_url)
-        .map_err(|_| anyhow::anyhow!("invalid wallpaper upload URL"))?;
-    if url.scheme() != "https"
-        || url.host_str() != Some(edition.profile().wallpaper_upload_host)
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        bail!("wallpaper upload requires an HTTPS URL without credentials");
-    }
+    let url = validate_upload_url(edition, &grant.req_url)?;
     if grant.ttl == 0 || grant.token.is_empty() {
         bail!("wallpaper upload grant is empty or expired");
     }
@@ -163,4 +167,49 @@ pub(crate) async fn upload_wallpaper(
     }
     uploaded.url = url.into();
     Ok(uploaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_upload_url_enforces_edition_host_https_and_no_credentials() {
+        assert!(
+            validate_upload_url(Edition::Domestic, "https://fp.ps.netease.com/file/new/").is_ok()
+        );
+        assert!(
+            validate_upload_url(
+                Edition::Domestic,
+                "https://fp.guinfra.com/stardesk-ugc/file/new/"
+            )
+            .is_err()
+        );
+
+        assert!(
+            validate_upload_url(
+                Edition::International,
+                "https://fp.guinfra.com/stardesk-ugc/file/new/"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_upload_url(Edition::International, "https://fp.ps.netease.com/file/new/")
+                .is_err()
+        );
+        assert!(
+            validate_upload_url(
+                Edition::International,
+                "http://fp.guinfra.com/stardesk-ugc/file/new/"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_upload_url(
+                Edition::International,
+                "https://user:pass@fp.guinfra.com/stardesk-ugc/file/new/"
+            )
+            .is_err()
+        );
+    }
 }

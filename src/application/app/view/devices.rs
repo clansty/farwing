@@ -761,35 +761,15 @@ fn row(
         rect.min + vec2(148.0, 18.0),
         egui::pos2(name_right, rect.top() + 70.0),
     )));
-    name.horizontal(|ui| {
-        if dual {
-            let (bg, fg) = match entry.edition {
-                Edition::Domestic => (theme::SELECTED, theme::ACCENT),
-                Edition::International => (Color32::from_rgb(232, 244, 240), Color32::from_rgb(21, 128, 97)),
-            };
-            egui::Frame::new()
-                .fill(bg)
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(5, 1))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(entry.edition.short_label())
-                            .size(crate::ui::theme::TINY)
-                            .color(fg)
-                            .strong(),
-                    );
-                });
-        }
-        ui.add(
-            egui::Label::new(
-                RichText::new(display_alias(device))
-                    .size(crate::ui::theme::SECTION)
-                    .strong(),
-            )
-            .truncate(),
+    name.add(
+        egui::Label::new(
+            RichText::new(display_alias(device))
+                .size(crate::ui::theme::SECTION)
+                .strong(),
         )
-        .on_hover_text(display_alias(device));
-    });
+        .truncate(),
+    )
+    .on_hover_text(display_alias(device));
     // 标签跟着 ID 一行显示，不额外占高度；太长的部分由 truncate 截掉。
     let mut id_line = format!(
         "{}{}",
@@ -800,15 +780,49 @@ fn row(
         id_line.push_str("  #");
         id_line.push_str(tag);
     }
-    name.add(
-        egui::Label::new(
-            RichText::new(id_line.clone())
-                .size(crate::ui::theme::TINY)
-                .color(MUTED),
+    if dual {
+        let color = match entry.edition {
+            Edition::Domestic => theme::ACCENT,
+            Edition::International => theme::GREEN,
+        };
+        let galley = name.painter().layout_no_wrap(
+            entry.edition.short_label().to_owned(),
+            egui::FontId::proportional(crate::ui::theme::MICRO),
+            color,
+        );
+        let badge_size = vec2(galley.size().x + 8.0, (galley.size().y + 3.0).max(15.0));
+        name.scope(|ui| {
+            // 覆盖默认 CONTROL_HEIGHT，避免水平行把 ID 行和迷你版本标签撑高。
+            ui.spacing_mut().interact_size.y = badge_size.y;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.horizontal(|ui| {
+                let (badge_rect, _) = ui.allocate_exact_size(badge_size, Sense::hover());
+                ui.painter()
+                    .rect_filled(badge_rect, 3.0, color.gamma_multiply(0.16));
+                let text_pos = badge_rect.center() - galley.size() * 0.5;
+                ui.painter().galley(text_pos, galley, color);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(id_line.clone())
+                            .size(crate::ui::theme::TINY)
+                            .color(MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(id_line);
+            });
+        });
+    } else {
+        name.add(
+            egui::Label::new(
+                RichText::new(id_line.clone())
+                    .size(crate::ui::theme::TINY)
+                    .color(MUTED),
+            )
+            .truncate(),
         )
-        .truncate(),
-    )
-    .on_hover_text(id_line);
+        .on_hover_text(id_line);
+    }
     let status_rect = egui::Rect::from_min_size(
         egui::pos2(status_x, rect.top() + if wide { 30.0 } else { 77.0 }),
         crate::ui::theme::DEVICE_STATUS_SIZE.into(),

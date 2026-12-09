@@ -81,7 +81,7 @@ const INTERNATIONAL_PROFILE: EditionProfile = EditionProfile {
     streamer_sdk_version: "V4.9.1",
     // StarDesk 2.0.1.283 正式环境响应验签公钥（从 SubjectPublicKeyInfo 剥离算法头后的 PKCS#1 DER Base64，用于 ring RSA_PKCS1 验证）
     entitlements_public_key_pkcs1: "MIIBCgKCAQEAmhr/0NJK9xfOGhNiN0EGPpK/Kd3uyx1KOJF6WN2RnCEfRdogAw4uv6lOoJyLB0SvkPDlrpNUTIuMY9jbyrIINScVTYCm+T8aP546lJlz+EzV4n+989LC9LMMyB0oK3Gcr8uWi1gocrz+ed3frgko8UbfVurH1foHHfZu0ieskRownbEhpaoWhO4ej3OhPk5HyDHqy4qglCBr3OKfgjM2r8T2wZ9Lu7G7fZfSbrnqY31gyLHgwvdJnJiQnGOUKrMxRMOwehrLOV3YIfec2LCMT7s1nqQ137owscSgGGdiO5aSAUS3BaYRU+cCwNhOw3Nnq9jpYqtHB/7q/zZNw692QQIDAQAB",
-    wallpaper_upload_host: "stardesk-ugc.fp.guinfra.com",
+    wallpaper_upload_host: "fp.guinfra.com",
     terms_url: "https://www.stardesk.net/license/user-agreement",
     privacy_url: "https://www.stardesk.net/license/privacy-policy",
 };
