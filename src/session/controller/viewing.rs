@@ -17,15 +17,17 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub async fn run_saved_viewer_window(
+    edition: crate::account::edition::Edition,
     alias: String,
     options: ConnectionMediaOptions,
     target_id: Option<String>,
     force_takeover: bool,
 ) -> Result<()> {
-    run_viewer_window(alias, options, target_id, None, None, force_takeover).await
+    run_viewer_window(edition, alias, options, target_id, None, None, force_takeover).await
 }
 
 pub(super) async fn run_viewer_window(
+    edition: crate::account::edition::Edition,
     alias: String,
     options: ConnectionMediaOptions,
     target_id: Option<String>,
@@ -144,6 +146,7 @@ pub(super) async fn run_viewer_window(
     let connection_task = tokio::spawn(async move {
         let mut reporter = reporter;
         let result = run_viewer_connection_owner(
+            edition,
             task_alias,
             options,
             ViewerConnectionWindow {
@@ -236,6 +239,7 @@ pub(super) struct ViewerConnectionWindow {
 }
 
 pub(super) async fn run_viewer_connection_owner(
+    edition: crate::account::edition::Edition,
     alias: String,
     options: ConnectionMediaOptions,
     window: ViewerConnectionWindow,
@@ -273,7 +277,11 @@ pub(super) async fn run_viewer_connection_owner(
         let attempt: Result<()> = {
             let reporter = &mut current;
             async {
-                let client = if let Some(client)=hosted_client.clone(){client}else{Arc::new(AuthenticatedClient::from_saved_session()?)};
+                let client = if let Some(client) = hosted_client.clone() {
+                    client
+                } else {
+                    Arc::new(AuthenticatedClient::from_saved_session(edition)?)
+                };
                 account_owner = Some(Arc::clone(&client));
                 let mut resolved = if let Some(request) = assist.clone() {
                     cancellable(cancel, assist::resolve(client, &alias, options, request, Some(reporter))).await?

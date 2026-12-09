@@ -1,5 +1,6 @@
 //! One network owner per device; viewing and TCP mapping hold separate leases.
 use super::*;
+use crate::account::edition::Edition;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, Weak};
 use tokio::sync::watch;
@@ -11,6 +12,7 @@ struct End {
 }
 
 pub(super) struct Session {
+    edition: Edition,
     account: String,
     pub peer: Arc<NativePeer>,
     forwarder: Mutex<Option<RtpForwarder>>,
@@ -32,8 +34,8 @@ fn pool() -> &'static Mutex<HashMap<String, Weak<Session>>> {
     static POOL: OnceLock<Mutex<HashMap<String, Weak<Session>>>> = OnceLock::new();
     POOL.get_or_init(Mutex::default)
 }
-pub(super) fn key(controller: &str, target: &str) -> String {
-    format!("{controller}:{target}")
+pub(super) fn key(edition: Edition, controller: &str, target: &str) -> String {
+    format!("{}:{controller}:{target}", edition.code())
 }
 pub(super) fn get(key: &str) -> Option<Arc<Session>> {
     let mut pool = lock(pool());
@@ -73,6 +75,7 @@ pub(super) async fn acquire_connection(
 /// 本机在这台设备上的房间。房间按设备分配，一个房间只有一条信令 socket：
 /// 观看与终端是这条 socket 上对等的多路会话。
 pub(super) struct Room {
+    edition: Edition,
     key: String,
     pub requests: tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
     pub done: CancellationToken,
@@ -101,41 +104,85 @@ pub(super) fn room(key: &str) -> Option<Arc<Room>> {
     rooms.get(key).and_then(Weak::upgrade)
 }
 pub(super) fn publish_room(
+    edition: Edition,
     key: &str,
     requests: tokio::sync::mpsc::UnboundedSender<crate::transport::signal::RoomRequest>,
     done: CancellationToken,
 ) -> Arc<Room> {
     let room = Arc::new(Room {
+        edition,
         key: key.to_owned(),
         requests,
         done: done.clone(),
     });
     lock(rooms()).insert(key.to_owned(), Arc::downgrade(&room));
     let mut active_rooms = lock(active_rooms());
-    active_rooms.retain(|token| !token.is_cancelled());
-    active_rooms.push(done);
+    active_rooms.retain(|(_, token)| !token.is_cancelled());
+    active_rooms.push((edition, done));
     room
 }
-fn active_rooms() -> &'static Mutex<Vec<CancellationToken>> {
-    static ACTIVE_ROOMS: OnceLock<Mutex<Vec<CancellationToken>>> = OnceLock::new();
+fn active_rooms() -> &'static Mutex<Vec<(Edition, CancellationToken)>> {
+    static ACTIVE_ROOMS: OnceLock<Mutex<Vec<(Edition, CancellationToken)>>> = OnceLock::new();
     ACTIVE_ROOMS.get_or_init(Mutex::default)
 }
-fn jobs() -> &'static Mutex<Vec<(Weak<Session>, CancellationToken)>> {
-    static JOBS: OnceLock<Mutex<Vec<(Weak<Session>, CancellationToken)>>> = OnceLock::new();
+fn jobs() -> &'static Mutex<Vec<(Edition, Weak<Session>, CancellationToken)>> {
+    static JOBS: OnceLock<Mutex<Vec<(Edition, Weak<Session>, CancellationToken)>>> =
+        OnceLock::new();
     JOBS.get_or_init(Mutex::default)
 }
 pub(super) async fn shutdown_all() {
     let jobs = std::mem::take(&mut *lock(jobs()));
-    for (session, _) in &jobs {
+    for (_, session, _) in &jobs {
         if let Some(session) = session.upgrade() {
             session.request_close();
         }
     }
-    for (_, done) in jobs {
+    for (_, _, done) in jobs {
         done.cancelled().await;
     }
     let rooms = std::mem::take(&mut *lock(active_rooms()));
-    for done in rooms {
+    for (_, done) in rooms {
+        done.cancelled().await;
+    }
+}
+pub(super) async fn shutdown_edition(edition: Edition) {
+    let matching = {
+        let mut all = lock(jobs());
+        let mut extracted = Vec::new();
+        let mut remaining = Vec::with_capacity(all.len());
+        for entry in all.drain(..) {
+            if entry.0 == edition {
+                extracted.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        *all = remaining;
+        extracted
+    };
+    for (_, session, _) in &matching {
+        if let Some(session) = session.upgrade() {
+            session.request_close();
+        }
+    }
+    for (_, _, done) in matching {
+        done.cancelled().await;
+    }
+    let rooms_to_wait = {
+        let mut all = lock(active_rooms());
+        let mut extracted = Vec::new();
+        let mut remaining = Vec::with_capacity(all.len());
+        for entry in all.drain(..) {
+            if entry.0 == edition {
+                extracted.push(entry.1);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        *all = remaining;
+        extracted
+    };
+    for done in rooms_to_wait {
         done.cancelled().await;
     }
 }
@@ -149,6 +196,7 @@ impl Session {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        edition: Edition,
         account: String,
         peer: Arc<NativePeer>,
         forwarder: RtpForwarder,
@@ -173,6 +221,7 @@ impl Session {
             })));
         });
         let session = Arc::new(Self {
+            edition,
             account,
             peer,
             forwarder: Mutex::new(Some(forwarder)),
@@ -186,8 +235,8 @@ impl Session {
         });
         {
             let mut jobs = lock(jobs());
-            jobs.retain(|(_, done)| !done.is_cancelled());
-            jobs.push((Arc::downgrade(&session), done));
+            jobs.retain(|(_, _, done)| !done.is_cancelled());
+            jobs.push((edition, Arc::downgrade(&session), done));
         }
         session
     }
@@ -263,7 +312,7 @@ impl Session {
 pub(super) fn viewing_count(account: &str) -> usize {
     lock(jobs())
         .iter()
-        .filter_map(|(s, _)| s.upgrade())
+        .filter_map(|(_, s, _)| s.upgrade())
         .filter(|s| {
             s.account == account && s.viewing.load(Ordering::Acquire) && s.ended.borrow().is_none()
         })

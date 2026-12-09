@@ -30,7 +30,6 @@ pub const RECONNECT_HEADER: &str = "X-NRD-RECONN-KEY";
 pub const CONTROLLING_HEADER: &str = "X-NRD-CONTROLLING";
 const STREAMER_VERSION_HEADER: &str = "streamer_version";
 const STREAMER_FLAG_HEADER: &str = "streamer_flag";
-const STREAMER_VERSION: &str = crate::protocol::official_version::SDK;
 const STREAMER_FLAG: &str = r#"{"sdp_flags":{"gzip_sdp":true}}"#;
 const ROOM_INFO_ACK_ID: u64 = 1;
 const CONTROL_ACK_ID: u64 = 2;
@@ -73,6 +72,7 @@ pub(crate) struct SideChannelRequest {
 }
 
 pub struct SignalSession {
+    edition: crate::account::edition::Edition,
     transport: SignalTransport,
     room_info: Value,
     reconnect_key: Option<String>,
@@ -246,8 +246,10 @@ impl SignalSession {
         push: Option<SignalPushHandler>,
     ) -> Result<Self> {
         room.validate()?;
+        let edition = room.edition();
         let connect_timeout = Duration::from_millis(room.ws_connect_timeout_ms.max(100) as u64);
         let mut session = Self {
+            edition,
             transport: SignalTransport::spawn(room, role, push),
             room_info: Value::Null,
             reconnect_key: None,
@@ -329,6 +331,7 @@ impl SignalSession {
         );
         let frames = build_control_frames(
             controller_device_id,
+            self.edition.profile().client_version,
             CONTROL_ACK_ID,
             &decoder_support,
             profile,

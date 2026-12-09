@@ -1,5 +1,5 @@
 //! Signaling requests and negotiated session descriptions.
-use super::{STREAMER_FLAG, STREAMER_FLAG_HEADER, STREAMER_VERSION, STREAMER_VERSION_HEADER};
+use super::{STREAMER_FLAG, STREAMER_FLAG_HEADER, STREAMER_VERSION_HEADER};
 use crate::diagnostics::performance::RemoteSenderInfo;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
@@ -247,6 +247,7 @@ pub(super) fn signaling_request(
     token: &str,
     controlling: bool,
     reconnect_key: Option<&str>,
+    streamer_version: &'static str,
 ) -> Result<Request<()>> {
     let mut url = if endpoint.contains("://") {
         Url::parse(endpoint)
@@ -292,7 +293,7 @@ pub(super) fn signaling_request(
     }
     headers.insert(
         HeaderName::from_static(STREAMER_VERSION_HEADER),
-        HeaderValue::from_static(STREAMER_VERSION),
+        HeaderValue::from_static(streamer_version),
     );
     headers.insert(
         HeaderName::from_static(STREAMER_FLAG_HEADER),

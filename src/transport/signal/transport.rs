@@ -330,6 +330,7 @@ impl Worker {
                 self.room.token(),
                 self.controlling,
                 self.reconnect_key.as_deref(),
+                self.room.edition().profile().streamer_sdk_version,
             )?;
             tracing::debug!(%endpoint, attempts, controlling = self.controlling, "starting signaling socket connection");
             let connecting = connect_socket(request, Arc::clone(&tls));

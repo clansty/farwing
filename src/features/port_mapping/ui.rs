@@ -14,7 +14,12 @@ pub(crate) fn open(
 ) -> Result<()> {
     crate::account::api::validate_device_id(&device.device_id)?;
     let runtime = tokio::runtime::Handle::current();
-    let key = format!("ports:{}:{}", client.device_id(), device.device_id);
+    let key = format!(
+        "ports:{}:{}:{}",
+        client.edition().code(),
+        client.device_id(),
+        device.device_id
+    );
     let viewport = egui::ViewportBuilder::default()
         .with_title(format!("OpenUUYC · {} · 端口转发", device.alias))
         .with_icon(crate::ui::branding::icon(false))
@@ -70,7 +75,8 @@ impl crate::ui::App for PortWindow {
                     .inner_margin(theme::MAPPING_MARGIN),
             )
             .show(ui, |ui| {
-                self.editor.show(ui, &self.alias, &self.handle);
+                self.editor
+                    .show(ui, self.client.edition(), &self.alias, &self.handle);
             });
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(200));
@@ -159,7 +165,13 @@ impl Editor {
         });
         self.error = None;
     }
-    fn show(&mut self, ui: &mut egui::Ui, alias: &str, handle: &Handle) {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        edition: crate::account::edition::Edition,
+        alias: &str,
+        handle: &Handle,
+    ) {
         let snapshot = handle.snapshot();
         ui.horizontal(|ui| {
             let left = (ui.available_width() - 210.0).max(200.0);
@@ -422,7 +434,11 @@ impl Editor {
         if snapshot.enabled
             && let Some(request) = &snapshot.takeover
         {
-            match crate::session::controller::takeover::confirmation(ui.ctx(), &request.device) {
+            match crate::session::controller::takeover::confirmation(
+                ui.ctx(),
+                edition,
+                &request.device,
+            ) {
                 Some(true) => {
                     self.submit(
                         handle,

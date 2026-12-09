@@ -2408,7 +2408,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("创建运行时失败");
         let client = std::sync::Arc::new(
             runtime
-                .block_on(async { AuthenticatedClient::from_saved_session() })
+                .block_on(async {
+                    AuthenticatedClient::from_saved_session(crate::account::edition::Edition::Domestic)
+                })
                 .expect("读取登录态失败"),
         );
         let device = runtime
@@ -2458,7 +2460,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("创建测试运行时失败");
         let client = std::sync::Arc::new(
             runtime
-                .block_on(async { AuthenticatedClient::from_saved_session() })
+                .block_on(async {
+                    AuthenticatedClient::from_saved_session(crate::account::edition::Edition::Domestic)
+                })
                 .expect("读取已保存的登录态失败"),
         );
         let device = runtime

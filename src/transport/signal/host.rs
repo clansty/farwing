@@ -605,6 +605,17 @@ impl Session {
                     !terminal_only || authorization.terminal_allowed(),
                     "本机未允许终端"
                 );
+                let Some(arbiter_guard) =
+                    crate::features::host::arbiter::try_acquire(self.client.edition())
+                else {
+                    tracing::info!(
+                        edition = ?self.client.edition(),
+                        "host incoming connection refused: other edition is currently controlling this machine"
+                    );
+                    Self::notify_termination(signal).await;
+                    return Ok(());
+                };
+                let authorization = authorization.with_arbiter(arbiter_guard);
                 let owner = if terminal_only {
                     // 来自同一主控设备的桌面会话保持不动；来自其他设备或远程协助的主会话先结束。
                     if (self.peer.is_some() || self.preparing.is_some())

@@ -29,6 +29,7 @@ pub(super) struct WindowContext {
     pub takeover: Option<super::takeover::Approval>,
 }
 pub(crate) struct ViewerHandle {
+    edition: crate::account::edition::Edition,
     controller_id: String,
     cancel: CancellationToken,
     info: Arc<Mutex<ViewerInfo>>,
@@ -72,8 +73,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl ViewerHandle {
     pub fn request_audio_only(&self, enabled: bool) {
         if let Some(target) = self.target.borrow().as_ref()
-            && let Some(session) =
-                super::shared::get(&super::shared::key(&self.controller_id, &target.device_id))
+            && let Some(session) = super::shared::get(&super::shared::key(
+                self.edition,
+                &self.controller_id,
+                &target.device_id,
+            ))
         {
             session
                 .peer
@@ -103,17 +107,18 @@ impl Drop for ViewerHandle {
         self.cancel.cancel();
     }
 }
-fn jobs() -> &'static Mutex<Vec<(CancellationToken, CancellationToken)>> {
-    static JOBS: std::sync::OnceLock<Mutex<Vec<(CancellationToken, CancellationToken)>>> =
-        std::sync::OnceLock::new();
+fn jobs() -> &'static Mutex<Vec<(crate::account::edition::Edition, CancellationToken, CancellationToken)>> {
+    static JOBS: std::sync::OnceLock<
+        Mutex<Vec<(crate::account::edition::Edition, CancellationToken, CancellationToken)>>,
+    > = std::sync::OnceLock::new();
     JOBS.get_or_init(Mutex::default)
 }
 pub(crate) async fn shutdown() {
     let jobs = std::mem::take(&mut *lock(jobs()));
-    for (cancel, _) in &jobs {
+    for (_, cancel, _) in &jobs {
         cancel.cancel();
     }
-    for (_, done) in jobs {
+    for (_, _, done) in jobs {
         done.cancelled().await;
     }
     crate::features::port_mapping::service::shutdown_all().await;
@@ -123,6 +128,35 @@ pub(crate) async fn shutdown() {
     crate::features::terminal::service::shutdown_all().await;
     crate::features::window_atlas::service::shutdown_all().await;
     super::shared::shutdown_all().await;
+}
+pub(crate) async fn shutdown_edition(edition: crate::account::edition::Edition) {
+    let matching = {
+        let mut all = lock(jobs());
+        let mut extracted = Vec::new();
+        let mut remaining = Vec::with_capacity(all.len());
+        for entry in all.drain(..) {
+            if entry.0 == edition {
+                extracted.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        *all = remaining;
+        extracted
+    };
+    for (_, cancel, _) in &matching {
+        cancel.cancel();
+    }
+    for (_, _, done) in matching {
+        done.cancelled().await;
+    }
+    crate::features::port_mapping::service::shutdown_edition(edition).await;
+    crate::features::file_transfer::service::shutdown_edition(edition).await;
+    crate::diagnostics::remote::service::shutdown_edition(edition).await;
+    crate::features::terminal::relay::shutdown_edition(edition).await;
+    crate::features::terminal::service::shutdown_edition(edition).await;
+    crate::features::window_atlas::service::shutdown_edition(edition).await;
+    super::shared::shutdown_edition(edition).await;
 }
 pub(crate) fn start(
     client: Arc<AuthenticatedClient>,
@@ -134,13 +168,14 @@ pub(crate) fn start(
     background: Option<crate::application::wallpaper::Source>,
     takeover: Option<super::takeover::Approval>,
 ) -> ViewerHandle {
+    let edition = client.edition();
     let controller_id = client.device_id();
     let cancel = client.ended().child_token();
     let done = CancellationToken::new();
     {
         let mut jobs = lock(jobs());
-        jobs.retain(|(_, done)| !done.is_cancelled());
-        jobs.push((cancel.clone(), done.clone()));
+        jobs.retain(|(_, _, done)| !done.is_cancelled());
+        jobs.push((edition, cancel.clone(), done.clone()));
     }
     let (monitor, monitor_rx) =
         watch::channel(None::<crate::diagnostics::performance::PerformanceMonitor>);
@@ -190,12 +225,15 @@ pub(crate) fn start(
     };
     tokio::spawn(async move {
         let _done = done.clone().drop_guard();
-        let outcome = super::run_viewer_window(alias, options, id, assist, Some(context), false).await;
+        let outcome =
+            super::run_viewer_window(edition, alias, options, id, assist, Some(context), false)
+                .await;
         *lock(&job_result) = Some(ViewerEnd::from_result(outcome, options.audio_only));
         done.cancel();
         let _ = information.await;
     });
     ViewerHandle {
+        edition,
         controller_id,
         cancel,
         info,

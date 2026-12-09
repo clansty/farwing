@@ -6,12 +6,12 @@
 //! GUI 没跑时 CLI 会在自己进程里起同样的私有通道，代码路径完全一致。
 
 use super::service::{self, Attach, ClientInput, ServiceOutput};
-use crate::account::client::AuthenticatedClient;
+use crate::account::{client::AuthenticatedClient, edition::Edition};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -32,7 +32,7 @@ pub(crate) struct Endpoint {
 }
 
 struct Server {
-    client: std::sync::Arc<AuthenticatedClient>,
+    clients: Arc<Mutex<[Option<Arc<AuthenticatedClient>>; 2]>>,
     stop: CancellationToken,
     done: CancellationToken,
 }
@@ -123,34 +123,56 @@ pub(crate) fn read_endpoint() -> Option<Endpoint> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// GUI 登录后调用；账号换了就换一条监听。
-pub(crate) fn ensure(client: std::sync::Arc<AuthenticatedClient>) {
-    let mut server = lock(server());
-    if let Some(current) = server.as_ref()
+/// GUI 登录后调用；按版本槽位登记或更新活跃客户端，互不覆盖另一版本。
+pub(crate) fn ensure(client: Arc<AuthenticatedClient>) {
+    let edition = client.edition();
+    let mut guard = lock(server());
+    if let Some(current) = guard.as_ref()
         && !current.done.is_cancelled()
-        && std::sync::Arc::ptr_eq(&current.client, &client)
     {
+        lock(&current.clients)[edition.index()] = Some(client);
         return;
     }
-    if let Some(current) = server.take() {
-        current.stop.cancel();
-    }
-    let stop = client.ended().child_token();
+    let clients = Arc::new(Mutex::new([None, None]));
+    lock(&clients)[edition.index()] = Some(client);
+    let stop = CancellationToken::new();
     let done = CancellationToken::new();
     let task_done = done.clone();
     let task_stop = stop.clone();
-    let client_ref = std::sync::Arc::clone(&client);
+    let task_clients = Arc::clone(&clients);
     tokio::spawn(async move {
         let _done = task_done.drop_guard();
-        if let Err(error) = serve(client, task_stop).await {
+        if let Err(error) = serve(task_clients, task_stop).await {
             tracing::warn!(error = %format!("{error:#}"), "terminal relay stopped");
         }
     });
-    *server = Some(Server {
-        client: client_ref,
+    *guard = Some(Server {
+        clients,
         stop,
         done,
     });
+}
+
+pub(crate) async fn shutdown_edition(edition: Edition) {
+    let to_stop = {
+        let mut guard = lock(server());
+        if let Some(current) = guard.as_ref() {
+            let mut clients = lock(&current.clients);
+            clients[edition.index()] = None;
+            if clients.iter().all(Option::is_none) {
+                drop(clients);
+                guard.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(server) = to_stop {
+        server.stop.cancel();
+        server.done.cancelled().await;
+    }
 }
 
 pub(crate) async fn shutdown_all() {
@@ -161,7 +183,10 @@ pub(crate) async fn shutdown_all() {
     }
 }
 
-async fn serve(client: std::sync::Arc<AuthenticatedClient>, stop: CancellationToken) -> Result<()> {
+async fn serve(
+    clients: Arc<Mutex<[Option<Arc<AuthenticatedClient>>; 2]>>,
+    stop: CancellationToken,
+) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .context("监听本机终端控制通道失败")?;
@@ -172,18 +197,16 @@ async fn serve(client: std::sync::Arc<AuthenticatedClient>, stop: CancellationTo
         token: token.clone(),
     };
     write_endpoint(&endpoint)?;
-    let ended = client.ended();
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
-            _ = ended.cancelled() => break,
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue; };
-                let client = std::sync::Arc::clone(&client);
+                let clients = Arc::clone(&clients);
                 let token = token.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, Resolver::Gui(client), token).await {
+                    if let Err(error) = handle_connection(stream, Resolver::Gui(clients), token).await {
                         tracing::debug!(error = %format!("{error:#}"), "terminal relay request ended");
                     }
                 });
@@ -195,14 +218,21 @@ async fn serve(client: std::sync::Arc<AuthenticatedClient>, stop: CancellationTo
 }
 
 enum Resolver {
-    Gui(std::sync::Arc<AuthenticatedClient>),
+    Gui(Arc<Mutex<[Option<Arc<AuthenticatedClient>>; 2]>>),
     Private(service::Handle),
 }
 
 impl Resolver {
-    async fn handle(&self, device_id: &str) -> Result<service::Handle> {
+    async fn handle(&self, edition: Edition, device_id: &str) -> Result<service::Handle> {
         match self {
-            Self::Gui(client) => service::start_for(std::sync::Arc::clone(client), device_id).await,
+            Self::Gui(clients) => {
+                let client = lock(clients)[edition.index()]
+                    .as_ref()
+                    .filter(|c| c.is_active())
+                    .cloned()
+                    .with_context(|| format!("{}尚未登录或已离线", edition.label()))?;
+                service::start_for(client, device_id).await
+            }
             Self::Private(handle) => {
                 ensure!(handle.target == device_id, "这台设备的终端服务没有运行");
                 Ok(handle.clone())
@@ -233,11 +263,15 @@ async fn handle_connection(stream: TcpStream, resolver: Resolver, token: String)
         .await;
         bail!("终端控制令牌无效");
     }
+    let edition = request
+        .get("edition")
+        .and_then(|value| serde_json::from_value::<Edition>(value.clone()).ok())
+        .unwrap_or(Edition::Domestic);
     let device_id = request
         .get("device_id")
         .and_then(serde_json::Value::as_str)
         .context("终端控制请求缺少设备")?;
-    let handle = resolver.handle(device_id).await?;
+    let handle = resolver.handle(edition, device_id).await?;
     match request
         .get("action")
         .and_then(serde_json::Value::as_str)

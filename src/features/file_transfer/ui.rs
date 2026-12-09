@@ -15,7 +15,12 @@ pub(crate) fn open(
 ) -> Result<()> {
     crate::account::api::validate_device_id(&device.device_id)?;
     let runtime = tokio::runtime::Handle::current();
-    let key = format!("files:{}:{}", client.device_id(), device.device_id);
+    let key = format!(
+        "files:{}:{}:{}",
+        client.edition().code(),
+        client.device_id(),
+        device.device_id
+    );
     let viewport = egui::ViewportBuilder::default()
         .with_title(format!("OpenUUYC · {} · 文件传输", device.alias))
         .with_icon(crate::ui::branding::icon(false))
@@ -274,7 +279,11 @@ impl crate::ui::App for Window {
                 ui.allocate_rect(area, egui::Sense::hover());
             });
         if let Some(device) = &s.takeover {
-            match crate::session::controller::takeover::confirmation(ui.ctx(), device) {
+            match crate::session::controller::takeover::confirmation(
+                ui.ctx(),
+                self.client.edition(),
+                device,
+            ) {
                 Some(true) => self.submit(Command::Takeover(
                     crate::session::controller::takeover::Approval::confirmed(device),
                 )),

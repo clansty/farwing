@@ -109,7 +109,11 @@ impl ResolvedConnection {
             crate::platform::suspend::valid(self.power_epoch),
             "系统休眠已取消本次连接"
         );
-        let key = shared::key(&self.controller_device_id, &self.target_device_id);
+        let key = shared::key(
+            self.client.edition(),
+            &self.controller_device_id,
+            &self.target_device_id,
+        );
         let _gate = shared::acquire_connection(&key, cancel).await?;
         anyhow::ensure!(
             crate::platform::suspend::valid(self.power_epoch),
@@ -212,7 +216,7 @@ impl ResolvedConnection {
                 if !reply.device_name.is_empty() {
                     self.summary.alias = reply.device_name.clone();
                 }
-                Some(RoomSession::from_assist(&reply))
+                Some(RoomSession::from_assist(self.client.edition(), &reply))
             } else if reuse_room {
                 None
             } else {
@@ -459,18 +463,20 @@ impl ResolvedConnection {
 }
 
 pub async fn connect_saved_alias(
+    edition: crate::account::edition::Edition,
     alias: &str,
     options: ConnectionMediaOptions,
 ) -> Result<(ControllerConnection, ConnectionSummary)> {
-    connect_saved_alias_with_progress(alias, options, None).await
+    connect_saved_alias_with_progress(edition, alias, options, None).await
 }
 
 pub async fn connect_saved_alias_with_progress(
+    edition: crate::account::edition::Edition,
     alias: &str,
     options: ConnectionMediaOptions,
     reporter: Option<&ConnectionProgressReporter>,
 ) -> Result<(ControllerConnection, ConnectionSummary)> {
-    let mut resolved = resolve_saved_connection(alias, options, reporter).await?;
+    let mut resolved = resolve_saved_connection(edition, alias, options, reporter).await?;
     let mut retries = 0;
     let connection = resolved
         .connect(reporter, &CancellationToken::new(), &mut retries)
@@ -480,11 +486,12 @@ pub async fn connect_saved_alias_with_progress(
 }
 
 pub(super) async fn resolve_saved_connection(
+    edition: crate::account::edition::Edition,
     alias: &str,
     options: ConnectionMediaOptions,
     reporter: Option<&ConnectionProgressReporter>,
 ) -> Result<ResolvedConnection> {
-    let client = Arc::new(AuthenticatedClient::from_saved_session()?);
+    let client = Arc::new(AuthenticatedClient::from_saved_session(edition)?);
     let result =
         resolve_connection_with_client(
             Arc::clone(&client),
@@ -557,9 +564,13 @@ pub(super) async fn resolve_connection_with_client(
     if !device.controlled_support || !device.controllable {
         bail!("device `{alias}` does not currently allow control");
     }
-    let _gate = shared::connection_gate(&shared::key(&client.device_id(), &device.device_id))
-        .lock_owned()
-        .await;
+    let _gate = shared::connection_gate(&shared::key(
+        client.edition(),
+        &client.device_id(),
+        &device.device_id,
+    ))
+    .lock_owned()
+    .await;
     // CLI --force-takeover：与 GUI 的“强制接管”确认同一条路径（Approval
     // 会在 connect 时重新验证设备状态），只是不交互。
     let takeover =
@@ -569,7 +580,12 @@ pub(super) async fn resolve_connection_with_client(
     let self_occupied = device.occupied_by(&client.device_id());
     if device.participant_count() != 0
         && !self_occupied
-        && shared::get(&shared::key(&client.device_id(), &device.device_id)).is_none()
+        && shared::get(&shared::key(
+            client.edition(),
+            &client.device_id(),
+            &device.device_id,
+        ))
+        .is_none()
         && !takeover
             .as_ref()
             .is_some_and(|a| a.permits(&device.device_id))

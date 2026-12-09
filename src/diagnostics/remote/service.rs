@@ -21,16 +21,24 @@ fn jobs() -> &'static Mutex<HashMap<String, Arc<Job>>> {
     static JOBS: OnceLock<Mutex<HashMap<String, Arc<Job>>>> = OnceLock::new();
     JOBS.get_or_init(Mutex::default)
 }
-fn key(controller: &str, target: &str) -> String {
-    format!("{controller}:{target}")
+fn key(edition: crate::account::edition::Edition, controller: &str, target: &str) -> String {
+    format!("{}:{controller}:{target}", edition.code())
 }
-pub(crate) fn snapshot(controller: &str, target: &str) -> Option<Snapshot> {
+pub(crate) fn snapshot(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) -> Option<Snapshot> {
     lock(jobs())
-        .get(&key(controller, target))
+        .get(&key(edition, controller, target))
         .map(|job| lock(&job.view).clone())
 }
-pub(crate) fn cancel(controller: &str, target: &str) {
-    if let Some(job) = lock(jobs()).get(&key(controller, target)) {
+pub(crate) fn cancel(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) {
+    if let Some(job) = lock(jobs()).get(&key(edition, controller, target)) {
         job.cancel.cancel();
         lock(&job.view).progress.stage = "正在取消…".into();
     }
@@ -40,7 +48,7 @@ pub(crate) fn start(
     device: DeviceInfo,
     options: ConnectionMediaOptions,
 ) {
-    let key = key(&client.device_id(), &device.device_id);
+    let key = key(client.edition(), &client.device_id(), &device.device_id);
     let mut jobs = lock(jobs());
     if jobs.get(&key).is_some_and(|job| !job.done.is_cancelled()) {
         return;
@@ -88,6 +96,26 @@ pub(crate) async fn shutdown_all() {
     }
     for job in jobs.values() {
         job.done.cancelled().await
+    }
+}
+pub(crate) async fn shutdown_edition(edition: crate::account::edition::Edition) {
+    let prefix = format!("{}:", edition.code());
+    let removed = {
+        let mut map = lock(jobs());
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k))
+            .collect::<Vec<_>>()
+    };
+    for job in &removed {
+        job.cancel.cancel();
+    }
+    for job in &removed {
+        job.done.cancelled().await;
     }
 }
 async fn run(

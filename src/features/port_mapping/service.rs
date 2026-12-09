@@ -80,28 +80,57 @@ fn services() -> &'static Mutex<HashMap<String, Handle>> {
         std::sync::OnceLock::new();
     SERVICES.get_or_init(Mutex::default)
 }
-fn key(controller: &str, target: &str) -> String {
-    format!("{controller}:{target}")
+fn key(edition: crate::account::edition::Edition, controller: &str, target: &str) -> String {
+    format!("{}:{controller}:{target}", edition.code())
 }
-pub(crate) fn status(controller: &str, target: &str) -> Option<Snapshot> {
+pub(crate) fn status(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) -> Option<Snapshot> {
     lock(services())
-        .get(&key(controller, target))
+        .get(&key(edition, controller, target))
         .filter(|h| !h.stop.is_cancelled())
         .map(Handle::snapshot)
 }
 
-fn jobs() -> &'static Mutex<Vec<(CancellationToken, CancellationToken)>> {
-    static JOBS: std::sync::OnceLock<Mutex<Vec<(CancellationToken, CancellationToken)>>> =
-        std::sync::OnceLock::new();
+fn jobs() -> &'static Mutex<Vec<(crate::account::edition::Edition, CancellationToken, CancellationToken)>> {
+    static JOBS: std::sync::OnceLock<
+        Mutex<Vec<(crate::account::edition::Edition, CancellationToken, CancellationToken)>>,
+    > = std::sync::OnceLock::new();
     JOBS.get_or_init(Mutex::default)
 }
 pub(crate) async fn shutdown_all() {
     let jobs = std::mem::take(&mut *lock(jobs()));
-    for (stop, _) in &jobs {
+    for (_, stop, _) in &jobs {
         stop.cancel();
     }
     lock(services()).clear();
-    for (_, done) in jobs {
+    for (_, _, done) in jobs {
+        done.cancelled().await;
+    }
+}
+pub(crate) async fn shutdown_edition(edition: crate::account::edition::Edition) {
+    let prefix = format!("{}:", edition.code());
+    lock(services()).retain(|k, _| !k.starts_with(&prefix));
+    let matching = {
+        let mut all = lock(jobs());
+        let mut extracted = Vec::new();
+        let mut remaining = Vec::with_capacity(all.len());
+        for entry in all.drain(..) {
+            if entry.0 == edition {
+                extracted.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        *all = remaining;
+        extracted
+    };
+    for (_, stop, _) in &matching {
+        stop.cancel();
+    }
+    for (_, _, done) in matching {
         done.cancelled().await;
     }
 }
@@ -110,9 +139,10 @@ pub(crate) fn start(
     device: crate::account::api::DeviceInfo,
     transport: crate::media::ConnectionMediaOptions,
 ) -> Handle {
+    let edition = client.edition();
     let mut services = lock(services());
     services.retain(|_, h| !h.stop.is_cancelled() && !h.commands.is_closed());
-    let key = key(&client.device_id(), &device.device_id);
+    let key = key(edition, &client.device_id(), &device.device_id);
     if let Some(handle) = services.get(&key) {
         return handle.clone();
     }
@@ -125,8 +155,8 @@ pub(crate) fn start(
     let done = CancellationToken::new();
     {
         let mut jobs = lock(jobs());
-        jobs.retain(|(_, done)| !done.is_cancelled());
-        jobs.push((stop.clone(), done.clone()));
+        jobs.retain(|(_, _, done)| !done.is_cancelled());
+        jobs.push((edition, stop.clone(), done.clone()));
     }
     tokio::spawn(async move {
         let _finish = done.drop_guard();

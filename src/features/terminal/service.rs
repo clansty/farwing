@@ -156,23 +156,29 @@ fn services() -> &'static Mutex<HashMap<String, Arc<Service>>> {
     SERVICES.get_or_init(Mutex::default)
 }
 
-fn key(controller: &str, target: &str) -> String {
-    format!("{controller}:{target}")
+fn key(edition: crate::account::edition::Edition, controller: &str, target: &str) -> String {
+    format!("{}:{controller}:{target}", edition.code())
 }
 
-pub(crate) fn snapshot(controller: &str, target: &str) -> Option<Snapshot> {
-    lock(services()).get(&key(controller, target)).and_then(|service| {
-        let state = lock(&service.state).clone();
-        if service.done.is_cancelled() && state.phase != Phase::Failed {
-            None
-        } else {
-            Some(state)
-        }
-    })
+pub(crate) fn snapshot(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) -> Option<Snapshot> {
+    lock(services())
+        .get(&key(edition, controller, target))
+        .and_then(|service| {
+            let state = lock(&service.state).clone();
+            if service.done.is_cancelled() && state.phase != Phase::Failed {
+                None
+            } else {
+                Some(state)
+            }
+        })
 }
 
 pub(crate) fn start(client: Arc<AuthenticatedClient>, device: DeviceInfo) -> Handle {
-    let key = key(&client.device_id(), &device.device_id);
+    let key = key(client.edition(), &client.device_id(), &device.device_id);
     {
         let mut services = lock(services());
         services.retain(|_, service| !service.done.is_cancelled());
@@ -274,17 +280,27 @@ pub(crate) async fn start_for(client: Arc<AuthenticatedClient>, device_id: &str)
     Ok(start(client, device))
 }
 
-pub(crate) fn touch(controller: &str, target: &str) {
-    if let Some(service) = lock(services()).get(&key(controller, target)) {
+pub(crate) fn touch(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) {
+    if let Some(service) = lock(services()).get(&key(edition, controller, target)) {
         let _ = service.commands.send(Command::Touch);
     }
 }
 
-pub(crate) fn stop(controller: &str, target: &str) -> Option<CancellationToken> {
-    lock(services()).remove(&key(controller, target)).map(|service| {
-        service.stop.cancel();
-        service.done.clone()
-    })
+pub(crate) fn stop(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) -> Option<CancellationToken> {
+    lock(services())
+        .remove(&key(edition, controller, target))
+        .map(|service| {
+            service.stop.cancel();
+            service.done.clone()
+        })
 }
 
 pub(crate) async fn shutdown_all() {
@@ -293,6 +309,27 @@ pub(crate) async fn shutdown_all() {
         service.stop.cancel();
     }
     for service in services.values() {
+        service.done.cancelled().await;
+    }
+}
+
+pub(crate) async fn shutdown_edition(edition: crate::account::edition::Edition) {
+    let prefix = format!("{}:", edition.code());
+    let removed = {
+        let mut map = lock(services());
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k))
+            .collect::<Vec<_>>()
+    };
+    for service in &removed {
+        service.stop.cancel();
+    }
+    for service in &removed {
         service.done.cancelled().await;
     }
 }

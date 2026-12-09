@@ -40,10 +40,11 @@ impl From<Arc<AuthenticatedClient>> for HostClient {
 }
 impl HostClient {
     pub fn guest(device: DeviceHandle) -> Result<Self> {
+        let edition = device.edition();
         // The installation exists before its first registration returns a device ID.
         let id = device.identity().client_identity()?.client_id;
-        let generation = format!("guest:{id}");
-        let mut host = host::Handle::load_guest(&id);
+        let generation = format!("guest:{}:{id}", edition.code());
+        let mut host = host::Handle::load_guest(edition, &id);
         host.bind_account(generation.clone());
         Ok(Self {
             host,
@@ -54,6 +55,12 @@ impl HostClient {
                 ended: CancellationToken::new(),
             })),
         })
+    }
+    pub fn edition(&self) -> crate::account::edition::Edition {
+        match &self.identity {
+            Identity::Account(client) => client.edition(),
+            Identity::Guest(guest) => guest.device.edition(),
+        }
     }
     pub fn is_guest(&self) -> bool {
         matches!(self.identity, Identity::Guest(_))
@@ -222,7 +229,8 @@ impl HostClient {
             let mut active = guest.api.lock().await;
             if active.is_none() {
                 let identity = guest.device.ensure(false).await?;
-                let mut api = NrdApi::new(identity.client_identity()?)?;
+                let mut api =
+                    NrdApi::for_edition(guest.device.edition(), identity.client_identity()?)?;
                 let credentials = api.create_guest().await?;
                 api.authenticate_guest(credentials)?;
                 *active = Some(api);

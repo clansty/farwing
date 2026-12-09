@@ -49,18 +49,26 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn key(controller: &str, target: &str) -> String {
-    format!("{controller}:{target}")
+fn key(edition: crate::account::edition::Edition, controller: &str, target: &str) -> String {
+    format!("{}:{controller}:{target}", edition.code())
 }
 
-pub(crate) fn snapshot(controller: &str, target: &str) -> Option<Snapshot> {
+pub(crate) fn snapshot(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) -> Option<Snapshot> {
     lock(services())
-        .get(&key(controller, target))
+        .get(&key(edition, controller, target))
         .map(|s| lock(&s.state).clone())
 }
 
-pub(crate) fn is_active(controller: &str, target: &str) -> bool {
-    snapshot(controller, target)
+pub(crate) fn is_active(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) -> bool {
+    snapshot(edition, controller, target)
         .is_some_and(|s| matches!(s.phase, Phase::Connecting | Phase::Ready))
 }
 
@@ -70,7 +78,7 @@ pub(crate) fn start(
     options: ConnectionMediaOptions,
     takeover: Option<takeover::Approval>,
 ) {
-    let key = key(&client.device_id(), &device.device_id);
+    let key = key(client.edition(), &client.device_id(), &device.device_id);
     let mut map = lock(services());
     map.retain(|_, s| !s.done.is_cancelled());
     if let Some(existing) = map.get(&key) {
@@ -140,8 +148,12 @@ pub(crate) fn start(
     });
 }
 
-pub(crate) fn disconnect(controller: &str, target: &str) {
-    if let Some(service) = lock(services()).remove(&key(controller, target)) {
+pub(crate) fn disconnect(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) {
+    if let Some(service) = lock(services()).remove(&key(edition, controller, target)) {
         if let Some(control) = lock(&service.state).control.clone() {
             control.window_atlas().close_all_windows();
         }
@@ -158,6 +170,30 @@ pub(crate) async fn shutdown_all() {
         service.stop.cancel();
     }
     for service in all.values() {
+        service.done.cancelled().await;
+    }
+}
+
+pub(crate) async fn shutdown_edition(edition: crate::account::edition::Edition) {
+    let prefix = format!("{}:", edition.code());
+    let removed = {
+        let mut map = lock(services());
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k))
+            .collect::<Vec<_>>()
+    };
+    for service in &removed {
+        if let Some(control) = lock(&service.state).control.clone() {
+            control.window_atlas().close_all_windows();
+        }
+        service.stop.cancel();
+    }
+    for service in &removed {
         service.done.cancelled().await;
     }
 }

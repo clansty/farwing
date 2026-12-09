@@ -5,7 +5,7 @@
 
 use super::protocol::SessionInfo;
 use super::{relay, service, tty};
-use crate::account::client::AuthenticatedClient;
+use crate::account::{client::AuthenticatedClient, edition::Edition};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,6 +17,7 @@ use std::time::Duration;
 const SIZE_TICK: Duration = Duration::from_millis(200);
 
 pub(crate) fn run(
+    edition: Edition,
     session: Option<&str>,
     list: bool,
     new: bool,
@@ -25,10 +26,11 @@ pub(crate) fn run(
     via_gui: bool,
 ) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(run_async(session, list, new, device, device_id, via_gui))
+    runtime.block_on(run_async(edition, session, list, new, device, device_id, via_gui))
 }
 
 async fn run_async(
+    edition: Edition,
     session: Option<&str>,
     list: bool,
     new: bool,
@@ -40,7 +42,7 @@ async fn run_async(
     // 控制中心的通道走，控制中心自己知道当前账号。
     let direct_id = device_id.as_deref().filter(|_| via_gui && device.is_none());
     let client = if direct_id.is_none() {
-        Some(Arc::new(AuthenticatedClient::from_saved_session()?))
+        Some(Arc::new(AuthenticatedClient::from_saved_session(edition)?))
     } else {
         None
     };
@@ -60,7 +62,7 @@ async fn run_async(
     };
     if list {
         let sessions = match relay::connect_gui().await {
-            Some((port, token)) => relay_list(port, &token, &target)?,
+            Some((port, token)) => relay_list(edition, port, &token, &target)?,
             None if via_gui => bail!("OpenUUYC 控制中心没有运行，无法列出远端终端"),
             None => {
                 direct_list(
@@ -98,7 +100,7 @@ async fn run_async(
     match relay::connect_gui().await {
         Some((port, token)) => {
             tokio::task::spawn_blocking(move || {
-                attach_blocking(port, token, target, session_id, name, cols, rows)
+                attach_blocking(edition, port, token, target, session_id, name, cols, rows)
             })
             .await??;
         }
@@ -110,7 +112,7 @@ async fn run_async(
             let port = private.port;
             let token = private.token.clone();
             let result = tokio::task::spawn_blocking(move || {
-                attach_blocking(port, token, target.clone(), session_id, name, cols, rows)
+                attach_blocking(edition, port, token, target.clone(), session_id, name, cols, rows)
             })
             .await?;
             private.shutdown().await;
@@ -188,14 +190,19 @@ fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
     Ok(reply)
 }
 
-fn relay_list(port: u16, token: &str, target: &str) -> Result<Vec<SessionInfo>> {
-    let stream = request(port, token, json!({"action": "list", "device_id": target}))?;
+fn relay_list(edition: Edition, port: u16, token: &str, target: &str) -> Result<Vec<SessionInfo>> {
+    let stream = request(
+        port,
+        token,
+        json!({"action": "list", "edition": edition, "device_id": target}),
+    )?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let reply = read_reply(&mut reader)?;
     serde_json::from_value(reply["sessions"].clone()).context("终端会话列表格式无效")
 }
 
 fn attach_blocking(
+    edition: Edition,
     port: u16,
     token: String,
     target: String,
@@ -209,6 +216,7 @@ fn attach_blocking(
         &token,
         json!({
             "action": "attach",
+            "edition": edition,
             "device_id": target,
             "session": session,
             "name": name,

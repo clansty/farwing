@@ -10,9 +10,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::account::api::{ApiFailure, DeviceInitResponse, NrdApi};
 use crate::account::auth::{KeyringIdentityStore, NativeIdentity};
+use crate::account::edition::Edition;
 
 #[derive(Clone)]
 pub(crate) struct DeviceHandle {
+    edition: Edition,
     commands: mpsc::UnboundedSender<Command>,
     identity: watch::Receiver<NativeIdentity>,
 }
@@ -55,6 +57,7 @@ type Pending = FuturesUnordered<
 >;
 
 struct Initializer {
+    edition: Edition,
     identity: NativeIdentity,
     published: watch::Sender<NativeIdentity>,
     identities: KeyringIdentityStore,
@@ -67,13 +70,14 @@ struct Initializer {
 }
 
 impl DeviceRuntime {
-    pub(crate) fn start() -> Result<Self> {
-        let identities = KeyringIdentityStore::new()?;
+    pub(crate) fn start(edition: Edition) -> Result<Self> {
+        let identities = KeyringIdentityStore::for_edition(edition)?;
         let identity = identities.load_or_create()?;
         let (published, receiver) = watch::channel(identity.clone());
         let (commands, incoming) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let state = Initializer {
+            edition,
             identity,
             published,
             identities,
@@ -87,6 +91,7 @@ impl DeviceRuntime {
         let task = tokio::spawn(state.run(incoming, cancel.clone()));
         Ok(Self {
             handle: DeviceHandle {
+                edition,
                 commands,
                 identity: receiver,
             },
@@ -121,6 +126,10 @@ impl Drop for DeviceRuntime {
 }
 
 impl DeviceHandle {
+    pub(crate) fn edition(&self) -> Edition {
+        self.edition
+    }
+
     pub(crate) fn identity(&self) -> NativeIdentity {
         self.identity.borrow().clone()
     }
@@ -186,34 +195,69 @@ impl Initializer {
                     }
                     Some(Command::Controllable(value, reply)) => {
                         if crate::platform::host_service::resident::managed() {
-                            let result = crate::platform::host_service::resident::request(crate::platform::host_service::resident::Request::Controllable(value)).await.map(|_| ());
-                            let _ = self.reload(); let _ = reply.send(result); continue;
+                            let result = crate::platform::host_service::resident::request(
+                                crate::platform::host_service::resident::Request::Controllable {
+                                    edition: self.edition,
+                                    allowed: value,
+                                },
+                            )
+                            .await
+                            .map(|_| ());
+                            let _ = self.reload();
+                            let _ = reply.send(result);
+                            continue;
                         }
                         let result = self.reload().and_then(|()| {
-                            let mut next = self.identity.clone(); next.set_controllable(value); self.commit(next)
+                            let mut next = self.identity.clone();
+                            next.set_controllable(value);
+                            self.commit(next)
                         });
                         let _ = reply.send(result);
                     }
                     Some(Command::Name(expected_id, value, reply)) => {
                         if crate::platform::host_service::resident::managed() {
-                            let result = crate::platform::host_service::resident::request(crate::platform::host_service::resident::Request::Name { device: expected_id, value }).await.map(|_| ());
-                            let _ = self.reload(); let _ = reply.send(result); continue;
+                            let result = crate::platform::host_service::resident::request(
+                                crate::platform::host_service::resident::Request::Name {
+                                    edition: self.edition,
+                                    device: expected_id,
+                                    value,
+                                },
+                            )
+                            .await
+                            .map(|_| ());
+                            let _ = self.reload();
+                            let _ = reply.send(result);
+                            continue;
                         }
                         let result = self.reload().and_then(|()| {
-                            if self.identity.client_identity()?.device_id != expected_id { bail!("本机设备身份已改变，未覆盖新身份"); }
-                            let mut next = self.identity.clone(); next.set_device_name(value); self.commit(next)
+                            if self.identity.client_identity()?.device_id != expected_id {
+                                bail!("本机设备身份已改变，未覆盖新身份");
+                            }
+                            let mut next = self.identity.clone();
+                            next.set_device_name(value);
+                            self.commit(next)
                         });
                         let _ = reply.send(result);
                     }
                     Some(Command::Ensure { force, result }) => {
                         if crate::platform::host_service::resident::managed() {
-                            use crate::platform::host_service::resident::{self, Request, Reply};
-                            let value = match resident::request(Request::Initialize { force }).await {
-                                Ok(Reply::Identity(value)) => { self.identity = *value.clone(); self.published.send_replace(*value.clone()); Ok(*value) }
+                            use crate::platform::host_service::resident::{Reply, Request, self};
+                            let value = match resident::request(Request::Initialize {
+                                edition: self.edition,
+                                force,
+                            })
+                            .await
+                            {
+                                Ok(Reply::Identity(value)) => {
+                                    self.identity = *value.clone();
+                                    self.published.send_replace(*value.clone());
+                                    Ok(*value)
+                                }
                                 Ok(_) => Err(anyhow::anyhow!("后台设备响应无效")),
                                 Err(e) => Err(e),
                             };
-                            self.finish(result, value); continue;
+                            self.finish(result, value);
+                            continue;
                         }
                         if let Err(error) = self.reload() { self.finish(result, Err(error)); continue; }
                         if !self.pending.is_empty() { self.waiters.push(result); continue; }
@@ -263,22 +307,24 @@ impl Initializer {
 
     fn start_request(&mut self, completion: Completion) {
         self.date = Some(chrono::Local::now().date_naive()); // 3D2BE0, on request submission.
+        let edition = self.edition;
         let request = (|| -> Result<_> {
             // B16B00 uses the unauthenticated device-registration builder;
             // unlike AE7290 it never calls B85C10 to attach account headers.
-            let api = NrdApi::new(self.identity.client_identity()?)?;
+            let api = NrdApi::for_edition(edition, self.identity.client_identity()?)?;
             Ok((api, self.identity.clone()))
         })();
         match request {
             Ok((api, identity)) => {
                 tracing::debug!(
+                    ?edition,
                     attempt = self.errors + 1,
                     "device initialization request submitted"
                 );
                 self.pending.push(
                     async move {
                         let result = async {
-                            crate::account::reporting::update(|s| {
+                            crate::account::reporting::update(edition, |s| {
                                 s.registration = "正在读取本机信息".into()
                             });
                             let hardware = tokio::task::spawn_blocking(
@@ -286,7 +332,7 @@ impl Initializer {
                             )
                             .await??;
                             let body = identity.device_init_request(&hardware)?;
-                            crate::account::reporting::update(|s| {
+                            crate::account::reporting::update(edition, |s| {
                                 s.hardware = Some(hardware);
                                 s.reported_name = body.name.clone();
                                 s.client_id = body.client_id.clone();
@@ -314,6 +360,7 @@ impl Initializer {
         completion: Completion,
         response: Result<(DeviceInitResponse, NativeIdentity)>,
     ) {
+        let edition = self.edition;
         match response {
             Ok((response, sent)) => {
                 let result = (|| -> Result<_> {
@@ -330,7 +377,7 @@ impl Initializer {
                     next.complete_registration(response.validated_device_id()?)?;
                     self.commit(next)?;
                     self.initialized = true;
-                    crate::account::reporting::update(|s| {
+                    crate::account::reporting::update(edition, |s| {
                         s.device_id = response.device_id.clone();
                         s.registration = "上报成功".into();
                         s.registered_at = Some(chrono::Utc::now().timestamp());
@@ -339,7 +386,7 @@ impl Initializer {
                     Ok(self.identity.clone())
                 })();
                 if let Err(error) = &result {
-                    crate::account::reporting::update(|s| {
+                    crate::account::reporting::update(edition, |s| {
                         s.registration = format!("上报失败：{error:#}")
                     });
                 }
@@ -350,7 +397,7 @@ impl Initializer {
                 }
             }
             Err(error) => {
-                crate::account::reporting::update(|s| {
+                crate::account::reporting::update(edition, |s| {
                     s.registration = format!("上报失败：{error:#}")
                 });
                 let error = match error.downcast::<ApiFailure>() {

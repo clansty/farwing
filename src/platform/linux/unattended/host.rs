@@ -53,13 +53,41 @@ async fn serve() -> Result<()> {
     }
     // 没有同步过来的身份时绝不能启动：DeviceRuntime 会新建一个，等于凭空多注册
     // 一台设备。
-    ensure!(
-        crate::account::auth::unattended::present()?,
-        "服务还没有可用的账号"
-    );
-    let device = DeviceRuntime::start()?;
-    let result = host(&device, &stop).await;
-    device.close().await;
+    let editions = crate::account::auth::unattended::present_editions()?;
+    ensure!(!editions.is_empty(), "服务还没有可用的账号");
+    let mut devices = Vec::with_capacity(editions.len());
+    for edition in editions {
+        devices.push((edition, DeviceRuntime::start(edition)?));
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (edition, device) in &devices {
+        let edition = *edition;
+        let stop = stop.clone();
+        let handle = device.handle();
+        let mut runtime_handle = tokio::runtime::Handle::current();
+        let _ = &mut runtime_handle;
+        set.spawn(async move { (edition, host_with_handle(handle, &stop).await) });
+    }
+    let mut result = Ok(());
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((edition, Err(error))) => {
+                tracing::warn!(?edition, error = %format!("{error:#}"), "登录界面被控版本退出");
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+            Ok((_edition, Ok(()))) => {}
+            Err(error) => {
+                if result.is_ok() {
+                    result = Err(error.into());
+                }
+            }
+        }
+    }
+    for (_, device) in devices {
+        device.close().await;
+    }
     result
 }
 
@@ -71,10 +99,13 @@ fn user_logged_in() -> bool {
         .is_some_and(|session| session.class == "user")
 }
 
-async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
+async fn host_with_handle(
+    device_handle: crate::session::device_session::DeviceHandle,
+    stop: &CancellationToken,
+) -> Result<()> {
     while !stop.is_cancelled() {
         let client = HostClient::from(Arc::new(
-            AuthenticatedClient::from_saved_session_with_device(device.handle())
+            AuthenticatedClient::from_saved_session_with_device(device_handle.clone())
                 .context("无法恢复服务保存的账号")?,
         ));
         let preparation = CancellationToken::new();
@@ -93,6 +124,7 @@ async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
             while let Ok(event) = presence.events.try_recv() {
                 match event {
                     PresenceEvent::State(state) => tracing::info!(
+                        edition = ?client.edition(),
                         state = match state {
                             PresenceState::Connecting => "正在连接",
                             PresenceState::Online => "在线",
@@ -101,7 +133,9 @@ async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
                         },
                         "登录界面在线状态"
                     ),
-                    PresenceEvent::Warning(error) => tracing::warn!(%error, "登录界面在线"),
+                    PresenceEvent::Warning(error) => {
+                        tracing::warn!(edition = ?client.edition(), %error, "登录界面在线")
+                    }
                     _ => (),
                 }
             }
@@ -127,7 +161,7 @@ async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
                 .and_then(|e| e.downcast_ref::<crate::transport::signal::SignalFailure>())
                 .is_some_and(|e| matches!(e, crate::transport::signal::SignalFailure::Kicked));
             if let Err(error) = &result {
-                tracing::warn!(error = %format!("{error:#}"), "登录界面在线中断");
+                tracing::warn!(edition = ?client.edition(), error = %format!("{error:#}"), "登录界面在线中断");
             }
         } else {
             presence.close().await;
@@ -135,14 +169,14 @@ async fn host(device: &DeviceRuntime, stop: &CancellationToken) -> Result<()> {
         client.close().await;
         // 同一台设备在别处上线（控制中心抢先了）时不要和它互踢，等服务来停。
         if kicked {
-            tracing::info!("登录界面的在线被别处接替，等待服务处理");
+            tracing::info!(edition = ?client.edition(), "登录界面的在线被别处接替，等待服务处理");
             stop.cancelled().await;
             break;
         }
         if stop.is_cancelled() {
             break;
         }
-        let delay = device.handle().startup_retry_delay().await?;
+        let delay = device_handle.startup_retry_delay().await?;
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(delay) => (),

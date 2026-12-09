@@ -236,10 +236,14 @@ impl Repository {
         lock(&self.records).iter().find(|r| r.key == key).cloned()
     }
 }
-fn jobs() -> &'static Mutex<Vec<(CancellationToken, CancellationToken)>> {
-    static V: std::sync::OnceLock<Mutex<Vec<(CancellationToken, CancellationToken)>>> =
-        std::sync::OnceLock::new();
+fn jobs() -> &'static Mutex<Vec<(crate::account::edition::Edition, CancellationToken, CancellationToken)>> {
+    static V: std::sync::OnceLock<
+        Mutex<Vec<(crate::account::edition::Edition, CancellationToken, CancellationToken)>>,
+    > = std::sync::OnceLock::new();
     V.get_or_init(Mutex::default)
+}
+fn key(edition: crate::account::edition::Edition, controller: &str, target: &str) -> String {
+    format!("{}:{controller}:{target}", edition.code())
 }
 fn service_gate(key: String) -> Arc<tokio::sync::Mutex<()>> {
     static GATES: std::sync::OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
@@ -258,9 +262,13 @@ fn services() -> &'static Mutex<HashMap<String, Arc<Service>>> {
         std::sync::OnceLock::new();
     SERVICES.get_or_init(Mutex::default)
 }
-pub(crate) fn is_transferring(controller: &str, target: &str) -> bool {
+pub(crate) fn is_transferring(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) -> bool {
     let service = lock(services())
-        .get(&format!("{controller}:{target}"))
+        .get(&key(edition, controller, target))
         .cloned();
     let Some(service) = service else {
         return false;
@@ -276,11 +284,35 @@ pub(crate) fn is_transferring(controller: &str, target: &str) -> bool {
 
 pub(crate) async fn shutdown_all() {
     let tasks = std::mem::take(&mut *lock(jobs()));
-    for (stop, _) in &tasks {
+    for (_, stop, _) in &tasks {
         stop.cancel();
     }
     lock(services()).clear();
-    for (_, done) in tasks {
+    for (_, _, done) in tasks {
+        done.cancelled().await;
+    }
+}
+pub(crate) async fn shutdown_edition(edition: crate::account::edition::Edition) {
+    let prefix = format!("{}:", edition.code());
+    lock(services()).retain(|k, _| !k.starts_with(&prefix));
+    let matching = {
+        let mut all = lock(jobs());
+        let mut extracted = Vec::new();
+        let mut remaining = Vec::with_capacity(all.len());
+        for entry in all.drain(..) {
+            if entry.0 == edition {
+                extracted.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        *all = remaining;
+        extracted
+    };
+    for (_, stop, _) in &matching {
+        stop.cancel();
+    }
+    for (_, _, done) in matching {
         done.cancelled().await;
     }
 }
@@ -289,9 +321,10 @@ pub(crate) fn start(
     device: crate::account::api::DeviceInfo,
     options: crate::media::ConnectionMediaOptions,
 ) -> Handle {
+    let edition = client.edition();
     let mut services = lock(services());
     services.retain(|_, s| !s.stop.is_cancelled() && !s.commands.is_closed());
-    let key = format!("{}:{}", client.device_id(), device.device_id);
+    let key = key(edition, &client.device_id(), &device.device_id);
     if let Some(service) = services.get(&key) {
         return Handle::attach(service.clone());
     }
@@ -307,8 +340,8 @@ pub(crate) fn start(
     });
     let handle = Handle::attach(service.clone());
     services.insert(key.clone(), service.clone());
-    lock(jobs()).retain(|(_, d)| !d.is_cancelled());
-    lock(jobs()).push((stop.clone(), done.clone()));
+    lock(jobs()).retain(|(_, _, d)| !d.is_cancelled());
+    lock(jobs()).push((edition, stop.clone(), done.clone()));
     tokio::spawn(async move {
         let _done = done.drop_guard();
         if let Err(e) = run(
@@ -378,7 +411,7 @@ async fn run(
 ) -> Result<()> {
     let mut power = crate::platform::suspend::subscribe()?;
     let mut power_state = crate::platform::suspend::state();
-    let gate = service_gate(format!("{}:{}", client.device_id(), device.device_id));
+    let gate = service_gate(key(client.edition(), &client.device_id(), &device.device_id));
     let _owner = tokio::select! {biased;_=stop.cancelled()=>return Ok(()),g=gate.lock()=>g};
     let store = client.file_transfer_store(&device.device_id)?;
     let mut records = store.load()?;

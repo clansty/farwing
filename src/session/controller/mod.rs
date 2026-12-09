@@ -55,18 +55,23 @@ async fn attach_room(
     .await
 }
 
-pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
-    shared::get(&shared::key(controller, target)).is_some()
+pub(crate) fn has_gui_connection(
+    edition: crate::account::edition::Edition,
+    controller: &str,
+    target: &str,
+) -> bool {
+    shared::get(&shared::key(edition, controller, target)).is_some()
 }
 pub(crate) struct LocalConnectionActivity {
     pub viewing: bool,
     pub controlling: bool,
 }
 pub(crate) fn gui_connection_activity(
+    edition: crate::account::edition::Edition,
     controller: &str,
     target: &str,
 ) -> Option<LocalConnectionActivity> {
-    shared::get(&shared::key(controller, target)).map(|session| session.activity())
+    shared::get(&shared::key(edition, controller, target)).map(|session| session.activity())
 }
 mod assist;
 mod shared;
@@ -223,7 +228,7 @@ impl ControllerConnection {
         purpose: crate::session::negotiation::ControlPurpose,
         dedicated: bool,
     ) -> Result<Self> {
-        let key = shared::key(&client.device_id(), &device.device_id);
+        let key = shared::key(client.edition(), &client.device_id(), &device.device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
         let display = detect_local_display().unwrap_or(LocalDisplayInfo::FALLBACK);
         let mut profile = options.resolve(display)?;
@@ -593,7 +598,12 @@ impl ControllerConnection {
                     expiration.take(),
                     room_done.clone(),
                 ));
-                let room = shared::publish_room(room_key, sender.clone(), room_done);
+                let room = shared::publish_room(
+                    account.edition(),
+                    room_key,
+                    sender.clone(),
+                    room_done,
+                );
                 (sender, room)
             }
         };
@@ -672,6 +682,7 @@ impl ControllerConnection {
             .connected(true);
         tracing::info!("controller WebRTC negotiation complete");
         let session = shared::Session::new(
+            account.edition(),
             account.account_generation(),
             peer,
             forwarder,

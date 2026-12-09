@@ -582,6 +582,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
                 state.pending_room = None;
             }
             if !allowed
+                || crate::features::host::arbiter::busy_for(client.edition())
                 || client.host.status().session_active
                 || state
                     .attempt_deadline
@@ -593,7 +594,8 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
             if state
                 .pending_deadline
                 .is_some_and(|at| Instant::now() >= at)
-                || (!allowed && state.snapshot.pending.is_some())
+                || ((!allowed || crate::features::host::arbiter::busy_for(client.edition()))
+                    && state.snapshot.pending.is_some())
             {
                 state
                     .snapshot
@@ -620,7 +622,9 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
             events.push_back((event.room, event.event));
         }
         for (room, event) in events {
-            let accept = allowed && settings.enabled;
+            let accept = allowed
+                && settings.enabled
+                && !crate::features::host::arbiter::busy_for(client.edition());
             let mut outgoing = None;
             let mut answered_request = None;
             match event {

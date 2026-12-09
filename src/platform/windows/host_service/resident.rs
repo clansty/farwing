@@ -39,7 +39,7 @@ pub(crate) fn call(request: Request) -> Result<Reply> {
     // revocation, disconnect or explicit exit on the management connection.
     let slot = if matches!(
         &request,
-        Request::Initialize { .. } | Request::Controllable(_) | Request::Name { .. }
+        Request::Initialize { .. } | Request::Controllable { .. } | Request::Name { .. }
     ) {
         &INITIALIZER_CONNECTION
     } else {
@@ -581,139 +581,304 @@ async fn run_account(mut incoming: Incoming, running: &impl Fn() -> bool) -> Res
     }
     Ok(())
 }
+struct ResidentSlot {
+    edition: crate::account::edition::Edition,
+    device: Option<DeviceRuntime>,
+    store: Option<KeyringSessionStore>,
+    client: Option<HostClient>,
+    presence: Option<ActivePresence>,
+    preparation: Option<(
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<Result<()>>,
+    )>,
+    online: PresenceState,
+    device_changes: crate::account::device_change::relay::Relay,
+    blocked: String,
+    next_start: std::time::Instant,
+}
+
+impl ResidentSlot {
+    fn new(edition: crate::account::edition::Edition) -> Self {
+        Self {
+            edition,
+            device: None,
+            store: None,
+            client: None,
+            presence: None,
+            preparation: None,
+            online: PresenceState::Offline,
+            device_changes: crate::account::device_change::relay::Relay::new(),
+            blocked: String::new(),
+            next_start: std::time::Instant::now(),
+        }
+    }
+
+    fn ensure_runtime(&mut self) -> Result<&DeviceRuntime> {
+        if self.store.is_none() {
+            self.store = Some(KeyringSessionStore::for_edition(self.edition)?);
+        }
+        if self.device.is_none() {
+            self.device = Some(DeviceRuntime::start(self.edition)?);
+        }
+        Ok(self.device.as_ref().expect("just initialized"))
+    }
+
+    async fn stop_session(&mut self, retire_account: bool) {
+        cancel_preparation(&mut self.preparation).await;
+        if let Some(current) = self.client.take() {
+            if retire_account {
+                current.retire();
+            } else {
+                current.host.retire();
+            }
+            if let Some(p) = self.presence.take() {
+                p.close().await;
+            }
+            current.close().await;
+        }
+        self.online = PresenceState::Offline;
+    }
+
+    async fn shutdown(mut self) {
+        cancel_preparation(&mut self.preparation).await;
+        if let Some(c) = self.client.take() {
+            c.host.retire();
+            if let Some(p) = self.presence.take() {
+                p.close().await;
+            }
+            c.close().await;
+        }
+        if let Some(device) = self.device.take() {
+            device.close().await;
+        }
+    }
+}
+
 async fn run_authorized_account(
     incoming: &mut Incoming,
     running: &impl Fn() -> bool,
 ) -> Result<()> {
-    let device = DeviceRuntime::start()?;
-    let store = KeyringSessionStore::new()?;
-    let mut client: Option<HostClient> = None;
-    let mut presence: Option<ActivePresence> = None;
-    let mut preparation: Option<(
-        tokio_util::sync::CancellationToken,
-        tokio::task::JoinHandle<Result<()>>,
-    )> = None;
+    use crate::account::edition::{Edition, EditionSettings};
+    let mut slots = [
+        ResidentSlot::new(Edition::Domestic),
+        ResidentSlot::new(Edition::International),
+    ];
     let mut initializers = tokio::task::JoinSet::new();
-    let mut online = PresenceState::Offline;
-    let mut device_changes = crate::account::device_change::relay::Relay::new();
-    let mut blocked = String::new();
-    let mut next_start = std::time::Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result: Result<()> = async {
         while running() {
-            if !vault::applies()? {break;}
-            if preparation.as_ref().is_some_and(|(_,task)|task.is_finished()) {
-                cancel_preparation(&mut preparation).await;
+            if !vault::applies()? {
+                break;
             }
-            let command =
-                tokio::select! { value = incoming.recv() => value, _ = tick.tick() => None, _ = initializers.join_next(), if !initializers.is_empty() => None };
+            for slot in &mut slots {
+                if slot
+                    .preparation
+                    .as_ref()
+                    .is_some_and(|(_, task)| task.is_finished())
+                {
+                    cancel_preparation(&mut slot.preparation).await;
+                }
+            }
+            let command = tokio::select! {
+                value = incoming.recv() => value,
+                _ = tick.tick() => None,
+                _ = initializers.join_next(), if !initializers.is_empty() => None,
+            };
             if incoming.is_closed() && command.is_none() {
                 break;
             }
             if let Some((request, reply)) = command {
-                if paused()? && !matches!(&request,Request::Pause|Request::Quiescent|Request::DeploymentReady) {
-                    let _=reply.send(Reply::Error("被控后台已暂停".into()));
+                if paused()?
+                    && !matches!(
+                        &request,
+                        Request::Pause | Request::Quiescent | Request::DeploymentReady
+                    )
+                {
+                    let _ = reply.send(Reply::Error("被控后台已暂停".into()));
                     continue;
                 }
                 let result: Result<Reply> = match request {
-                    Request::DeploymentReady=>Ok(Reply::Done),
+                    Request::DeploymentReady => Ok(Reply::Done),
                     Request::Pause => {
                         initializers.abort_all();
                         while initializers.join_next().await.is_some() {}
-                        cancel_preparation(&mut preparation).await;
-                        if let Some(current)=client.take(){
-                            // Maintenance suspends hosting, not the account.
-                            // Retiring the identity tells ActivePresence that
-                            // authentication was revoked and clears saved login.
-                            current.host.retire();
-                            if let Some(p)=presence.take(){p.close().await;}
-                            current.close().await;
+                        for slot in &mut slots {
+                            slot.stop_session(false).await;
                         }
-                        online=PresenceState::Offline;
-                        let deadline=std::time::Instant::now()+Duration::from_secs(10);
-                        while !(super::activity::idle() && super::user_backend::idle().unwrap_or(false)) && std::time::Instant::now()<deadline {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while !(super::activity::idle()
+                            && super::user_backend::idle().unwrap_or(false))
+                            && std::time::Instant::now() < deadline
+                        {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
-                        if super::activity::idle() && super::user_backend::idle()? {Ok(Reply::Done)}else{Err(anyhow::anyhow!("会话资源尚未排空"))}
-                    },
-                    Request::Quiescent => {
-                        if client.as_ref().is_none_or(|c|c.host.status().connection.is_none())
-                            && preparation.is_none() && initializers.is_empty() && super::activity::idle() && super::user_backend::idle()? {Ok(Reply::Done)}
-                        else{Err(anyhow::anyhow!("后台仍有活动会话"))}
-                    },
-                    Request::PrepareUpdate => {
-                        if let Some(current)=&client {current.host.prepare_update().await.map(|_|Reply::Done)} else {Ok(Reply::Done)}
-                    },
-                    Request::CancelUpdate => {
-                        if let Some(current)=&client {current.host.cancel_update();}
-                        Ok(Reply::Done)
-                    },
-                    Request::Initialize { force } => {
-                        let handle = device.handle();
-                        initializers.spawn(async move {
-                            let result = handle.ensure(force).await.map(|v| Reply::Identity(Box::new(v))).unwrap_or_else(Reply::from_error);
-                            let _ = reply.send(result);
-                        });
-                        continue;
+                        if super::activity::idle() && super::user_backend::idle()? {
+                            Ok(Reply::Done)
+                        } else {
+                            Err(anyhow::anyhow!("会话资源尚未排空"))
+                        }
                     }
-                    Request::Controllable(value) => device
-                        .handle()
-                        .set_controllable(value)
-                        .await
-                        .map(|_| Reply::Done),
+                    Request::Quiescent => {
+                        if slots.iter().all(|slot| {
+                            slot.client
+                                .as_ref()
+                                .is_none_or(|c| c.host.status().connection.is_none())
+                                && slot.preparation.is_none()
+                        }) && initializers.is_empty()
+                            && super::activity::idle()
+                            && super::user_backend::idle()?
+                        {
+                            Ok(Reply::Done)
+                        } else {
+                            Err(anyhow::anyhow!("后台仍有活动会话"))
+                        }
+                    }
+                    Request::PrepareUpdate => {
+                        for slot in &slots {
+                            if let Some(current) = &slot.client {
+                                current.host.prepare_update().await?;
+                            }
+                        }
+                        Ok(Reply::Done)
+                    }
+                    Request::CancelUpdate => {
+                        for slot in &slots {
+                            if let Some(current) = &slot.client {
+                                current.host.cancel_update();
+                            }
+                        }
+                        Ok(Reply::Done)
+                    }
+                    Request::Initialize { edition, force } => {
+                        match slots[edition.index()].ensure_runtime() {
+                            Ok(device) => {
+                                let handle = device.handle();
+                                initializers.spawn(async move {
+                                    let result = handle
+                                        .ensure(force)
+                                        .await
+                                        .map(|v| Reply::Identity(Box::new(v)))
+                                        .unwrap_or_else(Reply::from_error);
+                                    let _ = reply.send(result);
+                                });
+                                continue;
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Request::Controllable { edition, allowed } => {
+                        match slots[edition.index()].ensure_runtime() {
+                            Ok(device) => {
+                                let handle = device.handle();
+                                handle.set_controllable(allowed).await.map(|_| Reply::Done)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                     Request::Name {
+                        edition,
                         device: expected,
                         value,
-                    } => device
-                        .handle()
-                        .set_name(expected, value)
-                        .await
-                        .map(|_| Reply::Done),
+                    } => match slots[edition.index()].ensure_runtime() {
+                        Ok(device) => {
+                            let handle = device.handle();
+                            handle.set_name(expected, value).await.map(|_| Reply::Done)
+                        }
+                        Err(error) => Err(error),
+                    },
                     request => {
+                        let edition = match &request {
+                            Request::Snapshot { edition, .. }
+                            | Request::Assist { edition, .. }
+                            | Request::RefreshPublication { edition }
+                            | Request::RefreshWol { edition }
+                            | Request::WolSetup { edition, .. }
+                            | Request::Settings { edition, .. }
+                            | Request::Disconnect { edition, .. }
+                            | Request::Retry { edition, .. }
+                            | Request::Retire { edition, .. } => *edition,
+                            _ => Edition::Domestic,
+                        };
+                        let slot = &mut slots[edition.index()];
                         async {
-                            let current = client.as_ref().context("后台尚未恢复账号")?;
+                            let current = slot.client.as_ref().context("后台尚未恢复账号")?;
                             let account = current.generation();
                             match request {
-                                Request::Snapshot { ui, device_cursor } => {
-                                    if ui { current.host.assistance.touch_ui(); }
+                                Request::Snapshot {
+                                    ui, device_cursor, ..
+                                } => {
+                                    if ui {
+                                        current.host.assistance.touch_ui();
+                                    }
                                     Ok(Reply::Snapshot(Box::new(Snapshot {
-                                    membership_revision: current.membership().map_or(0,|m|m.rights_revision()),
-                                    membership_profile: current.membership().and_then(|m| *m.profile().borrow()),
-                                    global_membership_expiration: current.membership().and_then(|m| m.snapshot()),
-                                    device_changes: Some(device_changes.read(device_cursor.as_ref())),
-                                    assistance: current.host.assistance.snapshot(),
-                                    publication: crate::account::reporting::snapshot(),
-                                    account,
-                                    online: online.clone(),
-                                    allowed: current.host.allowed(),
-                                    encoding: current.host.encoding_settings(),
-                                    audio_device: current.host.audio_device(),
-                                    audio_defaults: current.host.audio_defaults(),
-                                    audio_quality: current.host.audio_quality(),
-                                    clipboard: current.host.clipboard_settings(),
-                                    file_transfer: current.host.file_transfer_allowed(),
-                                    port_mapping: current.host.port_mapping_allowed(),
-                                    terminal: current.host.terminal_allowed(),
-                                    terminal_local: current.host.terminal_local_allowed(),
-                                    remote_power: current.host.power_allowed(),
-                                    wol: current.host.wol_allowed(),
-                                    device_policies: current.host.device_policies(),
-                                    status: current.host.status(),
-                                    capabilities: current.host.capabilities().map(|v| (*v).clone()),
-                                })))},
-                                Request::Assist { account: expected, action } => {
+                                        membership_revision: current
+                                            .membership()
+                                            .map_or(0, |m| m.rights_revision()),
+                                        membership_profile: current
+                                            .membership()
+                                            .and_then(|m| *m.profile().borrow()),
+                                        global_membership_expiration: current
+                                            .membership()
+                                            .and_then(|m| m.snapshot()),
+                                        device_changes: Some(
+                                            slot.device_changes.read(device_cursor.as_ref()),
+                                        ),
+                                        assistance: current.host.assistance.snapshot(),
+                                        publication: crate::account::reporting::snapshot(edition),
+                                        account,
+                                        online: slot.online.clone(),
+                                        allowed: current.host.allowed(),
+                                        encoding: current.host.encoding_settings(),
+                                        audio_device: current.host.audio_device(),
+                                        audio_defaults: current.host.audio_defaults(),
+                                        audio_quality: current.host.audio_quality(),
+                                        clipboard: current.host.clipboard_settings(),
+                                        file_transfer: current.host.file_transfer_allowed(),
+                                        port_mapping: current.host.port_mapping_allowed(),
+                                        terminal: current.host.terminal_allowed(),
+                                        terminal_local: current.host.terminal_local_allowed(),
+                                        remote_power: current.host.power_allowed(),
+                                        wol: current.host.wol_allowed(),
+                                        device_policies: current.host.device_policies(),
+                                        status: current.host.status(),
+                                        capabilities: current
+                                            .host
+                                            .capabilities()
+                                            .map(|v| (*v).clone()),
+                                    })))
+                                }
+                                Request::Assist {
+                                    account: expected,
+                                    action,
+                                    ..
+                                } => {
                                     ensure!(expected == account, "账号已改变");
                                     current.host.assistance.act(action)?;
                                     Ok(Reply::Done)
-                                },
-                                Request::RefreshWol => {ensure!(!current.is_guest(), "请先登录");current.host.wol.refresh();Ok(Reply::Done)},
-                                Request::WolSetup { account: expected, action } => {
-                                    ensure!(expected == account && !current.is_guest(), "账号已改变或未登录");
+                                }
+                                Request::RefreshWol { .. } => {
+                                    ensure!(!current.is_guest(), "请先登录");
+                                    current.host.wol.refresh();
+                                    Ok(Reply::Done)
+                                }
+                                Request::WolSetup {
+                                    account: expected,
+                                    action,
+                                    ..
+                                } => {
+                                    ensure!(
+                                        expected == account && !current.is_guest(),
+                                        "账号已改变或未登录"
+                                    );
                                     current.host.wol_setup.act(action)?;
                                     Ok(Reply::Done)
-                                },
-                                Request::RefreshPublication => {ensure!(!current.is_guest(), "请先登录");crate::account::reporting::REFRESH.notify_one();Ok(Reply::Done)},
+                                }
+                                Request::RefreshPublication { .. } => {
+                                    ensure!(!current.is_guest(), "请先登录");
+                                    crate::account::reporting::notify(edition);
+                                    Ok(Reply::Done)
+                                }
                                 Request::Settings {
                                     account: expected,
                                     allowed,
@@ -730,10 +895,13 @@ async fn run_authorized_account(
                                     remote_power,
                                     wol,
                                     device_policies,
+                                    ..
                                 } => {
                                     ensure!(expected == account, "账号已改变");
                                     encoding.validate()?;
-                                    if let Some(device)=&audio_device {device.validate()?;}
+                                    if let Some(device) = &audio_device {
+                                        device.validate()?;
+                                    }
                                     current.host.set_encoding_settings(encoding)?;
                                     current.host.set_audio_device(audio_device)?;
                                     current.host.set_audio_defaults(audio_defaults)?;
@@ -754,19 +922,30 @@ async fn run_authorized_account(
                                     }
                                     Ok(Reply::Done)
                                 }
-                                Request::Disconnect { account: expected, session } => {
+                                Request::Disconnect {
+                                    account: expected,
+                                    session,
+                                    ..
+                                } => {
                                     ensure!(expected == account, "账号已改变");
-                                    ensure!(current.host.disconnect_session(&session), "该连接已结束或已更换");
+                                    ensure!(
+                                        current.host.disconnect_session(&session),
+                                        "该连接已结束或已更换"
+                                    );
                                     Ok(Reply::Done)
                                 }
-                                Request::Retry { account: expected } => {
+                                Request::Retry {
+                                    account: expected, ..
+                                } => {
                                     ensure!(expected == account, "账号已改变");
                                     current.host.retry();
                                     Ok(Reply::Done)
                                 }
-                                Request::Retire { account: expected } => {
+                                Request::Retire {
+                                    account: expected, ..
+                                } => {
                                     ensure!(expected == account, "账号已改变");
-                                    blocked = account;
+                                    slot.blocked = account;
                                     current.retire();
                                     Ok(Reply::Done)
                                 }
@@ -778,93 +957,132 @@ async fn run_authorized_account(
                 };
                 let _ = reply.send(result.unwrap_or_else(Reply::from_error));
             }
-            if paused()? || !vault::applies()? { continue; }
-            let saved = store.load()?.map(|s| s.generation()).unwrap_or_default();
-            let desired_identity = if saved.is_empty() {
-                format!("guest:{}",device.handle().identity().client_identity()?.client_id)
-            } else { saved.clone() };
-            if client
-                .as_ref()
-                .is_some_and(|c| !c.is_active() || !c.matches_saved(&saved))
-            {
-                cancel_preparation(&mut preparation).await;
-                if let Some(current) = client.take() {
-                    current.retire();
-                    if let Some(p) = presence.take() {
-                        p.close().await;
-                    }
-                    current.close().await;
-                }
-                online = PresenceState::Offline;
+            if paused()? || !vault::applies()? {
+                continue;
             }
-            if client.is_none()
-                && desired_identity != blocked
-                && std::time::Instant::now() >= next_start
-            {
-                match if saved.is_empty() { HostClient::guest(device.handle()) } else { AuthenticatedClient::from_saved_session_with_device(device.handle()).map(|c| HostClient::from(Arc::new(c))) } {
-                    Ok(c) => {
-
-                        let cancel = tokio_util::sync::CancellationToken::new();
-                        let owner = c.host.clone();
-                        let cancelled = cancel.clone();
-                        if !c.is_guest() { preparation = Some((
-                            cancel,
-                            tokio::spawn(async move { owner.prepare_startup(cancelled).await }),
-                        ));
-                        }
-                        device_changes.reset();
-                        presence = Some(ActivePresence::start(c.clone()));
-                        client = Some(c);
-                    }
+            let enabled_settings = EditionSettings::load().ok().flatten();
+            for slot in &mut slots {
+                let edition = slot.edition;
+                let store = match KeyringSessionStore::for_edition(edition) {
+                    Ok(store) => store,
                     Err(error) => {
-                        tracing::warn!(%error, "unattended account restoration failed");
-                        next_start = std::time::Instant::now() + Duration::from_secs(3);
+                        tracing::warn!(?edition, %error, "resident session store unavailable");
+                        continue;
                     }
+                };
+                let saved_session = store.load()?.map(|s| s.generation_for(edition));
+                let should_host = enabled_settings
+                    .map(|s| s.is_enabled(edition))
+                    .unwrap_or(saved_session.is_some());
+                if !should_host {
+                    slot.blocked.clear();
+                    slot.stop_session(true).await;
+                    continue;
                 }
-            }
-            if let Some(p) = &presence {
-                while let Ok(event) = p.events.try_recv() {
-                    match event {
-                        PresenceEvent::State(state) => {
-                            if matches!(state, PresenceState::Online)
-                                && !matches!(online, PresenceState::Online) {
-                                device_changes.reset();
+                slot.ensure_runtime()?;
+                let device_handle = slot.device.as_ref().expect("device initialized").handle();
+                let saved = saved_session.unwrap_or_default();
+                let desired_identity = if saved.is_empty() {
+                    format!(
+                        "guest:{}:{}",
+                        edition.code(),
+                        device_handle.identity().client_identity()?.client_id
+                    )
+                } else {
+                    saved.clone()
+                };
+                if slot
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| !c.is_active() || !c.matches_saved(&saved))
+                {
+                    slot.stop_session(true).await;
+                }
+                if slot.client.is_none()
+                    && desired_identity != slot.blocked
+                    && std::time::Instant::now() >= slot.next_start
+                {
+                    let created = if saved.is_empty() {
+                        HostClient::guest(device_handle.clone())
+                    } else {
+                        AuthenticatedClient::from_saved_session_with_device(device_handle.clone())
+                            .map(|c| HostClient::from(Arc::new(c)))
+                    };
+                    match created {
+                        Ok(c) => {
+                            let cancel = tokio_util::sync::CancellationToken::new();
+                            let owner = c.host.clone();
+                            let cancelled = cancel.clone();
+                            if !c.is_guest() {
+                                slot.preparation = Some((
+                                    cancel,
+                                    tokio::spawn(async move {
+                                        owner.prepare_startup(cancelled).await
+                                    }),
+                                ));
                             }
-                            online = state;
-                        },
-                        PresenceEvent::DeviceChanged(change) => device_changes.push(change),
-                        PresenceEvent::Warning(error) => {
-                            tracing::warn!(%error, "unattended presence")
+                            slot.device_changes.reset();
+                            slot.presence = Some(ActivePresence::start(c.clone()));
+                            slot.client = Some(c);
                         }
-                        _ => (),
+                        Err(error) => {
+                            tracing::warn!(?edition, %error, "unattended account restoration failed");
+                            slot.next_start = std::time::Instant::now() + Duration::from_secs(3);
+                        }
                     }
                 }
-            }
-            if presence.as_ref().is_some_and(|p| p.task.is_finished()) {
-                let result = presence
-                    .take()
-                    .unwrap()
-                    .task
-                    .await
-                    .unwrap_or_else(|e| Err(e.into()));
-                online = PresenceState::Offline;
-                cancel_preparation(&mut preparation).await;
-                if let Some(c) = client.take() {
-                    if result
-                        .as_ref()
-                        .err()
-                        .and_then(|e| e.downcast_ref::<crate::transport::signal::SignalFailure>())
-                        .is_some_and(|e| {
-                            matches!(e, crate::transport::signal::SignalFailure::Kicked)
-                        })
-                    {
-                        blocked = c.generation();
+                if let Some(p) = &slot.presence {
+                    while let Ok(event) = p.events.try_recv() {
+                        match event {
+                            PresenceEvent::State(state) => {
+                                if matches!(state, PresenceState::Online)
+                                    && !matches!(slot.online, PresenceState::Online)
+                                {
+                                    slot.device_changes.reset();
+                                }
+                                slot.online = state;
+                            }
+                            PresenceEvent::DeviceChanged(change) => slot.device_changes.push(change),
+                            PresenceEvent::Warning(error) => {
+                                tracing::warn!(?edition, %error, "unattended presence")
+                            }
+                            _ => (),
+                        }
                     }
-                    c.host.retire();
-                    c.close().await;
                 }
-                next_start =
-                    std::time::Instant::now() + device.handle().startup_retry_delay().await?;
+                if slot
+                    .presence
+                    .as_ref()
+                    .is_some_and(|p| p.task.is_finished())
+                {
+                    let result = slot
+                        .presence
+                        .take()
+                        .unwrap()
+                        .task
+                        .await
+                        .unwrap_or_else(|e| Err(e.into()));
+                    slot.online = PresenceState::Offline;
+                    cancel_preparation(&mut slot.preparation).await;
+                    if let Some(c) = slot.client.take() {
+                        if result
+                            .as_ref()
+                            .err()
+                            .and_then(|e| {
+                                e.downcast_ref::<crate::transport::signal::SignalFailure>()
+                            })
+                            .is_some_and(|e| {
+                                matches!(e, crate::transport::signal::SignalFailure::Kicked)
+                            })
+                        {
+                            slot.blocked = c.generation();
+                        }
+                        c.host.retire();
+                        c.close().await;
+                    }
+                    slot.next_start = std::time::Instant::now()
+                        + device_handle.startup_retry_delay().await?;
+                }
             }
         }
         Ok(())
@@ -872,15 +1090,9 @@ async fn run_authorized_account(
     .await;
     initializers.abort_all();
     while initializers.join_next().await.is_some() {}
-    cancel_preparation(&mut preparation).await;
-    if let Some(c) = client {
-        c.host.retire();
-        if let Some(p) = presence {
-            p.close().await;
-        }
-        c.close().await;
+    for slot in slots {
+        slot.shutdown().await;
     }
-    device.close().await;
     result
 }
 

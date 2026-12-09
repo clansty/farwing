@@ -57,9 +57,17 @@ impl std::fmt::Display for Required {
 
 impl std::error::Error for Required {}
 
-pub(crate) fn confirmation(ctx: &egui::Context, device: &DeviceInfo) -> Option<bool> {
+pub(crate) fn confirmation(
+    ctx: &egui::Context,
+    edition: crate::account::edition::Edition,
+    device: &DeviceInfo,
+) -> Option<bool> {
     let mut choice = None;
-    let response = egui::Modal::new(egui::Id::new(("takeover-device", &device.device_id)))
+    let response = egui::Modal::new(egui::Id::new((
+        "takeover-device",
+        edition.code(),
+        &device.device_id,
+    )))
         .frame(crate::ui::controls::dialog_frame())
         .show(ctx, |ui| {
             ui.set_width(crate::ui::theme::TAKEOVER_DIALOG_WIDTH);

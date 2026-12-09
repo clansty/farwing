@@ -1,6 +1,10 @@
 //! Requests between the desktop client and the resident host owner that an
 //! installed service runs. Plain data: the transport is platform-specific.
-use crate::{account::auth::NativeIdentity, features::host, session::presence::PresenceState};
+use crate::{
+    account::{auth::NativeIdentity, edition::Edition},
+    features::host,
+    session::presence::PresenceState,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -16,29 +20,51 @@ pub(crate) enum Request {
     PrepareUpdate,
     CancelUpdate,
     Snapshot {
+        #[serde(default)]
+        edition: Edition,
         ui: bool,
         #[serde(default)]
         device_cursor: Option<crate::account::device_change::relay::Cursor>,
     },
     Assist {
+        #[serde(default)]
+        edition: Edition,
         account: String,
         action: host::assist::Action,
     },
-    RefreshPublication,
-    RefreshWol,
+    RefreshPublication {
+        #[serde(default)]
+        edition: Edition,
+    },
+    RefreshWol {
+        #[serde(default)]
+        edition: Edition,
+    },
     WolSetup {
+        #[serde(default)]
+        edition: Edition,
         account: String,
         action: host::wol::setup::Action,
     },
     Initialize {
+        #[serde(default)]
+        edition: Edition,
         force: bool,
     },
-    Controllable(bool),
+    Controllable {
+        #[serde(default)]
+        edition: Edition,
+        allowed: bool,
+    },
     Name {
+        #[serde(default)]
+        edition: Edition,
         device: String,
         value: String,
     },
     Settings {
+        #[serde(default)]
+        edition: Edition,
         account: String,
         allowed: bool,
         encoding: host::EncodingSettings,
@@ -58,13 +84,19 @@ pub(crate) enum Request {
         device_policies: host::policy::DevicePolicies,
     },
     Disconnect {
+        #[serde(default)]
+        edition: Edition,
         account: String,
         session: String,
     },
     Retry {
+        #[serde(default)]
+        edition: Edition,
         account: String,
     },
     Retire {
+        #[serde(default)]
+        edition: Edition,
         account: String,
     },
 }

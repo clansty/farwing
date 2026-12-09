@@ -323,9 +323,10 @@ async fn run_remote(
 ) -> Result<()> {
     use crate::account::auth::{KeyringSessionStore, SessionStore};
     use crate::platform::host_service::resident::{self, Reply, Request};
+    let edition = client.edition();
     // Reuse the credential handle, not its contents: each poll must still see
     // logout/account changes and portable/resident storage transitions.
-    let sessions = KeyringSessionStore::new()?;
+    let sessions = KeyringSessionStore::for_edition(edition)?;
     let mut device_cursor = None;
     let mut membership_revision = None;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -335,7 +336,7 @@ async fn run_remote(
         if crate::platform::host_service::maintaining() {
             continue;
         }
-        let saved = sessions.load()?.map(|s| s.generation());
+        let saved = sessions.load()?.map(|s| s.generation_for(edition));
         if !client.matches_saved(saved.as_deref().unwrap_or_default()) {
             client.retire();
             break;
@@ -343,9 +344,11 @@ async fn run_remote(
         if let Some(action) = client.host.take_remote_action() {
             let action = match action {
                 crate::features::host::RemoteAction::Retry => Request::Retry {
+                    edition,
                     account: client.generation(),
                 },
                 crate::features::host::RemoteAction::Disconnect(session) => Request::Disconnect {
+                    edition,
                     account: client.generation(),
                     session,
                 },
@@ -355,6 +358,7 @@ async fn run_remote(
             }
         }
         match resident::request(Request::Snapshot {
+            edition,
             ui: client.host.assistance.ui_present(),
             device_cursor: device_cursor.clone(),
         })
@@ -377,7 +381,7 @@ async fn run_remote(
                 {
                     membership.observe(event);
                 }
-                crate::account::reporting::replace(snapshot.publication.clone());
+                crate::account::reporting::replace(edition, snapshot.publication.clone());
                 let _ = events.send(PresenceEvent::State(snapshot.online.clone()));
                 if let Some(batch) = snapshot.device_changes.take() {
                     if batch.resync {

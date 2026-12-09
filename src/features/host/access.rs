@@ -189,9 +189,15 @@ pub(crate) struct Handle {
     store: Option<settings::Store>,
     saving: Arc<tokio::sync::Mutex<()>>,
     media: Arc<super::desktop::Cache>,
+    edition: crate::account::edition::Edition,
     scope: String,
     account: String,
     guest: bool,
+}
+
+fn shared_media_cache() -> Arc<super::desktop::Cache> {
+    static MEDIA: std::sync::OnceLock<Arc<super::desktop::Cache>> = std::sync::OnceLock::new();
+    Arc::clone(MEDIA.get_or_init(Default::default))
 }
 
 impl Default for Handle {
@@ -241,7 +247,8 @@ impl Default for Handle {
             })),
             store: None,
             saving: Arc::new(tokio::sync::Mutex::new(())),
-            media: Arc::default(),
+            media: shared_media_cache(),
+            edition: crate::account::edition::Edition::Domestic,
             scope: String::new(),
             account: String::new(),
             guest: false,
@@ -475,21 +482,42 @@ impl Handle {
     pub(crate) async fn invalidate_media(&self) {
         self.media.invalidate().await;
     }
-    pub(crate) fn load(account: &str, device: &str) -> Self {
-        Self::load_store(account, device, settings::Store::new(account, device))
+    pub(crate) fn load(
+        edition: crate::account::edition::Edition,
+        account: &str,
+        device: &str,
+    ) -> Self {
+        Self::load_store(edition, account, device, settings::Store::new(account, device))
     }
-    pub(crate) fn load_guest(device: &str) -> Self {
-        let mut handle = Self::load_store("guest", device, settings::Store::guest(device));
+    pub(crate) fn load_guest(edition: crate::account::edition::Edition, device: &str) -> Self {
+        let mut handle = Self::load_store(
+            edition,
+            "guest",
+            device,
+            settings::Store::guest(edition, device),
+        );
         handle.guest = true;
         handle
+    }
+    pub(crate) fn edition(&self) -> crate::account::edition::Edition {
+        self.edition
     }
     pub(crate) fn is_guest(&self) -> bool {
         self.guest
     }
-    fn load_store(account: &str, device: &str, store: anyhow::Result<settings::Store>) -> Self {
+    fn load_store(
+        edition: crate::account::edition::Edition,
+        account: &str,
+        device: &str,
+        store: anyhow::Result<settings::Store>,
+    ) -> Self {
         use sha2::{Digest, Sha256};
         let mut handle = Self::default();
-        handle.scope = format!("{:x}", Sha256::digest(format!("{account}\0{device}")));
+        handle.edition = edition;
+        handle.scope = format!(
+            "{:x}",
+            Sha256::digest(format!("{}\0{account}\0{device}", edition.code()))
+        );
         let result = store.and_then(|store| {
             handle.store = Some(store.clone());
             store.load()
@@ -590,6 +618,7 @@ impl Handle {
         use crate::platform::host_service::resident;
         if resident::managed() {
             resident::call(resident::Request::WolSetup {
+                edition: self.edition,
                 account: self.account.clone(),
                 action,
             })
@@ -1074,6 +1103,7 @@ impl Handle {
             let result = if crate::platform::host_service::resident::managed() {
                 crate::platform::host_service::resident::request(
                     crate::platform::host_service::resident::Request::Settings {
+                        edition: self.edition,
                         account: self.account.clone(),
                         allowed,
                         encoding,
@@ -1250,6 +1280,7 @@ impl Handle {
             stop: None,
             assistance: None,
             power_epoch: None,
+            arbiter: None,
         }
     }
     pub(crate) fn last_controlled_interval(&self) -> i64 {
@@ -1277,6 +1308,7 @@ pub(crate) struct Lease {
     stop: Option<tokio_util::sync::CancellationToken>,
     assistance: Option<tokio_util::sync::CancellationToken>,
     power_epoch: Option<u64>,
+    arbiter: Option<Arc<super::arbiter::Guard>>,
 }
 
 /// Unique connection owner. Callback clones only hold the checked lease.
@@ -1381,6 +1413,11 @@ impl Lease {
     pub(crate) fn audio_device_changes(&self) -> watch::Receiver<Option<super::audio::Device>> {
         lock(&self.handle.ownership).audio_device.subscribe()
     }
+    pub(crate) fn with_arbiter(mut self, guard: Arc<super::arbiter::Guard>) -> Self {
+        self.arbiter = Some(guard);
+        self
+    }
+
     pub(crate) fn with_cancellation(&self, stop: tokio_util::sync::CancellationToken) -> Self {
         let mut lease = self.clone();
         lease.stop = Some(stop);
@@ -1503,6 +1540,7 @@ impl Lease {
             stop: None,
             assistance: self.assistance.clone(),
             power_epoch: Some(power.epoch()),
+            arbiter: self.arbiter.clone(),
         }))
     }
     pub(crate) fn terminal_lease(&self) -> anyhow::Result<SessionLease> {
@@ -1538,6 +1576,7 @@ impl Lease {
             stop: None,
             assistance: self.assistance.clone(),
             power_epoch: Some(power.epoch()),
+            arbiter: self.arbiter.clone(),
         }))
     }
     pub(crate) fn finish(&self) {

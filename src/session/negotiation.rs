@@ -8,7 +8,6 @@ use anyhow::{Result, bail};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::account::api::PROTOCOL_VERSION;
 use crate::media::ConnectionMediaProfile;
 use crate::protocol::capability::{CodecCapability, DeviceCapability};
 
@@ -41,6 +40,7 @@ pub(crate) enum ControlPurpose {
 
 pub(crate) fn build_control_frames(
     controller_device_id: &str,
+    client_version: &str,
     ack_id: u64,
     decoder_support: &DeviceCapability,
     profile: ConnectionMediaProfile,
@@ -51,6 +51,7 @@ pub(crate) fn build_control_frames(
 ) -> Result<ControlFrames> {
     build_control_frames_with_id(
         controller_device_id,
+        client_version,
         ack_id,
         &Uuid::new_v4().to_string(),
         decoder_support,
@@ -64,6 +65,7 @@ pub(crate) fn build_control_frames(
 
 fn build_control_frames_with_id(
     controller_device_id: &str,
+    client_version: &str,
     ack_id: u64,
     app_control_id: &str,
     decoder_support: &DeviceCapability,
@@ -110,6 +112,7 @@ fn build_control_frames_with_id(
         header: format!("451-{ack_id}{}", serde_json::to_string(&event)?),
         attachment: encode_connect_options(
             controller_device_id,
+            client_version,
             selected_capabilities,
             profile,
             connect_type,
@@ -123,6 +126,7 @@ fn build_control_frames_with_id(
 
 fn encode_connect_options(
     controller_device_id: &str,
+    client_version: &str,
     selected_capabilities: &[CodecCapability],
     profile: ConnectionMediaProfile,
     connect_type: ControlConnectType,
@@ -252,7 +256,7 @@ fn encode_connect_options(
     // during display initialization, before the later ECHO replacement.
     let feature_flag = crate::features::stream_control::encode_read_only_feature_flags();
     push_bytes_field(&mut options, 11, &feature_flag);
-    push_bytes_field(&mut options, 12, PROTOCOL_VERSION.as_bytes());
+    push_bytes_field(&mut options, 12, client_version.as_bytes());
     if let Some(snapshot) = entitlements {
         let (data, time) = snapshot.wire()?;
         push_bytes_field(&mut options, 13, data.as_bytes());

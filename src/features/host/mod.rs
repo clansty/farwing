@@ -2,6 +2,7 @@
 mod access;
 mod allocation;
 pub(crate) mod annotation;
+pub(crate) mod arbiter;
 pub(crate) mod assist;
 pub(crate) mod audio;
 mod burst;
@@ -57,8 +58,12 @@ pub(crate) fn login_screen_settings(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
 pub(crate) fn restore_portable_settings(account: &str, device: &str) -> anyhow::Result<()> {
     settings::Store::new(account, device)?.restore_portable()
 }
-pub(crate) fn transfer_guest_settings(device: &str, enroll: bool) -> anyhow::Result<()> {
-    let store = settings::Store::guest(device)?;
+pub(crate) fn transfer_guest_settings(
+    edition: crate::account::edition::Edition,
+    device: &str,
+    enroll: bool,
+) -> anyhow::Result<()> {
+    let store = settings::Store::guest(edition, device)?;
     if enroll {
         store.enroll()
     } else {

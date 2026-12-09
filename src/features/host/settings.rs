@@ -77,10 +77,14 @@ pub(super) fn login_screen(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl Store {
-    pub fn guest(installation: &str) -> Result<Self> {
+    pub fn guest(edition: crate::account::edition::Edition, installation: &str) -> Result<Self> {
         uuid::Uuid::parse_str(installation).map_err(|_| anyhow::anyhow!("本机安装身份无效"))?;
+        let service = match edition {
+            crate::account::edition::Edition::Domestic => "com.openuuyc.host.guest",
+            crate::account::edition::Edition::International => "com.openuuyc.host.intl.guest",
+        };
         Ok(Self(Arc::new(
-            Entry::new("com.openuuyc.host.guest", installation)
+            Entry::new(service, installation)
                 .map_err(|_| anyhow::anyhow!("游客协助设置存储不可用"))?,
         )))
     }
