@@ -4,6 +4,7 @@ use crate::account::assist::{SavedDevice, normalize_connect_id, validate_connect
 use sha2::{Digest, Sha256};
 
 pub(crate) struct AssistCodeStore {
+    edition: Edition,
     service: String,
 }
 
@@ -14,16 +15,25 @@ pub(crate) struct SavedCode {
 }
 
 impl AssistCodeStore {
-    pub(crate) fn new(user_id: &str) -> Result<Self> {
+    pub(crate) fn for_edition(edition: Edition, user_id: &str) -> Result<Self> {
         if user_id.is_empty() {
             bail!("无法确定验证码所属账号");
         }
+        let scoped = edition.scoped_account_key(user_id);
         Ok(Self {
+            edition,
             service: format!(
                 "com.openuuyc.assist.{:x}",
-                Sha256::digest(user_id.as_bytes())
+                Sha256::digest(scoped.as_bytes())
             ),
         })
+    }
+
+    fn lock_name(&self) -> &'static str {
+        match self.edition {
+            Edition::Domestic => "assist-codes.lock",
+            Edition::International => "intl-assist-codes.lock",
+        }
     }
 
     fn entry(&self, id: &str) -> Result<Entry> {
@@ -62,7 +72,7 @@ impl AssistCodeStore {
     pub(crate) fn save(&self, id: &str, publisher_id: &str, code: String) -> Result<()> {
         crate::account::api::validate_device_id(publisher_id)?;
         validate_connect_code(&code)?;
-        let _lock = credential_store_lock("assist-codes.lock")?;
+        let _lock = credential_store_lock(self.lock_name())?;
         let entry = self.entry(id)?;
         if code.is_empty() {
             return Self::delete(&entry);
@@ -78,7 +88,7 @@ impl AssistCodeStore {
 
     pub(crate) fn remove_device(&self, device: &SavedDevice) -> Result<()> {
         device.validate()?;
-        let _lock = credential_store_lock("assist-codes.lock")?;
+        let _lock = credential_store_lock(self.lock_name())?;
         let entry = self.entry(&device.connect_id)?;
         if Self::read(&entry)?.is_some_and(|v| v.publisher_id == device.publisher_device_id) {
             Self::delete(&entry)?;
@@ -87,7 +97,7 @@ impl AssistCodeStore {
     }
 
     pub(crate) fn reject_code(&self, id: &str, rejected: &str) -> Result<()> {
-        let _lock = credential_store_lock("assist-codes.lock")?;
+        let _lock = credential_store_lock(self.lock_name())?;
         let entry = self.entry(id)?;
         if Self::read(&entry)?.is_some_and(|v| v.code == rejected) {
             Self::delete(&entry)?;

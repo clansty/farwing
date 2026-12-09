@@ -1,7 +1,8 @@
 //! Registered-device publication owned by the active account, never a viewer.
 use super::*;
+use crate::account::auth::{KeyringIdentityStore, KeyringSessionStore};
 use crate::{
-    account::{auth::SecretEntry, reporting},
+    account::{auth::SecretEntry, edition::Edition, reporting},
     platform::{device_profile, host_service::resident},
 };
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,7 @@ impl AuthenticatedClient {
         }
         let key = digest(
             serde_json::to_string(&[
+                self.edition.code(),
                 self.session.user_id(),
                 &identity.client_id,
                 &identity.system_id,
@@ -62,6 +64,7 @@ impl AuthenticatedClient {
             task.abort();
         }
         sync.identity = Some(key.clone());
+        let edition = self.edition;
         let device = self.device.clone();
         let session = self.session.clone();
         let ended = self.ended.clone();
@@ -73,7 +76,7 @@ impl AuthenticatedClient {
                 let mut explicit = false;
                 let mut readback_needed = true;
                 loop {
-                    verify_owner(&device, &identity, &session).await?;
+                    verify_owner(edition, &device, &identity, &session).await?;
                     // Native collection has no network traffic. Only changed
                     // facts or an explicit refresh submit another init request.
                     let hardware =
@@ -81,36 +84,37 @@ impl AuthenticatedClient {
                     match hardware {
                         Ok(hardware)
                             if explicit
-                                || reporting::snapshot().hardware.as_ref() != Some(&hardware) =>
+                                || reporting::snapshot(edition).hardware.as_ref()
+                                    != Some(&hardware) =>
                         {
                             readback_needed = true;
                             if let Err(error) = device.ensure(true).await {
-                                reporting::update(|s| {
+                                reporting::update(edition, |s| {
                                     s.registration = format!("上报失败：{error:#}")
                                 });
                             }
                         }
-                        Err(error) => reporting::update(|s| {
+                        Err(error) => reporting::update(edition, |s| {
                             s.registration = format!("信息读取失败：{error:#}")
                         }),
                         _ => {}
                     }
                     if readback_needed {
                         readback_needed = false;
-                        verify_owner(&device, &identity, &session).await?;
+                        verify_owner(edition, &device, &identity, &session).await?;
                         match api
                             .device_detail(&identity.device_id)
                             .await
                             .and_then(|v| v.into_data())
                         {
-                            Ok(detail) => reporting::update(|s| {
+                            Ok(detail) => reporting::update(edition, |s| {
                                 s.server_details = detail.details;
                                 s.readback = "已读取服务端资料".into();
                                 s.readback_at = Some(chrono::Utc::now().timestamp());
                             }),
-                            Err(error) => {
-                                reporting::update(|s| s.readback = format!("回读失败：{error:#}"))
-                            }
+                            Err(error) => reporting::update(edition, |s| {
+                                s.readback = format!("回读失败：{error:#}")
+                            }),
                         }
                     }
                     let source =
@@ -134,7 +138,7 @@ impl AuthenticatedClient {
                             );
                             let capture = source.clone();
                             let result = async {
-                                reporting::update(|s| {
+                                reporting::update(edition, |s| {
                                     s.wallpaper_file = source.path.display().to_string()
                                 });
                                 let image = tokio::task::spawn_blocking(move || {
@@ -146,7 +150,7 @@ impl AuthenticatedClient {
                                     return Ok(());
                                 }
                                 attempted_digest = hash.clone();
-                                reporting::update(|s| {
+                                reporting::update(edition, |s| {
                                     s.wallpaper_digest = hash;
                                     s.wallpaper = "正在核对壁纸上报".into();
                                 });
@@ -156,6 +160,7 @@ impl AuthenticatedClient {
                                     "当前注册设备与上报目标不一致"
                                 );
                                 synchronize(
+                                    edition,
                                     api.clone(),
                                     device.clone(),
                                     identity.clone(),
@@ -170,7 +175,7 @@ impl AuthenticatedClient {
                             .await;
                             source_seen = Some((source, card.logo));
                             if let Err(error) = result {
-                                reporting::update(|s| {
+                                reporting::update(edition, |s| {
                                     s.wallpaper = format!("上报未确认：{error:#}")
                                 });
                                 tracing::warn!(%error,"device wallpaper publication not confirmed");
@@ -183,12 +188,14 @@ impl AuthenticatedClient {
                                 tracing::warn!(%error, "device wallpaper source unavailable");
                                 source_error = Some(error.clone());
                             }
-                            reporting::update(|s| s.wallpaper = format!("不可用：{error}"));
+                            reporting::update(edition, |s| {
+                                s.wallpaper = format!("不可用：{error}")
+                            });
                         }
                         _ => {}
                     }
                     explicit = tokio::select! {
-                        _=reporting::REFRESH.notified()=>true,
+                        _=reporting::REFRESH[edition.index()].notified()=>true,
                         _=tokio::time::sleep(std::time::Duration::from_secs(30))=>false,
                     };
                 }
@@ -198,12 +205,13 @@ impl AuthenticatedClient {
             tokio::select! {
                 biased;
                 _=ended.cancelled()=>{},
-                result=job=>if let Err(error)=result {reporting::update(|s|s.wallpaper=format!("上报任务已停止：{error:#}"));},
+                result=job=>if let Err(error)=result {reporting::update(edition, |s|s.wallpaper=format!("上报任务已停止：{error:#}"));},
             }
         }));
     }
 }
 async fn verify_owner(
+    edition: Edition,
     device: &DeviceHandle,
     expected: &crate::account::api::ClientIdentity,
     session: &LoginSession,
@@ -218,11 +226,11 @@ async fn verify_owner(
     let expected = expected.clone();
     let session = session.clone();
     tokio::task::spawn_blocking(move || {
-        let saved = KeyringIdentityStore::new()?
+        let saved = KeyringIdentityStore::for_edition(edition)?
             .load_existing()?
             .context("wallpaper identity no longer exists")?
             .client_identity()?;
-        let account = KeyringSessionStore::new()?
+        let account = KeyringSessionStore::for_edition(edition)?
             .load()?
             .context("wallpaper account ended")?;
         if saved.device_id != expected.device_id
@@ -240,6 +248,7 @@ async fn verify_owner(
 }
 
 async fn synchronize(
+    edition: Edition,
     api: NrdApi,
     device: DeviceHandle,
     identity: crate::account::api::ClientIdentity,
@@ -248,7 +257,7 @@ async fn synchronize(
     current_url: String,
     image: bytes::Bytes,
 ) -> Result<bool> {
-    verify_owner(&device, &identity, &session).await?;
+    verify_owner(edition, &device, &identity, &session).await?;
     let image_sha256 = digest(&image);
     let entry = Arc::new(
         SecretEntry::new("com.openuuyc.wallpaper", &key)
@@ -269,7 +278,7 @@ async fn synchronize(
             r.image_sha256 == image_sha256 && r.url_sha256 == digest(current_url.as_bytes())
         })
     {
-        reporting::update(|s| {
+        reporting::update(edition, |s| {
             s.wallpaper = "已同步".into();
             s.wallpaper_url = current_url;
             s.wallpaper_at = Some(chrono::Utc::now().timestamp());
@@ -283,10 +292,11 @@ async fn synchronize(
         .wallpaper_grant()
         .await
         .map_err(|_| anyhow::anyhow!("wallpaper upload grant request failed"))?;
-    verify_owner(&device, &identity, &session).await?;
-    reporting::update(|s| s.wallpaper = "正在上传并校验图片".into());
-    let uploaded = crate::account::api::wallpaper::upload_wallpaper(grant, image).await?;
-    verify_owner(&device, &identity, &session).await?;
+    verify_owner(edition, &device, &identity, &session).await?;
+    reporting::update(edition, |s| s.wallpaper = "正在上传并校验图片".into());
+    let uploaded =
+        crate::account::api::wallpaper::upload_wallpaper(edition, grant, image).await?;
+    verify_owner(edition, &device, &identity, &session).await?;
 
     // This records the desired uploaded image, not a claim that binding succeeded.
     // On restart it counts as success only if the server returns the same URL.
@@ -301,9 +311,9 @@ async fn synchronize(
     })
     .await
     .context("wallpaper receipt write interrupted")??;
-    verify_owner(&device, &identity, &session).await?;
+    verify_owner(edition, &device, &identity, &session).await?;
     let binding = api.bind_wallpaper(&uploaded.url).await;
-    verify_owner(&device, &identity, &session).await?;
+    verify_owner(edition, &device, &identity, &session).await?;
     let list = api
         .list_devices()
         .await
@@ -313,7 +323,7 @@ async fn synchronize(
     if list.current_device.device_id == identity.device_id
         && list.current_device.wallpaper_url == uploaded.url
     {
-        reporting::update(|s| {
+        reporting::update(edition, |s| {
             s.wallpaper = "已上传并确认".into();
             s.wallpaper_url = uploaded.url;
             s.wallpaper_at = Some(chrono::Utc::now().timestamp());

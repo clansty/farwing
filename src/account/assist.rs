@@ -173,6 +173,7 @@ pub(crate) struct FavoriteItem<'a> {
 /// 连接权限仍由设备 ID、验证码及既有预检决定。
 #[derive(Clone, PartialEq, Eq)]
 pub struct AssistLink {
+    pub edition: crate::account::edition::Edition,
     pub connect_id: String,
     /// 免密连接没有验证码，官方链接允许 `code` 缺失。
     pub code: String,
@@ -181,6 +182,7 @@ pub struct AssistLink {
 impl fmt::Debug for AssistLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AssistLink")
+            .field("edition", &self.edition)
             .field("connect_id", &self.connect_id)
             .field("code", &"REDACTED")
             .field("controlled_login", &self.controlled_login)
@@ -201,9 +203,13 @@ impl AssistLink {
             bail!("协助链接过长或包含无效字符");
         }
         let url = url::Url::parse(uri).map_err(|_| anyhow::anyhow!("协助链接格式不正确"))?;
-        if !url.scheme().eq_ignore_ascii_case("uuremote") {
-            bail!("不是 UU 远程的链接");
-        }
+        let edition = if url.scheme().eq_ignore_ascii_case("uuremote") {
+            crate::account::edition::Edition::Domestic
+        } else if url.scheme().eq_ignore_ascii_case("stardesk") {
+            crate::account::edition::Edition::International
+        } else {
+            bail!("不是 UU 远程或 StarDesk 的链接");
+        };
         if !url.username().is_empty()
             || url.password().is_some()
             || url.port().is_some()
@@ -243,6 +249,7 @@ impl AssistLink {
             }
         }
         Ok(Self {
+            edition,
             connect_id: connect_id.context("协助链接里没有设备 ID")?,
             code,
             controlled_login,
@@ -260,9 +267,20 @@ mod link_tests {
             "uuremote://external/assistance?deviceId=654677613&code=Z4TFVC3K&controlledLogin=1",
         )
         .unwrap();
+        assert_eq!(link.edition, crate::account::edition::Edition::Domestic);
         assert_eq!(link.connect_id, "654677613");
         assert_eq!(link.code, "Z4TFVC3K");
         assert!(link.controlled_login);
+
+        let intl = AssistLink::parse(
+            "stardesk://external/assistance?deviceId=654677613&code=Z4TFVC3K",
+        )
+        .unwrap();
+        assert_eq!(
+            intl.edition,
+            crate::account::edition::Edition::International
+        );
+        assert_eq!(intl.connect_id, "654677613");
     }
 
     #[test]

@@ -9,8 +9,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::account::nrd_http::RetryPolicy;
-use anyhow::{Context, Result, bail};
+use crate::account::{edition::Edition, nrd_http::RetryPolicy};
+use anyhow::{Context, Result, bail, ensure};
 use hmac::{Hmac, Mac};
 use reqwest::{
     Method as HttpMethod,
@@ -19,12 +19,6 @@ use reqwest::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 
-pub const BASE_URL: &str = crate::account::nrd_http::PRIMARY;
-pub const PROTOCOL_VERSION: &str = crate::protocol::official_version::CLIENT;
-pub const DEFAULT_CHANNEL: &str = "gwqd";
-
-const SIGNING_KEY: &[u8] = b"alWiSzXZTLu3WfFnw13uBru3";
-const PACKAGE_NAME: &str = "com.netease.uuremote";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(65);
 
@@ -98,6 +92,34 @@ pub(crate) const LOGIN_SMS_CODE: Contract = Contract {
 pub(crate) const LOGIN_BY_MOBILE: Contract = Contract {
     retry: RetryPolicy::ConnectOnly,
     path: "/api/v1/login/by_mobile",
+    ..LOGIN_BY_QR
+};
+pub(crate) const LOGIN_EMAIL_CODE: Contract = Contract {
+    retry: RetryPolicy::ConnectOnly,
+    path: "/api/v1/security/email/verification/code",
+    ..LOGIN_BY_QR
+};
+pub(crate) const LOGIN_BY_EMAIL: Contract = Contract {
+    retry: RetryPolicy::ConnectOnly,
+    path: "/api/v1/login/by_email",
+    ..LOGIN_BY_QR
+};
+pub(crate) const THIRD_PARTY_AUTH_SESSION: Contract = Contract {
+    retry: RetryPolicy::Replayable,
+    path: "/api/v1/third-party-auth/session",
+    ..LOGIN_BY_QR
+};
+pub(crate) const THIRD_PARTY_AUTH_STATUS: Contract = Contract {
+    retry: RetryPolicy::Replayable,
+    method: Method::Get,
+    path: "/api/v1/third-party-auth/status",
+    identity: IdentityScope::Device,
+    timeout: REQUEST_TIMEOUT,
+    json_content_type: false,
+};
+pub(crate) const LOGIN_BY_GOOGLE_AUTH: Contract = Contract {
+    retry: RetryPolicy::ConnectOnly,
+    path: "/api/v1/login/by_google_auth",
     ..LOGIN_BY_QR
 };
 
@@ -203,8 +225,8 @@ pub const ROOM_JOIN_BY_DEVICE: Contract = Contract {
     json_content_type: true,
 };
 
-pub fn url(contract: Contract) -> String {
-    format!("{BASE_URL}{}", contract.path)
+pub fn url(edition: Edition, contract: Contract) -> String {
+    format!("{}{}", edition.profile().endpoints[0], contract.path)
 }
 
 pub const CLIENT_ID_HEADER: &str = "X-Param-client-id";
@@ -404,6 +426,47 @@ pub struct LoginResponse {
     pub user_id: String,
     #[serde(default)]
     pub nickname: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub given_name: String,
+    #[serde(default)]
+    pub family_name: String,
+}
+
+impl LoginResponse {
+    pub fn display_nickname(&self) -> String {
+        let trimmed = self.nickname.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        let full_name = format!("{} {}", self.given_name.trim(), self.family_name.trim())
+            .trim()
+            .to_owned();
+        if !full_name.is_empty() {
+            return full_name;
+        }
+        let email = self.email.trim();
+        if !email.is_empty() {
+            return email.to_owned();
+        }
+        self.user_id.clone()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub(crate) struct ThirdPartyAuthSession {
+    pub session_id: String,
+    pub auth_url: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub(crate) struct ThirdPartyAuthStatus {
+    pub status: String,
+    #[serde(default)]
+    pub id_token: String,
+    #[serde(default)]
+    pub provider: String,
 }
 
 impl fmt::Debug for LoginResponse {
@@ -660,6 +723,8 @@ pub struct CreateRoomRequest {
 
 #[derive(Clone, Deserialize)]
 pub struct RoomSession {
+    #[serde(skip)]
+    edition: Edition,
     #[serde(default)]
     pub(crate) international_connect: bool,
     token: String,
@@ -673,8 +738,9 @@ pub struct RoomSession {
 }
 
 impl RoomSession {
-    pub(crate) fn from_assist(reply: &crate::account::assist::JoinReply) -> Self {
+    pub(crate) fn from_assist(edition: Edition, reply: &crate::account::assist::JoinReply) -> Self {
         Self {
+            edition,
             international_connect: reply.international_connect,
             token: reply.token.clone(),
             ws_connect_timeout_ms: reply.ws_connect_timeout_ms,
@@ -683,6 +749,15 @@ impl RoomSession {
             signaling_list: reply.signaling_list.clone(),
             signaling_server: String::new(),
         }
+    }
+
+    pub fn edition(&self) -> Edition {
+        self.edition
+    }
+
+    pub(crate) fn with_edition(mut self, edition: Edition) -> Self {
+        self.edition = edition;
+        self
     }
     pub fn validate(&self) -> Result<()> {
         if self.token.is_empty() {
@@ -730,6 +805,7 @@ impl fmt::Debug for RoomSession {
 
 #[derive(Clone)]
 pub struct NrdApi {
+    edition: Edition,
     http: crate::account::nrd_http::NrdHttp,
     identity: ClientIdentity,
     version_name: String,
@@ -740,17 +816,23 @@ pub struct NrdApi {
 }
 
 impl NrdApi {
-    pub fn new(identity: ClientIdentity) -> Result<Self> {
-        let http = crate::account::nrd_http::NrdHttp::new()?;
+    pub fn for_edition(edition: Edition, identity: ClientIdentity) -> Result<Self> {
+        let profile = edition.profile();
+        let http = crate::account::nrd_http::NrdHttp::for_edition(edition)?;
         Ok(Self {
+            edition,
             http,
             identity,
-            version_name: PROTOCOL_VERSION.to_owned(),
-            channel: DEFAULT_CHANNEL.to_owned(),
+            version_name: profile.client_version.to_owned(),
+            channel: profile.default_channel.to_owned(),
             user_id: None,
             guest_id: None,
             authorization: None,
         })
+    }
+
+    pub fn edition(&self) -> Edition {
+        self.edition
     }
 
     pub fn set_identity(&mut self, identity: ClientIdentity) {
@@ -790,6 +872,7 @@ impl NrdApi {
     }
 
     pub async fn generate_login_qr(&self) -> Result<ApiEnvelope<LoginQrCode>> {
+        ensure!(self.edition == Edition::Domestic, "国际版不支持国内扫码登录");
         self.send(LOGIN_QR_GENERATE, LOGIN_QR_GENERATE.path, Vec::new())
             .await
     }
@@ -845,6 +928,7 @@ impl NrdApi {
         &self,
         state: &LoginQrStatusRequest,
     ) -> Result<ApiEnvelope<LoginQrStatus>> {
+        ensure!(self.edition == Edition::Domestic, "国际版不支持国内扫码登录");
         self.post_json(LOGIN_QR_STATUS, LOGIN_QR_STATUS.path, state)
             .await
     }
@@ -853,10 +937,12 @@ impl NrdApi {
         &self,
         request: &LoginByQrRequest,
     ) -> Result<ApiEnvelope<LoginResponse>> {
+        ensure!(self.edition == Edition::Domestic, "国际版不支持国内扫码登录");
         self.post_json(LOGIN_BY_QR, LOGIN_BY_QR.path, request).await
     }
 
     pub(crate) async fn request_sms_code(&self, country_code: &str, mobile: &str) -> Result<()> {
+        ensure!(self.edition == Edition::Domestic, "国际版不支持国内短信登录");
         let response: ApiEnvelope<serde_json::Value> = self.post_json(
             LOGIN_SMS_CODE, LOGIN_SMS_CODE.path,
             &serde_json::json!({"country_code": country_code, "mobile": mobile, "type": "login"}),
@@ -878,10 +964,103 @@ impl NrdApi {
         mobile: &str,
         code: &str,
     ) -> Result<ApiEnvelope<LoginResponse>> {
+        ensure!(self.edition == Edition::Domestic, "国际版不支持国内短信登录");
         self.post_json(
             LOGIN_BY_MOBILE,
             LOGIN_BY_MOBILE.path,
             &serde_json::json!({"country_code": country_code, "mobile": mobile, "code": code}),
+        )
+        .await
+    }
+
+    pub(crate) async fn request_email_code(&self, email: &str) -> Result<()> {
+        ensure!(
+            self.edition == Edition::International,
+            "国内版不支持国际版邮箱验证码登录"
+        );
+        let response: ApiEnvelope<serde_json::Value> = self
+            .post_json(
+                LOGIN_EMAIL_CODE,
+                LOGIN_EMAIL_CODE.path,
+                &serde_json::json!({"address": email, "type": "login"}),
+            )
+            .await?;
+        if response.code != 0 {
+            return Err(ApiFailure {
+                code: response.code,
+                message: response.msg,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn login_by_email(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<ApiEnvelope<LoginResponse>> {
+        ensure!(
+            self.edition == Edition::International,
+            "国内版不支持国际版邮箱验证码登录"
+        );
+        self.post_json(
+            LOGIN_BY_EMAIL,
+            LOGIN_BY_EMAIL.path,
+            &serde_json::json!({"address": email, "code": code}),
+        )
+        .await
+    }
+
+    pub(crate) async fn create_third_party_auth_session(
+        &self,
+        provider: &str,
+    ) -> Result<ApiEnvelope<ThirdPartyAuthSession>> {
+        ensure!(
+            self.edition == Edition::International,
+            "国内版不支持第三方 OAuth 登录"
+        );
+        self.post_json(
+            THIRD_PARTY_AUTH_SESSION,
+            THIRD_PARTY_AUTH_SESSION.path,
+            &serde_json::json!({"provider": provider}),
+        )
+        .await
+    }
+
+    pub(crate) async fn get_third_party_auth_status(
+        &self,
+        session_id: &str,
+    ) -> Result<ApiEnvelope<ThirdPartyAuthStatus>> {
+        ensure!(
+            self.edition == Edition::International,
+            "国内版不支持第三方 OAuth 登录"
+        );
+        let valid_id = !session_id.is_empty()
+            && session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        ensure!(valid_id, "第三方登录会话 ID 格式无效");
+        self.send(
+            THIRD_PARTY_AUTH_STATUS,
+            &format!("{}/{}", THIRD_PARTY_AUTH_STATUS.path, session_id),
+            Vec::new(),
+        )
+        .await
+    }
+
+    pub(crate) async fn login_by_google_auth(
+        &self,
+        id_token: &str,
+    ) -> Result<ApiEnvelope<LoginResponse>> {
+        ensure!(
+            self.edition == Edition::International,
+            "国内版不支持 Google 登录"
+        );
+        self.post_json(
+            LOGIN_BY_GOOGLE_AUTH,
+            LOGIN_BY_GOOGLE_AUTH.path,
+            &serde_json::json!({"id_token": id_token}),
         )
         .await
     }
@@ -976,14 +1155,17 @@ impl NrdApi {
         if last_controlled_interval < -1 {
             bail!("last_controlled_interval must be -1 (never controlled) or elapsed seconds");
         }
-        self.post_json(
-            ROOM_CREATE,
-            ROOM_CREATE.path,
-            &CreateRoomRequest {
-                last_controlled_interval,
-            },
-        )
-        .await
+        let mut response: ApiEnvelope<RoomSession> = self
+            .post_json(
+                ROOM_CREATE,
+                ROOM_CREATE.path,
+                &CreateRoomRequest {
+                    last_controlled_interval,
+                },
+            )
+            .await?;
+        response.data = response.data.map(|r| r.with_edition(self.edition));
+        Ok(response)
     }
 
     pub async fn join_by_device(
@@ -999,22 +1181,25 @@ impl NrdApi {
             bail!("device_id must be a lowercase alphanumeric identifier");
         }
         let path = format!("{}/{device_id}", ROOM_JOIN_BY_DEVICE.path);
-        self.send(
-            Contract {
-                // Forcing a join can displace an existing viewer. Preserve
-                // its stronger no-replay boundary even though normal joins
-                // use the official common recovery path.
-                retry: if force_join {
-                    RetryPolicy::ConnectOnly
-                } else {
-                    ROOM_JOIN_BY_DEVICE.retry
+        let mut response: ApiEnvelope<RoomSession> = self
+            .send(
+                Contract {
+                    // Forcing a join can displace an existing viewer. Preserve
+                    // its stronger no-replay boundary even though normal joins
+                    // use the official common recovery path.
+                    retry: if force_join {
+                        RetryPolicy::ConnectOnly
+                    } else {
+                        ROOM_JOIN_BY_DEVICE.retry
+                    },
+                    ..ROOM_JOIN_BY_DEVICE
                 },
-                ..ROOM_JOIN_BY_DEVICE
-            },
-            &path,
-            serde_json::to_vec(&JoinByDeviceRequest { force_join })?,
-        )
-        .await
+                &path,
+                serde_json::to_vec(&JoinByDeviceRequest { force_join })?,
+            )
+            .await?;
+        response.data = response.data.map(|r| r.with_edition(self.edition));
+        Ok(response)
     }
 
     async fn post_json<B, T>(
@@ -1078,14 +1263,19 @@ impl NrdApi {
         if code != 0 && !waiting_for_confirmation {
             if contract == LOGIN_SMS_CODE
                 || contract == LOGIN_BY_MOBILE
+                || contract == LOGIN_EMAIL_CODE
+                || contract == LOGIN_BY_EMAIL
+                || contract == THIRD_PARTY_AUTH_SESSION
+                || contract == THIRD_PARTY_AUTH_STATUS
+                || contract == LOGIN_BY_GOOGLE_AUTH
                 || assist::is_sensitive(contract)
                 || host_assist::is_sensitive(contract)
                 || guest::is_sensitive(contract)
                 || contract == wallpaper::TOKEN
                 || contract == wallpaper::BIND
             {
-                // A service error may echo the phone or OTP. Never log its text.
-                tracing::debug!(path, %status, code, "NRD phone login request failed");
+                // A service error may echo the phone/email/OTP/token. Never log its text.
+                tracing::debug!(path, %status, code, "NRD auth request failed");
             } else {
                 tracing::debug!(path, %status, code, message = %envelope.msg, "NRD business request failed");
             }
@@ -1135,7 +1325,13 @@ impl NrdApi {
         if let Some(nonce) = nonce {
             pairs.push(("X-Param-Nonce".into(), nonce.into()));
         }
-        let signature = make_signature(method, path, &pairs, body)?;
+        let signature = make_signature(
+            self.edition.profile().signing_key,
+            method,
+            path,
+            &pairs,
+            body,
+        )?;
         let mut headers = HeaderMap::new();
         for (name, value) in pairs {
             let name = HeaderName::from_bytes(name.as_bytes())
@@ -1152,6 +1348,7 @@ impl NrdApi {
     }
 
     fn common_header_pairs(&self, timestamp: u64, scope: IdentityScope) -> Vec<(String, String)> {
+        let profile = self.edition.profile();
         let mut pairs = vec![
             ("X-Param-PLAT".into(), "1".into()),
             ("X-Param-VN".into(), self.version_name.clone()),
@@ -1161,13 +1358,13 @@ impl NrdApi {
                 self.version_name
                     .rsplit('.')
                     .next()
-                    .unwrap_or_default()
+                    .unwrap_or(profile.client_version_code)
                     .into(),
             ),
-            ("X-Param-PKGN".into(), PACKAGE_NAME.into()),
+            ("X-Param-PKGN".into(), profile.package_name.into()),
             ("X-Param-CHN".into(), self.channel.clone()),
-            ("X-Param-LANG".into(), "zh-CN".into()),
-            ("X-Param-CNT".into(), "zh-CN".into()),
+            ("X-Param-LANG".into(), profile.lang.into()),
+            ("X-Param-CNT".into(), profile.cnt.into()),
             ("X-Param-REL".into(), "prod".into()),
             ("X-Param-OPR".into(), String::new()),
             ("X-Param-TS".into(), timestamp.to_string()),
@@ -1196,7 +1393,7 @@ impl NrdApi {
 impl fmt::Debug for NrdApi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NrdApi")
-            .field("endpoints", &"NRD HTTPS primary/backup")
+            .field("edition", &self.edition)
             .field("identity", &self.identity)
             .field("version_name", &self.version_name)
             .field("channel", &self.channel)
@@ -1210,6 +1407,7 @@ impl fmt::Debug for NrdApi {
 }
 
 fn make_signature(
+    signing_key: &[u8],
     method: &str,
     path: &str,
     headers: &[(String, String)],
@@ -1230,13 +1428,83 @@ fn make_signature(
         .collect::<Vec<_>>()
         .join("&");
 
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(SIGNING_KEY)
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(signing_key)
         .context("failed to initialize request signer")?;
     mac.update(method.to_ascii_uppercase().as_bytes());
     mac.update(path.as_bytes());
     mac.update(canonical.as_bytes());
     mac.update(body);
     Ok(hex_lower(&mac.finalize().into_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn international_signing_matches_stardesk_vector() {
+        let id = ClientIdentity::new(
+            "00000000-0000-4000-8000-000000000001",
+            "",
+            "00000000-0000-4000-8000-000000000002",
+        )
+        .expect("identity");
+        let api = NrdApi::for_edition(Edition::International, id).expect("intl api");
+        let pairs = api.common_header_pairs(1700000000, IdentityScope::Platform);
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == "X-Param-PKGN" && v == "com.stardesk")
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == "X-Param-CHN" && v == "nochannel")
+        );
+        assert!(pairs.iter().any(|(k, v)| k == "X-Param-VN" && v == "2.0.1.283"));
+        assert!(pairs.iter().any(|(k, v)| k == "X-Param-VC" && v == "283"));
+        assert!(pairs.iter().any(|(k, v)| k == "X-Param-LANG" && v == "en-US"));
+
+        let sig_intl = make_signature(
+            Edition::International.profile().signing_key,
+            "POST",
+            "/api/v1/device/windows/init",
+            &pairs,
+            b"{}",
+        )
+        .expect("intl signature");
+        let sig_cn = make_signature(
+            Edition::Domestic.profile().signing_key,
+            "POST",
+            "/api/v1/device/windows/init",
+            &pairs,
+            b"{}",
+        )
+        .expect("cn signature");
+        assert_eq!(sig_intl.len(), 64);
+        assert_ne!(sig_intl, sig_cn);
+    }
+
+    #[tokio::test]
+    async fn cross_edition_auth_methods_are_rejected() {
+        let id = ClientIdentity::new(
+            "00000000-0000-4000-8000-000000000001",
+            "",
+            "00000000-0000-4000-8000-000000000002",
+        )
+        .expect("identity");
+        let cn = NrdApi::for_edition(Edition::Domestic, id.clone()).expect("cn api");
+        let intl = NrdApi::for_edition(Edition::International, id).expect("intl api");
+
+        assert!(cn.request_email_code("a@b.com").await.is_err());
+        assert!(
+            cn.create_third_party_auth_session("google")
+                .await
+                .is_err()
+        );
+        assert!(intl.generate_login_qr().await.is_err());
+        assert!(intl.request_sms_code("86", "13800138000").await.is_err());
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

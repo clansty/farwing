@@ -27,7 +27,7 @@ impl AuthenticatedClient {
             .assist_response(|api| async move { api.assist_join(id, code).await })
             .await?;
         if response.code == 1131 {
-            let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
+            let store = crate::account::auth::AssistCodeStore::for_edition(self.edition, self.session.user_id())?;
             let id = id.to_owned();
             let code = code.to_owned();
             let cleared = tokio::task::spawn_blocking(move || store.reject_code(&id, &code)).await;
@@ -67,7 +67,7 @@ impl AuthenticatedClient {
             self.assist_saved(SavedKind::Recent),
             self.assist_saved(SavedKind::Favorites)
         )?;
-        let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
+        let store = crate::account::auth::AssistCodeStore::for_edition(self.edition, self.session.user_id())?;
         tokio::task::spawn_blocking(move || {
             let mut lists = SavedLists {
                 recent,
@@ -99,7 +99,7 @@ impl AuthenticatedClient {
         if !code.is_empty() {
             return Ok((code, publisher_id));
         }
-        let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
+        let store = crate::account::auth::AssistCodeStore::for_edition(self.edition, self.session.user_id())?;
         tokio::task::spawn_blocking(move || match store.load(&id, publisher_id.as_deref())? {
             Some(saved) => Ok((saved.code, Some(saved.publisher_id))),
             None => Ok((String::new(), publisher_id)),
@@ -117,7 +117,7 @@ impl AuthenticatedClient {
         if !self.is_active() {
             bail!("账号会话已结束");
         }
-        let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
+        let store = crate::account::auth::AssistCodeStore::for_edition(self.edition, self.session.user_id())?;
         let ended = self.ended();
         tokio::task::spawn_blocking(move || {
             if ended.is_cancelled() {
@@ -248,7 +248,7 @@ impl AuthenticatedClient {
             self.assist_saved(SavedKind::Favorites),
         )
         .context("记录已移除，但验证码清理尚未确认")?;
-        let store = crate::account::auth::AssistCodeStore::new(self.session.user_id())?;
+        let store = crate::account::auth::AssistCodeStore::for_edition(self.edition, self.session.user_id())?;
         tokio::task::spawn_blocking(move || {
             for device in candidates {
                 if !recent

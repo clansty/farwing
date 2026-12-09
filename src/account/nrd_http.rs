@@ -11,13 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::account::edition::Edition;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use reqwest::{Client, Method, StatusCode, header::HeaderMap};
 use tracing::Instrument;
-
-pub(crate) const PRIMARY: &str = "https://api.nrd.nie.163.com";
-const SECONDARY: &str = "https://api-dcdn.nrd.nie.163.com";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetryPolicy {
@@ -42,17 +40,19 @@ struct RouteAttempt {
 
 #[derive(Clone)]
 pub(crate) struct NrdHttp {
+    edition: Edition,
     client: Client,
     endpoints: Vec<String>,
     route: Arc<Mutex<Route>>,
 }
 
 impl NrdHttp {
-    pub(crate) fn new() -> Result<Self> {
-        // Only routing values are process-wide. The HTTP client/connection pool
-        // is owned by the API caller, not leaked through a global client.
-        static ROUTE: OnceLock<Arc<Mutex<Route>>> = OnceLock::new();
+    pub(crate) fn for_edition(edition: Edition) -> Result<Self> {
+        // 按版本拆分开故障转移路由，防止国内/国际端点列表与退避状态相互污染或越界。
+        static ROUTES: [OnceLock<Arc<Mutex<Route>>>; 2] = [OnceLock::new(), OnceLock::new()];
+        let profile = edition.profile();
         Ok(Self {
+            edition,
             client: crate::transport::http_client()
                 .https_only(true)
                 .http1_only()
@@ -65,15 +65,16 @@ impl NrdHttp {
                 .user_agent(concat!("OpenUUYC/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .context("build NRD HTTPS client")?,
-            endpoints: vec![PRIMARY.to_owned(), SECONDARY.to_owned()],
-            route: Arc::clone(ROUTE.get_or_init(Default::default)),
+            endpoints: profile.endpoints.iter().map(|s| (*s).to_owned()).collect(),
+            route: Arc::clone(ROUTES[edition.index()].get_or_init(Default::default)),
         })
     }
 
     pub(crate) fn ipv4_route(&self) -> Self {
         Self {
+            edition: self.edition,
             client: self.client.clone(),
-            endpoints: vec!["https://api-ipv4.nrd.nie.163.com".into()],
+            endpoints: vec![self.edition.profile().ipv4_endpoint.to_owned()],
             route: Arc::new(Mutex::new(Route::default())),
         }
     }

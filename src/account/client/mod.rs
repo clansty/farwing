@@ -7,7 +7,8 @@ use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
 
 use crate::account::api::{ApiEnvelope, ApiFailure, DeviceList, NrdApi, RoomSession};
-use crate::account::auth::{KeyringIdentityStore, KeyringSessionStore, LoginSession, SessionStore};
+use crate::account::auth::{KeyringSessionStore, LoginSession, SessionStore};
+use crate::account::edition::Edition;
 use crate::account::session_restore::{self, RestoreTrigger};
 use crate::session::device_session::{DeviceHandle, DeviceRuntime};
 
@@ -32,6 +33,7 @@ pub(crate) enum RestorationStage {
 }
 
 pub struct AuthenticatedClient {
+    edition: Edition,
     pub(crate) membership: crate::account::membership::Membership,
     pub(crate) host: crate::features::host::Handle,
     api: Mutex<Option<NrdApi>>,
@@ -75,8 +77,8 @@ pub struct LogoutOutcome {
 }
 
 impl AuthenticatedClient {
-    pub fn from_saved_session() -> Result<Self> {
-        let runtime = DeviceRuntime::start()?;
+    pub fn from_saved_session(edition: Edition) -> Result<Self> {
+        let runtime = DeviceRuntime::start(edition)?;
         Self::load(runtime.handle(), Some(runtime))
     }
 
@@ -85,12 +87,15 @@ impl AuthenticatedClient {
     }
 
     fn load(device: DeviceHandle, owned_device: Option<DeviceRuntime>) -> Result<Self> {
-        let session_store = KeyringSessionStore::new()?;
+        let edition = device.edition();
+        let session_store = KeyringSessionStore::for_edition(edition)?;
         let session = session_store.load()?.ok_or(NoSavedSession)?;
         let identity = device.identity().client_identity()?;
-        let mut host = crate::features::host::Handle::load(session.user_id(), &identity.device_id);
-        host.bind_account(session.generation());
-        let mut api = NrdApi::new(identity)?;
+        let scoped_account = edition.scoped_account_key(session.user_id());
+        let mut host =
+            crate::features::host::Handle::load(edition, &scoped_account, &identity.device_id);
+        host.bind_account(session.generation_for(edition));
+        let mut api = NrdApi::for_edition(edition, identity)?;
         api.set_user_id(Some(session.user_id()))?;
         api.set_bearer_token(Some(session.token()))?;
         let ended = CancellationToken::new();
@@ -103,6 +108,7 @@ impl AuthenticatedClient {
             };
         let account_name = Mutex::new(session.nickname().to_owned());
         Ok(Self {
+            edition,
             membership: Default::default(),
             host,
             api: Mutex::new(Some(api)),
@@ -124,8 +130,12 @@ impl AuthenticatedClient {
         })
     }
 
+    pub fn edition(&self) -> Edition {
+        self.edition
+    }
+
     pub(crate) fn account_generation(&self) -> String {
-        self.session.generation()
+        self.session.generation_for(self.edition)
     }
 
     pub fn device_id(&self) -> String {
@@ -147,7 +157,7 @@ impl AuthenticatedClient {
         publisher_id: &str,
     ) -> Result<crate::features::viewing_settings::ViewingSettingsStore> {
         crate::features::viewing_settings::ViewingSettingsStore::new(
-            self.session.user_id(),
+            &self.edition.scoped_account_key(self.session.user_id()),
             publisher_id,
         )
     }
@@ -155,13 +165,19 @@ impl AuthenticatedClient {
         &self,
         publisher_id: &str,
     ) -> Result<crate::features::port_mapping::store::Store> {
-        crate::features::port_mapping::store::Store::new(self.session.user_id(), publisher_id)
+        crate::features::port_mapping::store::Store::new(
+            &self.edition.scoped_account_key(self.session.user_id()),
+            publisher_id,
+        )
     }
     pub(crate) fn file_transfer_store(
         &self,
         publisher_id: &str,
     ) -> Result<crate::features::file_transfer::Store> {
-        crate::features::file_transfer::Store::new(self.session.user_id(), publisher_id)
+        crate::features::file_transfer::Store::new(
+            &self.edition.scoped_account_key(self.session.user_id()),
+            publisher_id,
+        )
     }
     pub fn ended(&self) -> CancellationToken {
         self.ended.clone()
@@ -237,7 +253,18 @@ impl AuthenticatedClient {
             Ok(info) => {
                 self.membership
                     .read_profile(&info, self.session.user_id(), observed_at);
-                if let Some(name) = info.get("nickname").and_then(serde_json::Value::as_str) {
+                let resolved = info
+                    .get("nickname")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        info.get("email")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(name) = resolved {
                     *self.account_name.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
                 }
             }
@@ -293,6 +320,7 @@ impl AuthenticatedClient {
         if crate::platform::host_service::resident::managed() {
             let _ = crate::platform::host_service::resident::request(
                 crate::platform::host_service::resident::Request::Retire {
+                    edition: self.edition,
                     account: self.account_generation(),
                 },
             )

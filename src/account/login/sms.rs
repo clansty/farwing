@@ -2,6 +2,7 @@
 use super::{LoginProgress, PreparedLogin};
 use crate::account::api::{ApiFailure, NrdApi};
 use crate::account::auth::{KeyringSessionStore, LoginSession, SessionStore};
+use crate::account::edition::Edition;
 use crate::session::device_session::DeviceHandle;
 use anyhow::{Result, bail};
 use std::{
@@ -104,7 +105,13 @@ pub(crate) struct CodeOutcome {
 }
 
 pub(crate) async fn request_code(device: DeviceHandle, phone: PhoneNumber) -> CodeOutcome {
-    let prepared = async { NrdApi::new(device.ensure(false).await?.client_identity()?) }.await;
+    let prepared = async {
+        NrdApi::for_edition(
+            Edition::Domestic,
+            device.ensure(false).await?.client_identity()?,
+        )
+    }
+    .await;
     match prepared {
         Ok(api) => CodeOutcome {
             dispatched: true,
@@ -125,7 +132,7 @@ pub(crate) async fn prepare_login(
     mut progress: impl FnMut(LoginProgress),
 ) -> Result<PreparedLogin> {
     validate_code(&code)?;
-    let store = KeyringSessionStore::new()?;
+    let store = KeyringSessionStore::for_edition(Edition::Domestic)?;
     progress(LoginProgress::RegisteringDevice);
     let permit = gate.enter().await?;
     // Server_HandleManualLogin_Sms forces initialization; ensure handles its
@@ -134,7 +141,7 @@ pub(crate) async fn prepare_login(
     // Initialization may retire the previous account on UUID reset.
     // Guard subsequent changes, not that completed initialization transition.
     let expected = store.load()?;
-    let api = NrdApi::new(identity.client_identity()?)?;
+    let api = NrdApi::for_edition(Edition::Domestic, identity.client_identity()?)?;
     progress(LoginProgress::SubmittingSms);
     let response = api
         .login_by_mobile(&phone.country, &phone.mobile, &code)
@@ -145,8 +152,10 @@ pub(crate) async fn prepare_login(
         store.clear_if_matches(previous)?;
     }
     let login = response.into_data()?;
-    let session = LoginSession::new(login.token, login.user_id, login.nickname)?;
+    let nickname = login.display_nickname();
+    let session = LoginSession::new(login.token, login.user_id, nickname)?;
     Ok(PreparedLogin::ConditionalNew {
+        edition: Edition::Domestic,
         session,
         expected,
         permit,

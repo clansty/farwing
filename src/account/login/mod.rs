@@ -1,5 +1,7 @@
 //! Interactive QR login orchestration.
 
+pub(crate) mod email;
+pub(crate) mod google;
 pub(crate) mod sms;
 
 use std::time::Duration;
@@ -10,6 +12,7 @@ use tokio::time::Instant;
 
 use crate::account::api::{LoginByQrRequest, LoginQrStatusRequest, NrdApi};
 use crate::account::auth::{KeyringSessionStore, LoginSession, SessionStore};
+use crate::account::edition::Edition;
 use crate::account::session_restore::{self, RestoreTrigger};
 use crate::session::device_session::{DeviceHandle, DeviceRuntime};
 
@@ -45,40 +48,112 @@ pub enum LoginProgress {
     CanceledRefreshing,
     Confirmed,
     SubmittingSms,
+    GoogleAuthReady(String),
+    WaitingForGoogle,
+    SubmittingEmail,
 }
 
-pub async fn interactive_login() -> Result<LoginOutcome> {
-    login_with_progress(|progress| match progress {
-        LoginProgress::ValidatingSavedSession => {
-            println!("正在验证保存的登录态……");
+pub async fn interactive_login(edition: Edition) -> Result<LoginOutcome> {
+    match edition {
+        Edition::Domestic => {
+            login_with_progress(edition, |progress| match progress {
+                LoginProgress::ValidatingSavedSession => {
+                    println!("正在验证保存的登录态……");
+                }
+                LoginProgress::RegisteringDevice => {
+                    println!("正在初始化本机设备身份……");
+                }
+                LoginProgress::DeviceRegistered => {
+                    println!("本机设备已注册，并保存到系统凭据存储。");
+                }
+                LoginProgress::QrReady(content) => {
+                    if let Ok(code) =
+                        QrCode::with_error_correction_level(content.as_bytes(), EcLevel::L)
+                    {
+                        let image = code.render::<unicode::Dense1x2>().quiet_zone(true).build();
+                        println!("请使用 UU 手机端扫描以下二维码（二维码内容不会以明文写入日志）：\n");
+                        println!("{image}");
+                    }
+                }
+                LoginProgress::WaitingForScan => println!("状态：等待扫码"),
+                LoginProgress::Scanned => println!("状态：已扫码，等待手机确认"),
+                LoginProgress::CanceledRefreshing => {
+                    println!("状态：手机端已取消，正在生成新的二维码")
+                }
+                LoginProgress::Confirmed => println!("状态：手机端已确认"),
+                LoginProgress::SubmittingSms => println!("正在验证短信验证码……"),
+                _ => {}
+            })
+            .await
         }
-        LoginProgress::RegisteringDevice => {
-            println!("正在初始化本机设备身份……");
+        Edition::International => interactive_international_login().await,
+    }
+}
+
+async fn interactive_international_login() -> Result<LoginOutcome> {
+    use std::io::{self, Write};
+    println!("请选择国际版（StarDesk）登录方式：");
+    println!("  1. Google 登录（浏览器 OAuth）");
+    println!("  2. 邮箱验证码登录");
+    print!("请输入选项 [1/2]（默认 1）：");
+    io::stdout().flush()?;
+    let mut choice = String::new();
+    io::stdin().read_line(&mut choice)?;
+    let device = DeviceRuntime::start(Edition::International)?;
+    let result = if choice.trim() == "2" {
+        print!("请输入 StarDesk 账号邮箱：");
+        io::stdout().flush()?;
+        let mut raw_email = String::new();
+        io::stdin().read_line(&mut raw_email)?;
+        let addr = email::EmailAddress::parse(&raw_email)?;
+        let outcome = email::request_code(device.handle(), addr.clone()).await;
+        if let Err(error) = outcome.result {
+            Err(error)
+        } else {
+            println!("验证码已发送，请查收邮件。");
+            print!("请输入 6 位邮箱验证码：");
+            io::stdout().flush()?;
+            let mut code = String::new();
+            io::stdin().read_line(&mut code)?;
+            email::prepare_login(device.handle(), LoginCommitGate::default(), addr, code, |p| {
+                match p {
+                    LoginProgress::RegisteringDevice => println!("正在初始化国际版设备身份……"),
+                    LoginProgress::SubmittingEmail => println!("正在验证邮箱验证码……"),
+                    _ => {}
+                }
+            })
+            .await
+            .and_then(PreparedLogin::commit)
         }
-        LoginProgress::DeviceRegistered => {
-            println!("本机设备已注册，并保存到系统凭据存储。");
-        }
-        LoginProgress::QrReady(content) => {
-            if let Ok(code) = QrCode::with_error_correction_level(content.as_bytes(), EcLevel::L) {
-                let image = code.render::<unicode::Dense1x2>().quiet_zone(true).build();
-                println!("请使用 UU 手机端扫描以下二维码（二维码内容不会以明文写入日志）：\n");
-                println!("{image}");
+    } else {
+        google::prepare_login_with_gate(device.handle(), LoginCommitGate::default(), |progress| {
+            match progress {
+                LoginProgress::ValidatingSavedSession => {
+                    println!("正在验证保存的国际版登录态……")
+                }
+                LoginProgress::RegisteringDevice => println!("正在初始化国际版设备身份……"),
+                LoginProgress::DeviceRegistered => {
+                    println!("国际版设备已注册，并保存到系统凭据存储。")
+                }
+                LoginProgress::GoogleAuthReady(url) => {
+                    println!("请在浏览器打开以下链接完成 Google 授权：\n{url}\n");
+                }
+                LoginProgress::WaitingForGoogle => println!("状态：等待 Google 授权完成……"),
+                _ => {}
             }
-        }
-        LoginProgress::WaitingForScan => println!("状态：等待扫码"),
-        LoginProgress::Scanned => println!("状态：已扫码，等待手机确认"),
-        LoginProgress::CanceledRefreshing => println!("状态：手机端已取消，正在生成新的二维码"),
-        LoginProgress::Confirmed => println!("状态：手机端已确认"),
-        LoginProgress::SubmittingSms => println!("正在验证短信验证码……"),
-    })
-    .await
+        })
+        .await
+        .and_then(PreparedLogin::commit)
+    };
+    device.close().await;
+    result
 }
 
-pub async fn login_with_progress<F>(report: F) -> Result<LoginOutcome>
+pub async fn login_with_progress<F>(edition: Edition, report: F) -> Result<LoginOutcome>
 where
     F: FnMut(LoginProgress),
 {
-    let device = DeviceRuntime::start()?;
+    let device = DeviceRuntime::start(edition)?;
     let result = prepare_login_with_progress(device.handle(), report)
         .await
         .and_then(PreparedLogin::commit);
@@ -89,6 +164,7 @@ where
 pub(crate) enum PreparedLogin {
     Restored,
     ConditionalNew {
+        edition: Edition,
         session: LoginSession,
         expected: Option<LoginSession>,
         permit: tokio::sync::OwnedMutexGuard<bool>,
@@ -115,11 +191,14 @@ impl PreparedLogin {
         match self {
             Self::Restored => Ok(LoginOutcome::Restored),
             Self::ConditionalNew {
+                edition,
                 session,
                 expected,
                 mut permit,
             } => {
-                if !KeyringSessionStore::new()?.save_if_matches(expected.as_ref(), &session)? {
+                if !KeyringSessionStore::for_edition(edition)?
+                    .save_if_matches(expected.as_ref(), &session)?
+                {
                     bail!("登录状态已在其他进程中改变，请重新登录");
                 }
                 *permit = true;
@@ -147,10 +226,11 @@ pub(crate) async fn prepare_login_with_gate<F>(
 where
     F: FnMut(LoginProgress),
 {
-    let session_store = KeyringSessionStore::new()?;
+    let edition = device.edition();
+    let session_store = KeyringSessionStore::for_edition(edition)?;
     report(LoginProgress::RegisteringDevice);
     let identity = device.ensure(true).await?;
-    let mut api = NrdApi::new(identity.client_identity()?)?;
+    let mut api = NrdApi::for_edition(edition, identity.client_identity()?)?;
     report(LoginProgress::DeviceRegistered);
 
     if let Some(session) = session_store.load()? {
@@ -231,15 +311,17 @@ where
         })
         .await?
         .into_data()?;
-    let session = LoginSession::new(login.token, login.user_id, login.nickname)?;
+    let nickname = login.display_nickname();
+    let session = LoginSession::new(login.token, login.user_id, nickname)?;
     Ok(PreparedLogin::ConditionalNew {
+        edition,
         session,
         expected,
         permit,
     })
 }
 
-fn is_retryable_poll_error(error: &Error) -> bool {
+pub(super) fn is_retryable_poll_error(error: &Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()

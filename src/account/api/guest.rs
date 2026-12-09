@@ -43,13 +43,16 @@ impl NrdApi {
         &self,
         interval: i64,
     ) -> Result<ApiEnvelope<RoomSession>> {
-        self.post_json(
-            ROOM,
-            ROOM.path,
-            &CreateRoomRequest {
-                last_controlled_interval: interval,
-            },
-        )
-        .await
+        let mut response: ApiEnvelope<RoomSession> = self
+            .post_json(
+                ROOM,
+                ROOM.path,
+                &CreateRoomRequest {
+                    last_controlled_interval: interval,
+                },
+            )
+            .await?;
+        response.data = response.data.map(|r| r.with_edition(self.edition()));
+        Ok(response)
     }
 }

@@ -8,6 +8,7 @@ use std::fmt;
 
 use anyhow::{Context, Result, bail};
 use keyring::{Entry, Error as KeyringError};
+use crate::account::edition::Edition;
 mod generation;
 mod secret;
 #[cfg(target_os = "linux")]
@@ -20,23 +21,46 @@ pub(crate) fn enroll_resident() -> Result<()> {
         return Ok(());
     }
     ensure_resident_owner()?;
-    let identity = KeyringIdentityStore::new()?
-        .load_existing()?
-        .context("尚未建立本机身份")?;
-    let session = KeyringSessionStore::new()?
-        .load()?
-        .context("请先登录账号")?;
-    SecretEntry::new(SERVICE, IDENTITY_ACCOUNT)?.enroll()?;
-    SecretEntry::new(SERVICE, SESSION_ACCOUNT)?.enroll()?;
-    SecretEntry::new(SERVICE, generation::ACCOUNT)?.enroll()?;
-    crate::features::host::enroll_settings(
-        session.user_id(),
-        &identity.client_identity()?.device_id,
-    )?;
-    crate::features::host::transfer_guest_settings(&identity.client_identity()?.client_id, true)?;
+    let mut enrolled_any = false;
+    for edition in Edition::ALL {
+        let Some(session) = KeyringSessionStore::for_edition(edition)?.load()? else {
+            continue;
+        };
+        let identity = KeyringIdentityStore::for_edition(edition)?
+            .load_existing()?
+            .context("尚未建立本机身份")?;
+        SecretEntry::new(SERVICE, identity_account_name(edition))?.enroll()?;
+        SecretEntry::new(SERVICE, session_account_name(edition))?.enroll()?;
+        SecretEntry::new(SERVICE, generation::account_name(edition))?.enroll()?;
+        crate::features::host::enroll_settings(
+            &edition.scoped_account_key(session.user_id()),
+            &identity.client_identity()?.device_id,
+        )?;
+        crate::features::host::transfer_guest_settings(
+            edition,
+            &identity.client_identity()?.client_id,
+            true,
+        )?;
+        enrolled_any = true;
+    }
+    anyhow::ensure!(enrolled_any, "请先登录账号");
+    // 未登录态或仅初始化过本机身份的版本也保留游客设置与本机身份。
+    for edition in Edition::ALL {
+        if let Some(identity) = KeyringIdentityStore::for_edition(edition)?.load_existing()? {
+            SecretEntry::new(SERVICE, identity_account_name(edition))?.enroll()?;
+            SecretEntry::new(SERVICE, generation::account_name(edition))?.enroll()?;
+            crate::features::host::transfer_guest_settings(
+                edition,
+                &identity.client_identity()?.client_id,
+                true,
+            )?;
+        }
+    }
     crate::features::host::displays::transfer_preferences(true)?;
     std::fs::write(vault::root()?.join("enabled"), b"OpenUUYC unattended v1\n")?;
-    SecretEntry::new(SERVICE, SESSION_ACCOUNT)?.clear_portable()?;
+    for edition in Edition::ALL {
+        SecretEntry::new(SERVICE, session_account_name(edition))?.clear_portable()?;
+    }
     Ok(())
 }
 fn ensure_resident_owner() -> Result<()> {
@@ -53,23 +77,26 @@ pub(crate) fn restore_portable() -> Result<()> {
         return Ok(());
     }
     ensure_resident_owner()?;
-    let identity = KeyringIdentityStore::new()?.load_existing()?;
-    let session = KeyringSessionStore::new()?.load()?;
-    if let Some(identity) = &identity {
-        crate::features::host::transfer_guest_settings(
-            &identity.client_identity()?.client_id,
-            false,
-        )?;
+    for edition in Edition::ALL {
+        let identity = KeyringIdentityStore::for_edition(edition)?.load_existing()?;
+        let session = KeyringSessionStore::for_edition(edition)?.load()?;
+        if let Some(identity) = &identity {
+            crate::features::host::transfer_guest_settings(
+                edition,
+                &identity.client_identity()?.client_id,
+                false,
+            )?;
+        }
+        if let (Some(identity), Some(session)) = (identity, session) {
+            crate::features::host::restore_portable_settings(
+                &edition.scoped_account_key(session.user_id()),
+                &identity.client_identity()?.device_id,
+            )?;
+        }
+        SecretEntry::new(SERVICE, identity_account_name(edition))?.restore_portable()?;
+        SecretEntry::new(SERVICE, session_account_name(edition))?.restore_portable()?;
+        SecretEntry::new(SERVICE, generation::account_name(edition))?.restore_portable()?;
     }
-    if let (Some(identity), Some(session)) = (identity, session) {
-        crate::features::host::restore_portable_settings(
-            session.user_id(),
-            &identity.client_identity()?.device_id,
-        )?;
-    }
-    SecretEntry::new(SERVICE, IDENTITY_ACCOUNT)?.restore_portable()?;
-    SecretEntry::new(SERVICE, SESSION_ACCOUNT)?.restore_portable()?;
-    SecretEntry::new(SERVICE, generation::ACCOUNT)?.restore_portable()?;
     crate::features::host::displays::transfer_preferences(false)?;
     Ok(())
 }
@@ -84,10 +111,37 @@ pub(crate) use assist::AssistCodeStore;
 
 // Stable credential namespace; independent of product and executable names.
 const SERVICE: &str = "com.openuuyc.session";
-const SESSION_ACCOUNT: &str = "default-nrd-login";
-const IDENTITY_ACCOUNT: &str = "native-device-identity";
 const SESSION_SCHEMA: u8 = 2;
 const IDENTITY_SCHEMA: u8 = 2;
+
+pub(super) fn session_account_name(edition: Edition) -> &'static str {
+    match edition {
+        // 保持国内版既有凭据键名不变，兼容老版本升级免重登。
+        Edition::Domestic => "default-nrd-login",
+        Edition::International => "intl-nrd-login",
+    }
+}
+
+pub(super) fn identity_account_name(edition: Edition) -> &'static str {
+    match edition {
+        Edition::Domestic => "native-device-identity",
+        Edition::International => "intl-native-device-identity",
+    }
+}
+
+fn session_lock_name(edition: Edition) -> &'static str {
+    match edition {
+        Edition::Domestic => "session.lock",
+        Edition::International => "intl-session.lock",
+    }
+}
+
+fn identity_lock_name(edition: Edition) -> &'static str {
+    match edition {
+        Edition::Domestic => "identity.lock",
+        Edition::International => "intl-identity.lock",
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LoginSession {
@@ -113,12 +167,18 @@ impl LoginSession {
         Ok(session)
     }
 
-    pub(crate) fn generation(&self) -> String {
+    pub(crate) fn generation_for(&self, edition: Edition) -> String {
         use sha2::{Digest, Sha256};
-        format!(
-            "{:x}",
-            Sha256::digest(format!("{}\0{}", self.user_id, self.token))
-        )
+        match edition {
+            Edition::Domestic => format!(
+                "{:x}",
+                Sha256::digest(format!("{}\0{}", self.user_id, self.token))
+            ),
+            Edition::International => format!(
+                "{:x}",
+                Sha256::digest(format!("intl\0{}\0{}", self.user_id, self.token))
+            ),
+        }
     }
     pub fn token(&self) -> &str {
         &self.token
@@ -297,29 +357,31 @@ impl fmt::Debug for NativeIdentity {
 }
 
 pub struct KeyringSessionStore {
+    edition: Edition,
     entry: SecretEntry,
 }
 
 pub struct KeyringIdentityStore {
+    edition: Edition,
     entry: SecretEntry,
 }
 
 impl KeyringIdentityStore {
-    pub fn new() -> Result<Self> {
-        generation::ensure()?;
-        let entry = SecretEntry::new(SERVICE, IDENTITY_ACCOUNT)
+    pub fn for_edition(edition: Edition) -> Result<Self> {
+        generation::ensure(edition)?;
+        let entry = SecretEntry::new(SERVICE, identity_account_name(edition))
             .context("native secure credential store is unavailable")?;
-        Ok(Self { entry })
+        Ok(Self { edition, entry })
     }
 
     pub fn load_or_create(&self) -> Result<NativeIdentity> {
-        let _lock = credential_store_lock("identity.lock")?;
+        let _lock = credential_store_lock(identity_lock_name(self.edition))?;
         self.load_or_create_unlocked()
     }
 
     /// Verification must never create a replacement identity as a side effect.
     pub(crate) fn load_existing(&self) -> Result<Option<NativeIdentity>> {
-        let _lock = credential_store_lock("identity.lock")?;
+        let _lock = credential_store_lock(identity_lock_name(self.edition))?;
         match self.entry.get_secret() {
             Ok(bytes) => {
                 let identity: NativeIdentity =
@@ -351,7 +413,7 @@ impl KeyringIdentityStore {
     }
 
     pub fn save(&self, identity: &NativeIdentity) -> Result<()> {
-        let _lock = credential_store_lock("identity.lock")?;
+        let _lock = credential_store_lock(identity_lock_name(self.edition))?;
         self.save_unlocked(identity)
     }
 
@@ -360,7 +422,7 @@ impl KeyringIdentityStore {
         expected: &NativeIdentity,
         updated: &NativeIdentity,
     ) -> Result<bool> {
-        let _lock = credential_store_lock("identity.lock")?;
+        let _lock = credential_store_lock(identity_lock_name(self.edition))?;
         if self.load_or_create_unlocked()? != *expected {
             return Ok(false);
         }
@@ -378,18 +440,18 @@ impl KeyringIdentityStore {
 }
 
 impl KeyringSessionStore {
-    pub fn new() -> Result<Self> {
-        generation::ensure()?;
-        let entry = SecretEntry::new(SERVICE, SESSION_ACCOUNT)
+    pub fn for_edition(edition: Edition) -> Result<Self> {
+        generation::ensure(edition)?;
+        let entry = SecretEntry::new(SERVICE, session_account_name(edition))
             .context("native secure credential store is unavailable")?;
-        Ok(Self { entry })
+        Ok(Self { edition, entry })
     }
 
     /// An old room/API completion must not erase a newer QR login. The lock
     /// serializes compare/delete with save across GUI and CLI processes; it
     /// contains no credentials and is never held across a network await.
     pub fn clear_if_matches(&self, expected: &LoginSession) -> Result<bool> {
-        let _lock = session_store_lock()?;
+        let _lock = session_store_lock(self.edition)?;
         if self.load_unlocked()?.is_some_and(|current| {
             current.user_id == expected.user_id && current.token == expected.token
         }) {
@@ -404,7 +466,7 @@ impl KeyringSessionStore {
         expected: Option<&LoginSession>,
         next: &LoginSession,
     ) -> Result<bool> {
-        let _lock = session_store_lock()?;
+        let _lock = session_store_lock(self.edition)?;
         let current = self.load_unlocked()?;
         let matches = match (current.as_ref(), expected) {
             (None, None) => true,
@@ -452,8 +514,8 @@ impl KeyringSessionStore {
     }
 }
 
-fn session_store_lock() -> Result<std::fs::File> {
-    credential_store_lock("session.lock")
+fn session_store_lock(edition: Edition) -> Result<std::fs::File> {
+    credential_store_lock(session_lock_name(edition))
 }
 
 fn credential_store_lock(filename: &str) -> Result<std::fs::File> {
@@ -478,17 +540,17 @@ fn credential_store_lock(filename: &str) -> Result<std::fs::File> {
 
 impl SessionStore for KeyringSessionStore {
     fn load(&self) -> Result<Option<LoginSession>> {
-        let _lock = session_store_lock()?;
+        let _lock = session_store_lock(self.edition)?;
         self.load_unlocked()
     }
 
     fn save(&self, session: &LoginSession) -> Result<()> {
-        let _lock = session_store_lock()?;
+        let _lock = session_store_lock(self.edition)?;
         self.save_session_unlocked(session)
     }
 
     fn clear(&self) -> Result<()> {
-        let _lock = session_store_lock()?;
+        let _lock = session_store_lock(self.edition)?;
         self.clear_unlocked()
     }
 }

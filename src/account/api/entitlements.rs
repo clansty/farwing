@@ -6,8 +6,6 @@ use base64::Engine as _;
 use std::collections::BTreeMap;
 
 const PATH: &str = "/api/v1/member/entitlements";
-// Public verification key shared by the inspected 4.48.1 and 4.50.0 response verifiers.
-const PUBLIC_KEY: &str = "MIIBCgKCAQEAxFwOA5SFhnnn3AbEa9IJt3dd7wuyMj3vuowmxM6xHogzjFY96OuwUmyGaBKd91nZla5/lbUZ/6rnsOQGo3TqBbiA4arexZULy129zwvTsA0jz6m6h/xjIxho3YkmAHKcK+AuGXPsy3r9fIqAqRx/VGB5vRtnJ0Hz/K1BZIUJgQAm0zhwqjPPTpQSgi7kWm61sNXwIrsYwetf1sZm0KEevUeBYZvkHCdFvTb0NqsS45VR+XaczUScssMdwkRJSIV8MAjdvx0ldM8u15HdynNUN7zFMuR7buqigCdJAhuVp+ZUFcXT34W05neUR8M4743qVU2Gn7HgpvTvQlyTzDYCGwIDAQAB";
 
 #[derive(Deserialize)]
 struct Table {
@@ -81,7 +79,7 @@ impl NrdApi {
             }
             .into());
         }
-        verify_response(&headers, &bytes, &nonce)?;
+        verify_response(self.edition, &headers, &bytes, &nonce)?;
         let server_time = headers
             .get("x-param-ts")
             .and_then(|h| h.to_str().ok())
@@ -107,7 +105,7 @@ impl NrdApi {
     }
 }
 
-fn verify_response(headers: &HeaderMap, body: &[u8], nonce: &str) -> Result<()> {
+fn verify_response(edition: Edition, headers: &HeaderMap, body: &[u8], nonce: &str) -> Result<()> {
     ensure!(
         headers.get("x-param-nonce").and_then(|v| v.to_str().ok()) == Some(nonce),
         "权益响应 nonce 不匹配"
@@ -140,7 +138,8 @@ fn verify_response(headers: &HeaderMap, body: &[u8], nonce: &str) -> Result<()> 
         .join("&")
         .into_bytes();
     data.extend_from_slice(body);
-    let key = base64::engine::general_purpose::STANDARD.decode(PUBLIC_KEY)?;
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(edition.profile().entitlements_public_key_pkcs1)?;
     ring::signature::UnparsedPublicKey::new(
         &ring::signature::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY,
         key,

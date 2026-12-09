@@ -53,13 +53,14 @@ impl NrdApi {
 
 /// Raw bytes and the file grant only: no NRD identity, signature or user token.
 pub(crate) async fn upload_wallpaper(
+    edition: Edition,
     grant: WallpaperGrant,
     image: bytes::Bytes,
 ) -> Result<UploadedWallpaper> {
     let url = reqwest::Url::parse(&grant.req_url)
         .map_err(|_| anyhow::anyhow!("invalid wallpaper upload URL"))?;
     if url.scheme() != "https"
-        || url.host_str() != Some("fp.ps.netease.com")
+        || url.host_str() != Some(edition.profile().wallpaper_upload_host)
         || !url.username().is_empty()
         || url.password().is_some()
     {
