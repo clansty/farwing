@@ -1,4 +1,5 @@
 use super::*;
+use crate::account::edition::Edition;
 use crate::account::login::sms::{self, PhoneNumber};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -6,6 +7,8 @@ pub(super) enum LoginMethod {
     #[default]
     Qr,
     Phone,
+    Email,
+    Google,
 }
 
 pub(super) struct PhoneForm {
@@ -76,92 +79,107 @@ impl PhoneForm {
 
 impl DeviceCenterApp {
     pub(super) fn cancel_phone_login(&mut self) {
-        self.phone.cancel();
-        self.sync_login_running();
-        let _ = self
-            .worker
-            .commands
-            .send(GuiCommand::CancelSms(self.login_generation));
+        let generation = {
+            let state = self.edition_mut(Edition::Domestic);
+            state.phone.cancel();
+            state.sync_login_running();
+            state.login_generation
+        };
+        let _ = self.worker.commands.send(GuiCommand::CancelSms(generation));
     }
 
     pub(super) fn request_sms_code(&mut self) {
-        if self.phone.sending
-            || self.phone.submitting
-            || self.login_restoring
-            || self.logout_pending
-            || self.has_viewers()
-            || self.phone.remaining() > 0
+        if self.has_viewers_for(Edition::Domestic) {
+            return;
+        }
+        let state = self.edition_mut(Edition::Domestic);
+        if state.phone.sending
+            || state.phone.submitting
+            || state.login_restoring
+            || state.logout_pending
+            || state.phone.remaining() > 0
         {
             return;
         }
-        let phone = match self.phone.contact() {
+        let phone = match state.phone.contact() {
             Ok(phone) => phone,
             Err(error) => {
-                self.phone.status = error.to_string();
+                state.phone.status = error.to_string();
                 return;
             }
         };
-        if !self.phone.agreed {
-            self.phone.status = "请先同意用户协议和隐私政策".into();
+        if !state.phone.agreed {
+            state.phone.status = "请先同意用户协议和隐私政策".into();
             return;
         }
-        self.phone.cancel();
-        self.phone.sending = true;
-        self.sync_login_running();
-        self.phone.resend_at = Some(Instant::now() + sms::RESEND_INTERVAL);
-        self.phone.status = "正在发送验证码…".into();
+        state.phone.cancel();
+        state.phone.sending = true;
+        state.sync_login_running();
+        state.phone.resend_at = Some(Instant::now() + sms::RESEND_INTERVAL);
+        state.phone.status = "正在发送验证码…".into();
+        let generation = state.login_generation;
+        let attempt = state.phone.generation;
+        let agreed = state.phone.agreed;
         if self
             .worker
             .commands
             .send(GuiCommand::RequestSms {
-                generation: self.login_generation,
-                attempt: self.phone.generation,
+                generation,
+                attempt,
                 phone,
-                agreed: self.phone.agreed,
+                agreed,
             })
             .is_err()
         {
-            self.phone.sending = false;
-            self.sync_login_running();
-            self.phone.resend_at = None;
-            self.phone.status = "登录服务不可用".into();
+            let state = self.edition_mut(Edition::Domestic);
+            state.phone.sending = false;
+            state.sync_login_running();
+            state.phone.resend_at = None;
+            state.phone.status = "登录服务不可用".into();
         }
     }
 
     pub(super) fn submit_sms_login(&mut self) {
-        if self.phone.sending
-            || self.phone.submitting
-            || self.login_restoring
-            || self.logout_pending
-            || self.has_viewers()
-            || !self.phone.can_submit()
+        if self.has_viewers_for(Edition::Domestic) {
+            return;
+        }
+        let state = self.edition_mut(Edition::Domestic);
+        if state.phone.sending
+            || state.phone.submitting
+            || state.login_restoring
+            || state.logout_pending
+            || !state.phone.can_submit()
         {
             return;
         }
-        let Ok(phone) = self.phone.contact() else {
+        let Ok(phone) = state.phone.contact() else {
             return;
         };
-        let code = std::mem::take(&mut self.phone.code);
-        self.phone.generation = self.phone.generation.wrapping_add(1);
-        self.phone.submitting = true;
-        self.sync_login_running();
-        self.phone.error = None;
-        self.phone.status = "正在登录…".into();
+        let code = std::mem::take(&mut state.phone.code);
+        state.phone.generation = state.phone.generation.wrapping_add(1);
+        state.phone.submitting = true;
+        state.sync_login_running();
+        state.phone.error = None;
+        state.phone.status = "正在登录…".into();
+        let generation = state.login_generation;
+        let attempt = state.phone.generation;
+        let agreed = state.phone.agreed;
         if self
             .worker
             .commands
             .send(GuiCommand::LoginSms {
-                generation: self.login_generation,
-                attempt: self.phone.generation,
+                generation,
+                attempt,
                 phone,
                 code,
-                agreed: self.phone.agreed,
+                agreed,
             })
             .is_err()
         {
-            self.phone.submitting = false;
-            self.sync_login_running();
-            self.phone.status = "登录服务不可用".into();
+            let state = self.edition_mut(Edition::Domestic);
+            state.phone.submitting = false;
+            state.sync_login_running();
+            state.phone.status = "登录服务不可用".into();
         }
     }
 }

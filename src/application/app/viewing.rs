@@ -1,11 +1,14 @@
 //! Local connection identity before and after an assistance target is resolved.
+use crate::account::edition::{DeviceKey, Edition};
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Key {
-    Device(String),
-    Assistance(String),
+    Device(DeviceKey),
+    Assistance(Edition, String),
 }
 
 pub(super) struct Session {
+    pub edition: Edition,
     pub key: Key,
     pub generation: u64,
     pub device_id: Option<String>,
@@ -21,14 +24,19 @@ impl Session {
             .map(|target| target.device_id)
             .or_else(|| self.device_id.clone())
     }
-    pub fn matches_device(&self, id: &str) -> bool {
-        self.current_device().as_deref() == Some(id)
+    pub fn current_device_key(&self) -> Option<DeviceKey> {
+        self.current_device()
+            .map(|id| DeviceKey::new(self.edition, id))
+    }
+    pub fn matches_device(&self, target: &DeviceKey) -> bool {
+        self.edition == target.edition && self.current_device().as_deref() == Some(&target.id)
     }
     pub fn matches_key(&self, key: &Key) -> bool {
         match key {
-            Key::Device(id) => self.matches_device(id),
-            Key::Assistance(_) => {
-                self.key == *key
+            Key::Device(device_key) => self.matches_device(device_key),
+            Key::Assistance(edition, _) => {
+                self.edition == *edition
+                    && self.key == *key
                     && self
                         .device_id
                         .as_ref()
@@ -49,6 +57,10 @@ pub(super) struct Pending {
 impl Registry {
     pub fn has_viewers(&self) -> bool {
         !self.active.is_empty() || !self.opening.is_empty()
+    }
+    pub fn has_viewers_for(&self, edition: Edition) -> bool {
+        self.active.iter().any(|s| s.edition == edition)
+            || self.opening.keys().any(|k| k.edition() == edition)
     }
     pub fn begin(&mut self, key: Key, generation: u64) -> bool {
         if self.opening.contains_key(&key) || self.active.iter().any(|s| s.matches_key(&key)) {
@@ -73,27 +85,41 @@ impl Registry {
         }
         !self.opening.remove(key).unwrap().cancelled
     }
-    pub fn for_device(&self, id: &str) -> Option<&Session> {
-        self.active.iter().find(|s| s.matches_device(id))
+    pub fn for_device(&self, target: &DeviceKey) -> Option<&Session> {
+        self.active.iter().find(|s| s.matches_device(target))
     }
-    pub fn waits_for_device(&self, id: &str) -> bool {
+    pub fn waits_for_device(&self, target: &DeviceKey) -> bool {
         self.active.iter().any(|s| {
-            s.current_device()
-                .as_deref()
-                .is_none_or(|target| target == id)
-        }) || self
-            .opening
-            .keys()
-            .any(|key| key.device().is_none_or(|target| target == id))
+            s.edition == target.edition
+                && s.current_device()
+                    .as_deref()
+                    .is_none_or(|id| id == target.id)
+        }) || self.opening.keys().any(|key| {
+            key.edition() == target.edition
+                && key.device().is_none_or(|device| device.id == target.id)
+        })
     }
-    pub fn stop_device(&mut self, id: &str) {
+    pub fn stop_device(&mut self, target: &DeviceKey) {
         for (key, pending) in &mut self.opening {
-            if key.device() == Some(id) {
+            if key.device() == Some(target) {
                 pending.cancelled = true;
             }
         }
         for session in &mut self.active {
-            if session.matches_device(id) {
+            if session.matches_device(target) {
+                session.handle.request_close();
+                session.closing = true;
+            }
+        }
+    }
+    pub fn stop_edition(&mut self, edition: Edition) {
+        for (key, pending) in &mut self.opening {
+            if key.edition() == edition {
+                pending.cancelled = true;
+            }
+        }
+        for session in &mut self.active {
+            if session.edition == edition {
                 session.handle.request_close();
                 session.closing = true;
             }
@@ -111,6 +137,7 @@ impl Registry {
     pub fn finished(
         &mut self,
     ) -> Vec<(
+        Edition,
         u64,
         String,
         std::result::Result<crate::session::controller::windows::ViewerEnd, String>,
@@ -118,19 +145,25 @@ impl Registry {
         let mut finished = Vec::new();
         self.active.retain_mut(|session| {
             if let Some(target) = session.handle.info().and_then(|info| info.target) {
+                let device_key = DeviceKey::new(session.edition, target.device_id.clone());
                 if matches!(session.key, Key::Device(_))
                     || session
                         .device_id
                         .as_ref()
                         .is_some_and(|old| *old != target.device_id)
                 {
-                    session.key = Key::Device(target.device_id.clone());
+                    session.key = Key::Device(device_key);
                 }
                 session.device_id = Some(target.device_id);
                 session.alias = target.alias;
             }
             if let Some(result) = session.handle.result() {
-                finished.push((session.generation, session.alias.clone(), result));
+                finished.push((
+                    session.edition,
+                    session.generation,
+                    session.alias.clone(),
+                    result,
+                ));
                 false
             } else {
                 true
@@ -141,17 +174,24 @@ impl Registry {
 }
 impl Key {
     pub fn new(
+        edition: Edition,
         device: Option<&str>,
         assist: Option<&crate::account::assist::AssistRequest>,
     ) -> Option<Self> {
         device
-            .map(|id| Self::Device(id.to_owned()))
-            .or_else(|| assist.map(|a| Self::Assistance(a.connect_id.clone())))
+            .map(|id| Self::Device(DeviceKey::new(edition, id)))
+            .or_else(|| assist.map(|a| Self::Assistance(edition, a.connect_id.clone())))
     }
-    pub fn device(&self) -> Option<&str> {
+    pub fn edition(&self) -> Edition {
         match self {
-            Self::Device(id) => Some(id),
-            Self::Assistance(_) => None,
+            Self::Device(key) => key.edition,
+            Self::Assistance(edition, _) => *edition,
+        }
+    }
+    pub fn device(&self) -> Option<&DeviceKey> {
+        match self {
+            Self::Device(key) => Some(key),
+            Self::Assistance(_, _) => None,
         }
     }
 }

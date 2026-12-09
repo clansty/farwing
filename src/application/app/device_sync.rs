@@ -1,7 +1,9 @@
 //! Account snapshots, push overlays, and user-requested device details.
 use super::*;
 use crate::account::api::{DeviceDetail, DeviceGroups};
+use crate::account::client::AuthenticatedClient;
 use crate::account::device_change::{ChangeKind, DeviceChange};
+use crate::account::edition::Edition;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 struct Read<T> {
@@ -34,6 +36,7 @@ impl Drop for DetailRead {
 }
 
 pub(super) struct DeviceSync {
+    edition: Edition,
     list: Option<DeviceList>,
     catalog: Option<catalog::Catalog>,
     list_read: Option<Read<DeviceList>>,
@@ -44,9 +47,10 @@ pub(super) struct DeviceSync {
     details: VecDeque<String>,
     unresolved: HashSet<String>,
 }
-impl Default for DeviceSync {
-    fn default() -> Self {
+impl DeviceSync {
+    pub fn for_edition(edition: Edition) -> Self {
         Self {
+            edition,
             list: None,
             catalog: None,
             list_read: None,
@@ -58,8 +62,6 @@ impl Default for DeviceSync {
             unresolved: HashSet::new(),
         }
     }
-}
-impl DeviceSync {
     pub async fn reset(&mut self) {
         if let Some(mut read) = self.list_read.take() {
             read.task.abort();
@@ -73,7 +75,7 @@ impl DeviceSync {
             read.task.abort();
             let _ = (&mut read.task).await;
         }
-        *self = Self::default();
+        *self = Self::for_edition(self.edition);
     }
     pub fn refresh(&mut self, reconnect: bool) {
         self.list_requested |= reconnect || self.list_read.is_none();
@@ -106,10 +108,11 @@ impl DeviceSync {
     }
     fn emit(&self, events: &Sender<GuiEvent>, generation: u64, name: &str) {
         if let Some(list) = &self.list {
-            let _ = events.send(GuiEvent::Devices(generation, list.clone()));
+            let _ = events.send(GuiEvent::Devices(self.edition, generation, list.clone()));
         }
         if let Some(catalog) = &self.catalog {
             let _ = events.send(GuiEvent::Catalog(
+                self.edition,
                 generation,
                 Ok(catalog.clone()),
                 name.into(),
@@ -198,6 +201,7 @@ impl DeviceSync {
                         crate::account::api::validate_device_id(&groups.current_device_id)
                     {
                         let _ = events.send(GuiEvent::Catalog(
+                            self.edition,
                             generation,
                             Err(error.to_string()),
                             name.to_owned(),
@@ -217,6 +221,7 @@ impl DeviceSync {
                 }
                 Err(error) => {
                     let _ = events.send(GuiEvent::Catalog(
+                        self.edition,
                         generation,
                         Err(format!("{error:#}")),
                         name.to_owned(),
@@ -243,15 +248,21 @@ impl DeviceSync {
                 if let Some(catalog) = &mut self.catalog {
                     catalog.store_detail(&read.id, result.clone());
                 }
-                let _ = events.send(GuiEvent::Detail(generation, read.id.clone(), result));
+                let _ = events.send(GuiEvent::Detail(
+                    self.edition,
+                    generation,
+                    read.id.clone(),
+                    result,
+                ));
                 catalog_changed = true;
             }
         }
         if list_changed && let Some(list) = &self.list {
-            let _ = events.send(GuiEvent::Devices(generation, list.clone()));
+            let _ = events.send(GuiEvent::Devices(self.edition, generation, list.clone()));
         }
         if catalog_changed && let Some(catalog) = &self.catalog {
             let _ = events.send(GuiEvent::Catalog(
+                self.edition,
                 generation,
                 Ok(catalog.clone()),
                 name.into(),

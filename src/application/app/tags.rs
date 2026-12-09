@@ -146,14 +146,15 @@ impl Store {
     }
 
     /// 写入一台设备的标签集合；`tags` 已经去过重、限长。
-    pub fn set(&mut self, device_id: &str, tags: Vec<String>) -> Result<()> {
-        crate::account::api::validate_device_id(device_id)?;
+    pub fn set(&mut self, device_key: &str, tags: Vec<String>) -> Result<()> {
+        let raw_id = device_key.strip_prefix("intl:").unwrap_or(device_key);
+        crate::account::api::validate_device_id(raw_id)?;
         let entry = Entry {
             ts: self.next_ts(),
             tags,
         };
         // 空集合也要留一条记录：不然别的机器上的旧标签下次同步就复活了。
-        self.devices.insert(device_id.to_owned(), entry);
+        self.devices.insert(device_key.to_owned(), entry);
         self.flush()
     }
 

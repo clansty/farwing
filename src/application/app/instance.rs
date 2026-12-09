@@ -336,9 +336,9 @@ mod platform {
     pub(crate) fn deliver_uri(uri: &str) -> Result<()> {
         use windows::Win32::{System::DataExchange::COPYDATASTRUCT, UI::WindowsAndMessaging::*};
         anyhow::ensure!(uri.len() <= MAX_ACTIVATION, "链接参数过长");
-        let assistance = uri
-            .get(..9)
-            .is_some_and(|s| s.eq_ignore_ascii_case("uuremote:"));
+        let assistance = uri.get(..9).is_some_and(|s| {
+            s.eq_ignore_ascii_case("uuremote:") || s.eq_ignore_ascii_case("stardesk:")
+        });
         let image = std::env::current_exe()?;
         let attempts = if assistance { DELIVER_ATTEMPTS } else { 1 };
         let mut running = None;

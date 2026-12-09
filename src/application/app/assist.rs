@@ -2,6 +2,7 @@ use super::*;
 use crate::account::assist::{
     AssistRequest, ControlMode, SavedDevice, SavedKind, SavedLists, normalize_connect_id,
 };
+use crate::account::client::AuthenticatedClient;
 
 #[derive(Default)]
 pub(super) struct AssistUi {
@@ -146,50 +147,60 @@ pub(super) async fn execute(
 
 impl DeviceCenterApp {
     /// 由用户打开页面或手动点击刷新触发：失败时弹出错误对话框。
-    pub(super) fn request_assist_refresh(&mut self) {
-        self.start_assist_refresh(true);
+    pub(super) fn request_assist_refresh(&mut self, edition: Edition) {
+        self.start_assist_refresh(edition, true);
     }
 
     /// 后台自动刷新（启动、上线恢复、观看结束等）：失败时不弹窗打扰用户。
-    pub(super) fn request_assist_refresh_quietly(&mut self) {
-        self.start_assist_refresh(false);
+    pub(super) fn request_assist_refresh_quietly(&mut self, edition: Edition) {
+        self.start_assist_refresh(edition, false);
     }
 
-    fn start_assist_refresh(&mut self, user: bool) {
-        if self.logout_pending || self.assist.loading {
-            return;
+    fn start_assist_refresh(&mut self, edition: Edition, user: bool) {
+        {
+            let state = self.edition_state(edition);
+            if state.logout_pending || state.assist.loading {
+                return;
+            }
         }
-        if self.worker.commands.send(GuiCommand::RefreshAssist).is_ok() {
-            self.assist.loading = true;
-            self.assist.user_refresh = user;
+        if self.worker.commands.send(GuiCommand::RefreshAssist(edition)).is_ok() {
+            let state = self.edition_mut(edition);
+            state.assist.loading = true;
+            state.assist.user_refresh = user;
         }
     }
-    pub(super) fn request_assist_connect(&mut self, value: String, code: String) {
-        if self.assist.password_prompt.is_some() {
-            return;
+    pub(super) fn request_assist_connect(&mut self, edition: Edition, value: String, code: String) {
+        {
+            let assist = &mut self.edition_mut(edition).assist;
+            if assist.password_prompt.is_some() {
+                return;
+            }
+            assist.connect_error = None;
         }
-        self.assist.connect_error = None;
         match normalize_connect_id(&value) {
             Ok(id) => {
-                self.assist.connect_id = id.clone();
-                self.assist.direct_code.clear();
-                self.assist.code.clear();
-                let publisher_id = self
-                    .assist
-                    .lists
-                    .as_ref()
-                    .and_then(|l| {
-                        l.favorites
-                            .iter()
-                            .chain(&l.recent)
-                            .find(|d| d.connect_id == id)
-                    })
-                    .map(|d| d.publisher_device_id.clone());
+                let publisher_id = {
+                    let assist = &mut self.edition_mut(edition).assist;
+                    assist.connect_id = id.clone();
+                    assist.direct_code.clear();
+                    assist.code.clear();
+                    assist
+                        .lists
+                        .as_ref()
+                        .and_then(|l| {
+                            l.favorites
+                                .iter()
+                                .chain(&l.recent)
+                                .find(|d| d.connect_id == id)
+                        })
+                        .map(|d| d.publisher_device_id.clone())
+                };
                 if let Some(session) = self.viewers.active.iter().find(|s| {
-                    s.key == super::viewing::Key::Assistance(id.clone())
-                        || publisher_id
-                            .as_ref()
-                            .is_some_and(|p| s.device_id.as_ref() == Some(p))
+                    s.key == super::viewing::Key::Assistance(edition, id.clone())
+                        || (s.edition == edition
+                            && publisher_id
+                                .as_ref()
+                                .is_some_and(|p| s.device_id.as_ref() == Some(p)))
                 }) {
                     if !session.closing {
                         session.handle.request_audio_only(false);
@@ -197,61 +208,82 @@ impl DeviceCenterApp {
                     }
                     return;
                 }
-                self.request_assist_operation(AssistOperation::QueryMode {
-                    id,
-                    code,
-                    publisher_id,
-                });
+                self.request_assist_operation(
+                    edition,
+                    AssistOperation::QueryMode {
+                        id,
+                        code,
+                        publisher_id,
+                    },
+                );
             }
             Err(error) => {
-                self.assist.connect_error =
+                self.edition_mut(edition).assist.connect_error =
                     Some((error.to_string(), Instant::now() + Duration::from_secs(3)));
             }
         }
     }
-    pub(super) fn request_assist_operation(&mut self, operation: AssistOperation) {
-        if self.assist.busy || self.logout_pending || self.login_running || self.mutation_pending {
-            return;
-        }
-        self.assist.sequence = self.assist.sequence.wrapping_add(1);
-        self.assist.querying = operation.is_query();
-        self.assist.message = if self.assist.querying {
+    pub(super) fn request_assist_operation(&mut self, edition: Edition, operation: AssistOperation) {
+        let generation = {
+            let state = self.edition_state(edition);
+            if state.assist.busy
+                || state.logout_pending
+                || state.login_running
+                || state.mutation_pending
+            {
+                return;
+            }
+            state.login_generation
+        };
+        let state = self.edition_mut(edition);
+        state.assist.sequence = state.assist.sequence.wrapping_add(1);
+        state.assist.querying = operation.is_query();
+        state.assist.message = if state.assist.querying {
             "正在检查对端验证方式…"
         } else {
             "正在更新记录…"
         }
         .into();
-        self.assist.message_until = None;
-        self.assist.error_dialog = None;
-        self.assist.busy = self
+        state.assist.message_until = None;
+        state.assist.error_dialog = None;
+        let sequence = state.assist.sequence;
+        let sent = self
             .worker
             .commands
             .send(GuiCommand::AssistOperation {
-                generation: self.login_generation,
-                sequence: self.assist.sequence,
+                edition,
+                generation,
+                sequence,
                 operation,
             })
             .is_ok();
-        if !self.assist.busy {
-            self.assist.fail("设备后台服务不可用");
+        let assist = &mut self.edition_mut(edition).assist;
+        assist.busy = sent;
+        if !sent {
+            assist.fail("设备后台服务不可用");
         }
     }
-    pub(super) fn cancel_assist_check(&mut self) {
-        if !self.assist.querying {
+    pub(super) fn cancel_assist_check(&mut self, edition: Edition) {
+        let assist = &mut self.edition_mut(edition).assist;
+        if !assist.querying {
             return;
         }
-        self.assist.sequence = self.assist.sequence.wrapping_add(1);
-        self.assist.busy = false;
-        self.assist.querying = false;
-        self.assist.message.clear();
-        let _ = self.worker.commands.send(GuiCommand::CancelAssistCheck);
+        assist.sequence = assist.sequence.wrapping_add(1);
+        assist.busy = false;
+        assist.querying = false;
+        assist.message.clear();
+        let _ = self.worker.commands.send(GuiCommand::CancelAssistCheck(edition));
     }
     pub(super) fn finish_assist_operation(
         &mut self,
+        edition: Edition,
         result: std::result::Result<AssistResult, String>,
     ) {
-        self.assist.busy = false;
-        self.assist.querying = false;
+        {
+            let assist = &mut self.edition_mut(edition).assist;
+            assist.busy = false;
+            assist.querying = false;
+        }
         match result {
             Ok(AssistResult::Mode {
                 id,
@@ -259,9 +291,10 @@ impl DeviceCenterApp {
                 code,
                 publisher_id,
             }) => {
-                self.assist.message.clear();
+                let assist = &mut self.edition_mut(edition).assist;
+                assist.message.clear();
                 if !mode.can_remote_control {
-                    self.assist.fail("对端当前不允许远程协助");
+                    assist.fail("对端当前不允许远程协助");
                     return;
                 }
                 let pending = PendingAssist {
@@ -271,35 +304,39 @@ impl DeviceCenterApp {
                     publisher_id,
                 };
                 if pending.mode == "by_confirmation" || !code.is_empty() {
-                    self.launch_assist(pending, code);
+                    self.launch_assist(edition, pending, code);
                 } else {
-                    self.assist.code.clear();
-                    self.assist.password_prompt = Some(pending);
+                    assist.code.clear();
+                    assist.password_prompt = Some(pending);
                 }
             }
             Ok(AssistResult::Updated(message)) => {
-                self.assist.message = message.into();
-                self.assist.message_until = Some(Instant::now() + Duration::from_secs(3));
-                self.request_assist_refresh();
+                {
+                    let assist = &mut self.edition_mut(edition).assist;
+                    assist.message = message.into();
+                    assist.message_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+                self.request_assist_refresh(edition);
             }
             Err(message) => {
-                self.assist.fail(message);
+                self.edition_mut(edition).assist.fail(message);
             }
         }
     }
-    pub(super) fn launch_assist(&mut self, pending: PendingAssist, code: String) {
-        if self.logout_pending || self.mutation_pending {
+    pub(super) fn launch_assist(&mut self, edition: Edition, pending: PendingAssist, code: String) {
+        let state = self.edition_state(edition);
+        if state.logout_pending || state.mutation_pending {
             return;
         }
         let mut request = match AssistRequest::new(&pending.id, code) {
             Ok(request) => request,
             Err(error) => {
-                self.assist.fail(error.to_string());
+                self.edition_mut(edition).assist.fail(error.to_string());
                 return;
             }
         };
         request.control_mode = Some(pending.mode);
-        let saved = self.assist.lists.as_ref().and_then(|lists| {
+        let saved = self.edition_state(edition).assist.lists.as_ref().and_then(|lists| {
             lists
                 .favorites
                 .iter()
@@ -311,6 +348,6 @@ impl DeviceCenterApp {
             .unwrap_or_else(|| format!("远程协助 {}", pending.id));
         let publisher_id = pending.publisher_id;
         request.expected_publisher_id = publisher_id.clone();
-        self.spawn_viewer(alias, publisher_id, Some(request));
+        self.spawn_viewer(edition, alias, publisher_id, Some(request));
     }
 }

@@ -3,6 +3,7 @@
 mod files;
 mod worker;
 use super::DeviceCenterApp;
+use crate::account::edition::Edition;
 use crate::features::host::assist;
 use crate::ui::{App, controls, theme};
 use std::collections::{HashMap, HashSet};
@@ -177,6 +178,7 @@ impl Action {
     }
 }
 struct Target {
+    edition: Edition,
     disconnect: Option<String>,
     folder: Option<std::path::PathBuf>,
     generation: u64,
@@ -229,14 +231,14 @@ pub(super) struct Center {
     view: Arc<Mutex<Vec<Card>>>,
     alive: Arc<AtomicBool>,
     opening: Arc<AtomicBool>,
-    generation: u64,
+    generations: [u64; 2],
     mode_revision: u64,
     claimed: HashSet<String>,
     preview: HashSet<String>,
-    feedback: Option<(String, i64)>,
-    assist_error: Option<String>,
-    ended: EndNotices,
-    last_source: Option<(String, String)>,
+    feedback: [Option<(String, i64)>; 2],
+    assist_error: [Option<String>; 2],
+    ended: [EndNotices; 2],
+    last_source: [Option<(String, String)>; 2],
 }
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -246,6 +248,14 @@ fn clean(s: &str) -> String {
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(100)
         .collect()
+}
+struct EditionNoticeInput {
+    edition: Edition,
+    generation: u64,
+    host: Option<crate::features::host::Handle>,
+    status_snapshot: Option<crate::features::host::Status>,
+    caption: Option<crate::ui::chrome::TitleBarAlert>,
+    ended: Option<EndNotice>,
 }
 impl Center {
     pub fn new(ctx: &egui::Context) -> Self {
@@ -264,14 +274,14 @@ impl Center {
             view: Default::default(),
             alive: Default::default(),
             opening: Default::default(),
-            generation: 0,
+            generations: [0; 2],
             mode_revision: 0,
             claimed: HashSet::new(),
             preview: HashSet::new(),
-            feedback: None,
-            assist_error: None,
-            ended: EndNotices::default(),
-            last_source: None,
+            feedback: [None, None],
+            assist_error: [None, None],
+            ended: Default::default(),
+            last_source: [None, None],
         }
     }
     pub fn set_mode(&mut self, mode: Mode) {
@@ -285,8 +295,8 @@ impl Center {
         self.dismissed.clear();
         self.preview = self.cards.iter().map(|c| c.ticket.clone()).collect();
     }
-    pub fn report(&mut self, error: String) {
-        self.feedback = Some((error, chrono::Utc::now().timestamp() + 10));
+    pub fn report(&mut self, edition: Edition, error: String) {
+        self.feedback[edition.index()] = Some((error, chrono::Utc::now().timestamp() + 10));
     }
     pub fn available(&self) -> bool {
         !self.cards.is_empty()
@@ -314,14 +324,7 @@ impl Center {
             allow: action.verb == Verb::Allow,
         })
     }
-    fn update(
-        &mut self,
-        generation: u64,
-        host: Option<&crate::features::host::Handle>,
-        status_snapshot: Option<crate::features::host::Status>,
-        caption: Option<crate::ui::chrome::TitleBarAlert>,
-        ended: Option<EndNotice>,
-    ) {
+    fn update(&mut self, dual: bool, inputs: Vec<EditionNoticeInput>) {
         for event in self.worker.events.try_iter() {
             match event {
                 worker::Event::Mode(mode, revision) => {
@@ -332,193 +335,223 @@ impl Center {
                 worker::Event::Error(error) => self.error = error,
             }
         }
-        if generation != self.generation {
-            self.generation = generation;
-            self.keys.clear();
-            self.dismissed.clear();
-            self.claimed.clear();
-            self.preview.clear();
-            self.feedback = None;
-            self.assist_error = None;
-            self.targets.clear();
-            self.ended = EndNotices::default();
-            self.last_source = None;
-        }
-        if host.is_none() {
-            self.feedback = None;
-            self.assist_error = None;
-            self.ended = EndNotices::default();
-            self.last_source = None;
-        }
         let now = chrono::Utc::now().timestamp();
-        let disconnect = status_snapshot
-            .as_ref()
-            .and_then(|s| s.disconnect_target())
-            .map(str::to_owned);
         let mut items = Vec::new();
-        if let Some(host) = host {
-            let ended = ended.map(|mut notice| {
-                if let Some((peer, source)) = &self.last_source
-                    && *peer == notice.peer
-                {
-                    notice.card.body = source.clone();
-                }
-                notice
-            });
-            self.ended.observe(ended, now);
-            let snapshot = host.assistance.snapshot();
-            if snapshot.error != self.assist_error {
-                self.assist_error = snapshot.error.clone();
-                if let Some(error) = snapshot.error {
-                    self.report(error);
-                }
+        for input in inputs {
+            let edition = input.edition;
+            let idx = edition.index();
+            let generation = input.generation;
+            let prefix = format!("{}:", edition.code());
+            if generation != self.generations[idx] {
+                self.generations[idx] = generation;
+                self.keys.retain(|k, _| !k.starts_with(&prefix));
+                self.targets.retain(|_, t| t.edition != edition);
+                self.feedback[idx] = None;
+                self.assist_error[idx] = None;
+                self.ended[idx] = EndNotices::default();
+                self.last_source[idx] = None;
             }
-            if let Some(p) = snapshot.pending.filter(|p| p.expires_at > now) {
-                let key = format!("confirm:{}", p.token);
-                items.push((
-                    key,
-                    Card {
-                        disconnect: None,
-                        ticket: String::new(),
-                        title: "远程协助请求".into(),
-                        body: clean(&p.name),
-                        detail: if p.responding {
-                            "正在提交处理结果…".into()
-                        } else {
-                            "请求查看画面并控制键鼠，本次允许后免输验证码。".into()
-                        },
-                        expires_at: p.expires_at,
-                        confirmation: true,
-                        busy: p.responding,
-                        connected: false,
-                        terminal: false,
-                        local_terminal: false,
-                        transfer: None,
-                    },
-                    Some(p),
-                ));
-            } else if let Some(a) = snapshot.attempt.filter(|p| p.expires_at > now) {
-                items.push((
-                    format!("attempt:{}", a.id),
-                    Card {
-                        disconnect: None,
-                        ticket: String::new(),
-                        title: "收到远程连接尝试".into(),
-                        body: "对方正在申请连接这台电脑。".into(),
-                        detail: if a.verifying {
-                            "正在校验验证码，尚未建立控制会话。".into()
-                        } else {
-                            "等待对方继续连接，当前尚未获得控制权限。".into()
-                        },
-                        expires_at: a.expires_at,
-                        confirmation: false,
-                        busy: false,
-                        connected: false,
-                        terminal: false,
-                        local_terminal: false,
-                        transfer: None,
-                    },
-                    None,
-                ));
+            if input.host.is_none() {
+                self.feedback[idx] = None;
+                self.assist_error[idx] = None;
+                self.ended[idx] = EndNotices::default();
+                self.last_source[idx] = None;
             }
-            if let Some(caption) = caption {
-                let status = status_snapshot.as_ref().expect("host snapshot");
-                let key = status
-                    .connection
-                    .as_ref()
-                    .map(|c| format!("active:{}:{}:{}", c.client_id, c.device_id, c.session_id))
-                    .unwrap_or_else(|| "active".into());
-                let terminal = status.connection.as_ref().is_some_and(|c| c.terminal);
-                let local_terminal =
-                    terminal && status.connection.as_ref().is_some_and(|c| c.local_terminal);
-                let title = if status
-                    .connection
-                    .as_ref()
-                    .is_some_and(|c| c.observation_lost)
-                {
-                    "正在确认被控状态"
-                } else if status.connected && local_terminal {
-                    "对方接入了你本机的终端会话"
-                } else if status.connected && terminal {
-                    "正在被远程访问终端"
-                } else if status.connected {
-                    "正在被远程访问"
+            let disconnect = input
+                .status_snapshot
+                .as_ref()
+                .and_then(|s| s.disconnect_target())
+                .map(str::to_owned);
+            let title_prefix = |base: &str| -> String {
+                if dual {
+                    format!("{} · {base}", edition.label())
                 } else {
-                    "远程连接暂时中断"
-                };
-                // A terminal is not a screen being watched: say what the
-                // other side can do, next to how long it has been connected.
-                let detail = if local_terminal {
-                    format!("对方能看到并操作你在本机打开的终端 · {}", caption.duration)
-                } else if terminal {
-                    format!("终端访问，对方可在本机执行命令 · {}", caption.duration)
-                } else {
-                    caption.duration
-                };
-                if status.connected
-                    && !status
+                    base.into()
+                }
+            };
+            if let Some(host) = input.host {
+                let ended = input.ended.map(|mut notice| {
+                    if let Some((peer, source)) = &self.last_source[idx]
+                        && *peer == notice.peer
+                    {
+                        notice.card.body = source.clone();
+                    }
+                    notice
+                });
+                self.ended[idx].observe(ended, now);
+                let snapshot = host.assistance.snapshot();
+                if snapshot.error != self.assist_error[idx] {
+                    self.assist_error[idx] = snapshot.error.clone();
+                    if let Some(error) = snapshot.error {
+                        self.report(edition, error);
+                    }
+                }
+                if let Some(p) = snapshot.pending.filter(|p| p.expires_at > now) {
+                    let key = format!("{prefix}confirm:{}", p.token);
+                    items.push((
+                        edition,
+                        generation,
+                        key,
+                        Card {
+                            disconnect: None,
+                            ticket: String::new(),
+                            title: title_prefix("远程协助请求"),
+                            body: clean(&p.name),
+                            detail: if p.responding {
+                                "正在提交处理结果…".into()
+                            } else {
+                                "请求查看画面并控制键鼠，本次允许后免输验证码。".into()
+                            },
+                            expires_at: p.expires_at,
+                            confirmation: true,
+                            busy: p.responding,
+                            connected: false,
+                            terminal: false,
+                            local_terminal: false,
+                            transfer: None,
+                        },
+                        Some(p),
+                    ));
+                } else if let Some(a) = snapshot.attempt.filter(|p| p.expires_at > now) {
+                    items.push((
+                        edition,
+                        generation,
+                        format!("{prefix}attempt:{}", a.id),
+                        Card {
+                            disconnect: None,
+                            ticket: String::new(),
+                            title: title_prefix("收到远程连接尝试"),
+                            body: "对方正在申请连接这台电脑。".into(),
+                            detail: if a.verifying {
+                                "正在校验验证码，尚未建立控制会话。".into()
+                            } else {
+                                "等待对方继续连接，当前尚未获得控制权限。".into()
+                            },
+                            expires_at: a.expires_at,
+                            confirmation: false,
+                            busy: false,
+                            connected: false,
+                            terminal: false,
+                            local_terminal: false,
+                            transfer: None,
+                        },
+                        None,
+                    ));
+                }
+                if let Some(caption) = input.caption {
+                    let status = input.status_snapshot.as_ref().expect("host snapshot");
+                    let key = status
+                        .connection
+                        .as_ref()
+                        .map(|c| {
+                            format!(
+                                "{prefix}active:{}:{}:{}",
+                                c.client_id, c.device_id, c.session_id
+                            )
+                        })
+                        .unwrap_or_else(|| format!("{prefix}active"));
+                    let terminal = status.connection.as_ref().is_some_and(|c| c.terminal);
+                    let local_terminal =
+                        terminal && status.connection.as_ref().is_some_and(|c| c.local_terminal);
+                    let base_title = if status
                         .connection
                         .as_ref()
                         .is_some_and(|c| c.observation_lost)
-                {
-                    self.last_source = Some((key.clone(), clean(&caption.source)));
+                    {
+                        "正在确认被控状态"
+                    } else if status.connected && local_terminal {
+                        "对方接入了你本机的终端会话"
+                    } else if status.connected && terminal {
+                        "正在被远程访问终端"
+                    } else if status.connected {
+                        "正在被远程访问"
+                    } else {
+                        "远程连接暂时中断"
+                    };
+                    let detail = if local_terminal {
+                        format!("对方能看到并操作你在本机打开的终端 · {}", caption.duration)
+                    } else if terminal {
+                        format!("终端访问，对方可在本机执行命令 · {}", caption.duration)
+                    } else {
+                        caption.duration
+                    };
+                    if status.connected
+                        && !status
+                            .connection
+                            .as_ref()
+                            .is_some_and(|c| c.observation_lost)
+                    {
+                        self.last_source[idx] = Some((key.clone(), clean(&caption.source)));
+                    }
+                    items.push((
+                        edition,
+                        generation,
+                        key,
+                        Card {
+                            disconnect: disconnect.clone(),
+                            ticket: String::new(),
+                            title: title_prefix(base_title),
+                            body: clean(&caption.source),
+                            detail,
+                            expires_at: 0,
+                            confirmation: false,
+                            busy: false,
+                            connected: status.connected,
+                            terminal,
+                            local_terminal,
+                            transfer: None,
+                        },
+                        None,
+                    ));
                 }
+            }
+            if let Some(snapshot) = input.status_snapshot {
+                for (key, mut card) in files::cards(snapshot.file_transfers, now) {
+                    if card.transfer.as_ref().is_some_and(|t| t.progress.is_some()) {
+                        card.disconnect = disconnect.clone();
+                    }
+                    if dual {
+                        card.title = format!("{} · {}", edition.label(), card.title);
+                    }
+                    items.push((edition, generation, format!("{prefix}{key}"), card, None));
+                }
+            }
+            if let Some(notice) = &self.ended[idx].current {
+                let mut card = notice.card.clone();
+                if dual {
+                    card.title = format!("{} · {}", edition.label(), card.title);
+                }
+                items.push((edition, generation, format!("{prefix}ended:{}", notice.id), card, None));
+            }
+            if let Some((error, until)) = self.feedback[idx].as_ref().filter(|(_, until)| *until > now)
+            {
                 items.push((
-                    key,
+                    edition,
+                    generation,
+                    format!("{prefix}feedback:{until}"),
                     Card {
-                        disconnect: disconnect.clone(),
+                        disconnect: None,
                         ticket: String::new(),
-                        title: title.into(),
-                        body: clean(&caption.source),
-                        detail,
-                        expires_at: 0,
+                        title: title_prefix("远程协助提示"),
+                        body: clean(error),
+                        detail: "请查看当前请求状态。".into(),
+                        expires_at: *until,
                         confirmation: false,
                         busy: false,
-                        connected: status.connected,
-                        terminal,
-                        local_terminal,
+                        connected: false,
+                        terminal: false,
+                        local_terminal: false,
                         transfer: None,
                     },
                     None,
                 ));
             }
         }
-        if let Some(snapshot) = status_snapshot {
-            for (key, mut card) in files::cards(snapshot.file_transfers, now) {
-                if card.transfer.as_ref().is_some_and(|t| t.progress.is_some()) {
-                    card.disconnect = disconnect.clone();
-                }
-                items.push((key, card, None));
-            }
-        }
-        if let Some(notice) = &self.ended.current {
-            items.push((format!("ended:{}", notice.id), notice.card.clone(), None));
-        }
-        if let Some((error, until)) = self.feedback.as_ref().filter(|(_, until)| *until > now) {
-            items.push((
-                format!("feedback:{until}"),
-                Card {
-                    disconnect: None,
-                    ticket: String::new(),
-                    title: "远程协助提示".into(),
-                    body: clean(error),
-                    detail: "请查看当前请求状态。".into(),
-                    expires_at: *until,
-                    confirmation: false,
-                    busy: false,
-                    connected: false,
-                    terminal: false,
-                    local_terminal: false,
-                    transfer: None,
-                },
-                None,
-            ));
-        }
-        let valid: HashSet<_> = items.iter().map(|(key, _, _)| key.clone()).collect();
+        let valid: HashSet<_> = items.iter().map(|(_, _, key, _, _)| key.clone()).collect();
         self.keys.retain(|key, _| valid.contains(key));
         let mut cards = Vec::new();
         let mut targets = HashMap::new();
-        for (key, mut card, request) in items {
+        for (edition, generation, key, mut card, request) in items {
             let ticket = self
                 .keys
                 .entry(key)
@@ -532,6 +565,7 @@ impl Center {
             targets.insert(
                 ticket,
                 Target {
+                    edition,
                     disconnect: card.disconnect.clone(),
                     folder: card.transfer.as_ref().and_then(|t| t.folder.clone()),
                     generation,
@@ -684,83 +718,105 @@ impl App for Popup {
 }
 impl DeviceCenterApp {
     pub(super) fn tick_notifications(&mut self) {
-        let host = if self.exit_requested || self.logout_pending {
-            None
-        } else {
-            self.host.as_ref()
-        };
-        let snapshot = host.map(|h| h.status());
-        let caption = snapshot.as_ref().and_then(|status| {
-            super::controlled_caption::caption(status, self.devices.as_ref(), self.catalog.as_ref())
-        });
-        let ended = snapshot
-            .as_ref()
-            .and_then(|s| s.ended_connection.clone())
-            .map(|end| {
-                let seconds = end.connection.elapsed_seconds.unwrap_or(0);
-                let terminal = end.connection.terminal;
-                let peer = format!(
-                    "active:{}:{}:{}",
-                    end.connection.client_id, end.connection.device_id, end.connection.session_id
-                );
-                let status = crate::features::host::Status {
-                    connected: true,
-                    session_active: true,
-                    assistance: end.assistance,
-                    connection: Some(end.connection),
-                    ..Default::default()
+        let dual = self.dual_enabled();
+        let inputs: Vec<_> = Edition::ALL
+            .into_iter()
+            .filter(|edition| self.is_edition_enabled(*edition))
+            .map(|edition| {
+                let state = self.edition_state(edition);
+                let host = if self.exit_requested || state.logout_pending {
+                    None
+                } else {
+                    state.host.as_ref()
                 };
-                let source = super::controlled_caption::caption(
-                    &status,
-                    self.devices.as_ref(),
-                    self.catalog.as_ref(),
-                )
-                .map(|c| c.source)
-                .unwrap_or_else(|| "远程设备".into());
-                EndNotice {
-                    id: end.id,
-                    peer,
-                    card: Card {
-                        disconnect: None,
-                        ticket: String::new(),
-                        title: if terminal {
-                            "终端连接已结束"
-                        } else {
-                            "远程连接已结束"
+                let status_snapshot = host.map(|h| h.status());
+                let caption = status_snapshot.as_ref().and_then(|status| {
+                    super::controlled_caption::caption(
+                        status,
+                        state.devices.as_ref(),
+                        state.catalog.as_ref(),
+                    )
+                });
+                let ended = status_snapshot
+                    .as_ref()
+                    .and_then(|s| s.ended_connection.clone())
+                    .map(|end| {
+                        let seconds = end.connection.elapsed_seconds.unwrap_or(0);
+                        let terminal = end.connection.terminal;
+                        let peer = format!(
+                            "active:{}:{}:{}",
+                            end.connection.client_id,
+                            end.connection.device_id,
+                            end.connection.session_id
+                        );
+                        let status = crate::features::host::Status {
+                            connected: true,
+                            session_active: true,
+                            assistance: end.assistance,
+                            connection: Some(end.connection),
+                            ..Default::default()
+                        };
+                        let source = super::controlled_caption::caption(
+                            &status,
+                            state.devices.as_ref(),
+                            state.catalog.as_ref(),
+                        )
+                        .map(|c| c.source)
+                        .unwrap_or_else(|| "远程设备".into());
+                        EndNotice {
+                            id: end.id,
+                            peer,
+                            card: Card {
+                                disconnect: None,
+                                ticket: String::new(),
+                                title: if terminal {
+                                    "终端连接已结束"
+                                } else {
+                                    "远程连接已结束"
+                                }
+                                .into(),
+                                body: clean(&source),
+                                detail: format!(
+                                    "本次连接 {}",
+                                    super::controlled_caption::duration(seconds)
+                                ),
+                                expires_at: end.ended_at.saturating_add(10),
+                                confirmation: false,
+                                busy: false,
+                                connected: false,
+                                terminal: false,
+                                local_terminal: false,
+                                transfer: None,
+                            },
                         }
-                        .into(),
-                        body: clean(&source),
-                        detail: format!(
-                            "本次连接 {}",
-                            super::controlled_caption::duration(seconds)
-                        ),
-                        expires_at: end.ended_at.saturating_add(10),
-                        confirmation: false,
-                        busy: false,
-                        connected: false,
-                        terminal: false,
-                        local_terminal: false,
-                        transfer: None,
-                    },
+                    });
+                EditionNoticeInput {
+                    edition,
+                    generation: state.login_generation,
+                    host: host.cloned(),
+                    status_snapshot,
+                    caption,
+                    ended,
                 }
-            });
-        self.notifications
-            .update(self.login_generation, host, snapshot, caption, ended);
+            })
+            .collect();
+        self.notifications.update(dual, inputs);
         while let Ok(action) = self.notifications.events.try_recv() {
             let Some(target) = self.notifications.targets.get(&action.ticket) else {
                 continue;
             };
-            if target.generation != self.login_generation
-                || self.exit_requested
-                || self.logout_pending
-            {
+            let target_edition = target.edition;
+            let current_generation = self.edition_state(target_edition).login_generation;
+            let logout_pending = self.edition_state(target_edition).logout_pending;
+            if target.generation != current_generation || self.exit_requested || logout_pending {
                 continue;
             }
             match action.verb {
                 Verb::Disconnect => {
-                    if let (Some(session), Some(host)) =
-                        (target.disconnect.as_deref(), self.host.as_ref())
-                    {
+                    if let (Some(session), Some(host)) = (
+                        target.disconnect.as_deref(),
+                        self.edition_state(target_edition).host.as_ref(),
+                    ) {
                         host.disconnect_session(session);
                     }
                 }
@@ -778,17 +834,19 @@ impl DeviceCenterApp {
                     );
                 }
                 Verb::Allow | Verb::Reject => {
-                    if let Some(answer) = self.notifications.claim(&action, self.login_generation) {
+                    if let Some(answer) = self.notifications.claim(&action, current_generation) {
                         if self
                             .worker
                             .commands
                             .send(super::messages::GuiCommand::HostAssist {
-                                generation: self.login_generation,
+                                edition: target_edition,
+                                generation: current_generation,
                                 action: answer,
                             })
                             .is_err()
                         {
-                            self.notifications.error = Some("协助后台已停止".into());
+                            self.notifications
+                                .report(target_edition, "协助后台已停止".into());
                         }
                     }
                 }

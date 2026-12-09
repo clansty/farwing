@@ -1,5 +1,6 @@
 //! Login-page host lifetime, independent of QR/SMS attempt lifetimes.
 use super::*;
+use crate::account::edition::Edition;
 use crate::session::{device_session::DeviceHandle, host_client::HostClient};
 
 pub(super) struct Guest {
@@ -29,7 +30,13 @@ impl Guest {
         }
         self.shown = None;
     }
-    pub async fn poll(&mut self, device: DeviceHandle, generation: u64, events: &Sender<GuiEvent>) {
+    pub async fn poll(
+        &mut self,
+        edition: Edition,
+        device: DeviceHandle,
+        generation: u64,
+        events: &Sender<GuiEvent>,
+    ) {
         if self.presence.as_ref().is_some_and(|p| p.task.is_finished()) {
             let result = self.presence.take().unwrap().task.await;
             self.blocked = result
@@ -49,7 +56,7 @@ impl Guest {
                 );
             }
             if let Ok(Err(error)) = result {
-                tracing::warn!(%error,"guest presence ended");
+                tracing::warn!(?edition, %error, "guest presence ended");
             }
             self.close().await;
             self.retry_at = Instant::now() + std::time::Duration::from_secs(3);
@@ -69,7 +76,12 @@ impl Guest {
         if let Some(client) = &self.client {
             client.host.assistance.touch_ui();
             if self.shown != Some(generation) {
-                let _ = events.send(GuiEvent::Host(generation, client.host.clone(), None));
+                let _ = events.send(GuiEvent::Host(
+                    edition,
+                    generation,
+                    client.host.clone(),
+                    None,
+                ));
                 self.shown = Some(generation);
             }
         }

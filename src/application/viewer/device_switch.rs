@@ -157,8 +157,11 @@ impl DeviceSwitcher {
         let takeover = super::mutex_lock(&self.state).takeover.clone();
         if let Some((owner, device)) = takeover
             && owner == window
-            && let Some(confirmed) =
-                crate::session::controller::takeover::confirmation(&response.ctx, &device)
+            && let Some(confirmed) = crate::session::controller::takeover::confirmation(
+                &response.ctx,
+                self.client.edition(),
+                &device,
+            )
         {
             super::mutex_lock(&self.state).takeover = None;
             if confirmed {
@@ -217,6 +220,7 @@ impl DeviceSwitcher {
                                 let selected = device.device_id == self.current;
                                 let already_viewing =
                                     crate::session::controller::gui_connection_activity(
+                                        self.client.edition(),
                                         &self.client.device_id(),
                                         &device.device_id,
                                     )
@@ -250,6 +254,7 @@ impl DeviceSwitcher {
                                 };
                                 let device_status =
                                     crate::application::app::device_status::connection_status(
+                                        self.client.edition(),
                                         device,
                                         &self.client.device_id(),
                                     );

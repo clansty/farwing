@@ -19,6 +19,7 @@ pub(super) struct PowerProgress {
 }
 
 pub(super) struct PendingPower {
+    pub edition: Edition,
     pub id: String,
     pub action: PowerAction,
     pub saw_offline: bool,
@@ -64,18 +65,21 @@ impl PowerProgress {
 }
 
 impl DeviceCenterApp {
-    pub(super) fn power_available(&self, device: &DeviceInfo, action: PowerAction) -> Result<()> {
-        if self.mutation_pending || self.logout_pending || self.login_running {
+    pub(super) fn power_available(
+        &self,
+        edition: Edition,
+        device: &DeviceInfo,
+        action: PowerAction,
+    ) -> Result<()> {
+        let state = self.edition_state(edition);
+        if state.mutation_pending || state.logout_pending || state.login_running {
             anyhow::bail!("正在处理账号或设备操作");
         }
-        if self
-            .power_progress
-            .get(&device.device_id)
-            .is_some_and(|p| p.waiting)
-        {
+        let key = DeviceKey::new(edition, &device.device_id);
+        if self.power_progress.get(&key).is_some_and(|p| p.waiting) {
             anyhow::bail!("正在等待该设备的电源操作结果");
         }
-        let catalog = self.catalog.as_ref().context("等待完整设备清单")?;
+        let catalog = state.catalog.as_ref().context("等待完整设备清单")?;
         if device.device_id == catalog.groups.current_device_id
             || !catalog
                 .groups
@@ -88,17 +92,21 @@ impl DeviceCenterApp {
         action.check(device, &catalog.features)
     }
 
-    pub(super) fn accept_power(&mut self, accepted: AcceptedPower) {
+    pub(super) fn accept_power(&mut self, edition: Edition, accepted: AcceptedPower) {
         let saw_offline = self.pending_power.take().is_some_and(|p| {
-            p.id == accepted.device.device_id && p.action == accepted.action && p.saw_offline
+            p.edition == edition
+                && p.id == accepted.device.device_id
+                && p.action == accepted.action
+                && p.saw_offline
         });
+        let key = DeviceKey::new(edition, &accepted.device.device_id);
         let auto_connect = self
             .power_auto_connect
             .take()
-            .is_some_and(|id| id == accepted.device.device_id);
+            .is_some_and(|target| target == key);
         let message = accepted.receipt.summary(accepted.action);
         self.power_progress.insert(
-            accepted.device.device_id.clone(),
+            key,
             PowerProgress {
                 device: accepted.device,
                 action: accepted.action,
@@ -110,34 +118,42 @@ impl DeviceCenterApp {
             },
         );
         // A device push may arrive before the HTTP acknowledgement.
-        if let Some(devices) = &self.devices {
-            for progress in self.power_progress.values_mut() {
-                progress.observe(devices);
+        if let Some(devices) = &self.editions[edition.index()].devices {
+            for (progress_key, progress) in &mut self.power_progress {
+                if progress_key.edition == edition {
+                    progress.observe(devices);
+                }
             }
         }
     }
 
     /// 收集这一轮设备清单里「刚刚上线且约好了自动连接」的设备。
-    pub(super) fn observe_power(&mut self, devices: &DeviceList) -> Vec<String> {
-        if let Some(pending) = &mut self.pending_power {
+    pub(super) fn observe_power(
+        &mut self,
+        edition: Edition,
+        devices: &DeviceList,
+    ) -> Vec<DeviceKey> {
+        if let Some(pending) = &mut self.pending_power
+            && pending.edition == edition
+        {
             pending.saw_offline |= devices
                 .my_binded_devices
                 .iter()
                 .any(|d| d.device_id == pending.id && d.status == "DISCONNECTED");
         }
         let mut back_online = Vec::new();
-        for progress in self.power_progress.values_mut() {
-            if progress.observe(devices) {
-                back_online.push(progress.device.device_id.clone());
+        for (key, progress) in &mut self.power_progress {
+            if key.edition == edition && progress.observe(devices) {
+                back_online.push(key.clone());
             }
         }
         back_online
     }
 
     /// 重启完成后替用户发起连接；设备清单刚更新过，选中项可以安全改写。
-    pub(super) fn auto_connect_after_power(&mut self, back_online: &[String]) {
-        for id in back_online {
-            self.selected_device_id = Some(id.clone());
+    pub(super) fn auto_connect_after_power(&mut self, back_online: &[DeviceKey]) {
+        for key in back_online {
+            self.selected_device = Some(key.clone());
             self.start_viewer_mode(LaunchMode::Desktop);
             // 接管确认一次只能问一台，剩下的等这一轮处理完再说。
             if self.takeover_confirmation.is_some() {

@@ -4,11 +4,20 @@ use crate::ui::chrome::TitleBarAlert;
 
 impl DeviceCenterApp {
     pub(super) fn controlled_caption(&self) -> Option<TitleBarAlert> {
-        caption(
-            &self.host.as_ref()?.status(),
-            self.devices.as_ref(),
-            self.catalog.as_ref(),
-        )
+        let dual = self.dual_enabled();
+        for edition in self.enabled_editions() {
+            let state = self.edition_state(edition);
+            let Some(host) = state.host.as_ref() else {
+                continue;
+            };
+            if let Some(mut alert) = caption(&host.status(), state.devices.as_ref(), state.catalog.as_ref()) {
+                if dual {
+                    alert.source = format!("{} · {}", edition.label(), alert.source);
+                }
+                return Some(alert);
+            }
+        }
+        None
     }
 }
 
