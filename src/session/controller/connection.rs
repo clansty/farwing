@@ -124,6 +124,8 @@ impl ResolvedConnection {
         }
         if self.assist.is_none()
             && let Some(session) = shared::get(&key)
+            && let Some(mut connection) =
+                ControllerConnection::try_from_shared(session, self.profile, true)?
         {
             let _membership_slot = cancellable(cancel, async {
                 Ok(self.client.membership.connecting.lock().await)
@@ -138,7 +140,6 @@ impl ResolvedConnection {
                 );
             }
             self.takeover = None;
-            let mut connection = ControllerConnection::from_shared(session, self.profile, true)?;
             let session = Arc::clone(&connection.forwarder.session);
             let setup = async {
                 let handle = connection.stream_control_handle();

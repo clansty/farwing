@@ -241,8 +241,9 @@ impl ControllerConnection {
         }
         if !dedicated
             && let Some(session) = shared::get(&key)
+            && let Some(connection) = Self::try_from_shared(session, profile, false)?
         {
-            return Self::from_shared(session, profile, false);
+            return Ok(connection);
         }
         // 设备已经被本机自己占着（比如桌面看着、再开终端，或终端连着、再开桌面）时
         // 不算「别人在用」，不要接管：接管会把本机先前那条会话踢掉。
@@ -331,6 +332,22 @@ impl ControllerConnection {
             shared::register(key, &connection.forwarder.session, client.ended());
         }
         Ok(connection)
+    }
+    fn try_from_shared(
+        session: Arc<shared::Session>,
+        profile: ConnectionMediaProfile,
+        viewing: bool,
+    ) -> Result<Option<Self>> {
+        let Some(forwarder) = session.try_lease(viewing)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            peer: Arc::clone(&session.peer),
+            forwarder,
+            profile,
+            preference_writer: None,
+            local_preference_writer: None,
+        }))
     }
     fn from_shared(
         session: Arc<shared::Session>,
@@ -693,12 +710,17 @@ impl ControllerConnection {
         );
         let sync = session.peer.stream_control_handle();
         let ended = session.end_waiter();
-        let close_on_sleep = Arc::clone(&session);
+        // 仅持弱引用，避免后台监听任务阻止 Session 生命周期随最后一个租约结束。
+        let close_on_sleep = Arc::downgrade(&session);
         tokio::spawn(async move {
             tokio::select! {
                 _ = ended => {}
                 _ = sync.synchronize_entitlements() => {}
-                _ = awake.interrupted() => close_on_sleep.request_close(),
+                _ = awake.interrupted() => {
+                    if let Some(session) = close_on_sleep.upgrade() {
+                        session.request_close();
+                    }
+                }
             }
         });
         Self::from_shared(
@@ -894,13 +916,13 @@ impl ControllerConnection {
             // wait. A shared file/port session must not keep a closing viewer's
             // microphone alive while screen-stop messages are backpressured.
             handle.set_viewing_enabled(false);
-            if Arc::strong_count(&self.forwarder.session) > 1 {
+            if self.forwarder.session.has_other_leases() {
                 for screen in handle.snapshot().screens {
                     let _ = handle.set_screen_capture(screen.id, false).await;
                 }
             }
         }
-        let result = if Arc::strong_count(&self.forwarder.session) == 1 {
+        let result = if self.forwarder.release() {
             self.stream_control_handle().audio().suspend();
             self.forwarder.session.request_close();
             self.forwarder.session.ended().await

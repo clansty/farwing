@@ -822,6 +822,7 @@ impl SignalSession {
             tokio::sync::mpsc::unbounded_channel::<SlotEvent>();
         let mut slots: Vec<Slot> = Vec::new();
         let mut ever_attached = false;
+        let mut last_detached_ended: Option<oneshot::Sender<Result<()>>> = None;
         let mut next_key_check = tokio::time::Instant::now() + RECONNECT_KEY_CHECK_INTERVAL;
         let mut pending_key_refresh: Option<(u64, tokio::time::Instant)> = None;
         let mut network_switch_check = tokio::time::interval_at(
@@ -946,11 +947,17 @@ impl SignalSession {
                                 if let Err(error) = slot.peer.close().await {
                                     tracing::warn!(%error, "room session teardown failed");
                                 }
+                                if ever_attached && slots.is_empty() {
+                                    // 最后一路需等信令 socket 完成 leave/Close 并取消 room_done 后再通知上层，
+                                    // 避免上层立即刷新设备列表或重连时撞上尚未关闭的房间。
+                                    last_detached_ended = slot.ended.take();
+                                    self.transport.set_controlling(false);
+                                    break Ok(());
+                                }
                                 if let Some(ended) = slot.ended.take() {
                                     let _ = ended.send(Ok(()));
                                 }
-                            }
-                            if ever_attached && slots.is_empty() {
+                            } else if ever_attached && slots.is_empty() {
                                 self.transport.set_controlling(false);
                                 break Ok(());
                             }
@@ -1287,7 +1294,12 @@ impl SignalSession {
             let _ = slot.peer.close().await;
         }
         self.transport.set_controlling(false);
-        self.graceful_close().await?;
+        let close_result = self.graceful_close().await;
+        drop(_done);
+        if let Some(ended) = last_detached_ended.take() {
+            let _ = ended.send(Ok(()));
+        }
+        close_result?;
         result
     }
 
