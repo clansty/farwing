@@ -280,6 +280,13 @@ strip = "debuginfo"
 # Decoder workers rely on unwinding to contain failures and release resources.
 panic = "unwind"
 
+# 本地迭代用：继承 release 的优化设置，但开启并行代码生成与增量编译，
+# 产物输出到 target/fast/；正式发包仍走 release。
+[profile.fast]
+inherits = "release"
+codegen-units = 256
+incremental = true
+
 [profile.release.package.openuuyc]
 # Optimize application glue for size without changing decoder/DSP dependencies.
 opt-level = "s"

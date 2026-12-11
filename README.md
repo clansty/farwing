@@ -128,7 +128,7 @@ cargo build --release
 ./target/release/OpenUUYC gui
 ```
 
-`cargo dist` 只用于 Windows 打包，Linux 直接用 `cargo build`。
+`cargo dist` 只用于 Windows 打包，Linux 直接用 `cargo build`。本地开发迭代可用 `cargo fast`（产物在 `target/fast/`）与 `cargo fast-test`，保持与 `release` 一致的优化级别并开启并行代码生成与增量编译；正式打包仍使用 `release`。
 
 打包为 deb（GitHub Actions 的 “Linux deb” 工作流按 Debian 12 / Ubuntu 24.04 / Debian 13 / Ubuntu 26.04 各出一份，文件名带发行版后缀，选与你系统同代 FFmpeg 的那份；产物见运行页面的 Artifacts，打 `v*` 标签时附到 Release）。deb 的运行依赖钉的是构建机上的 FFmpeg soname 与 glibc，别的发行版装不上，所以不能一份通吃：
 

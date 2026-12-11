@@ -4,18 +4,30 @@
 # 产物没有 cargo dist 的自解压 launcher 外壳、没有签名，装包和自更新流程仍然只能在
 # Windows 上跑完整的 `cargo dist`。这一步踩过的坑记在 AGENTS_QA.md 里。
 #
-# 用法：./build-win.sh [--debug]     默认 release
+# 用法：./build-win.sh [--fast | --debug]     默认 release
 set -eu
 
 cd "$(dirname "$0")"
 
 TARGET=x86_64-pc-windows-msvc
-PROFILE_DIR=release
-BUILD_ARGS=--release
-if [ "${1:-}" = "--debug" ]; then
-    PROFILE_DIR=debug
-    BUILD_ARGS=
-fi
+case "${1:-}" in
+    "")
+        PROFILE_DIR=release
+        BUILD_ARGS="--release"
+        ;;
+    --fast)
+        PROFILE_DIR=fast
+        BUILD_ARGS="--profile fast"
+        ;;
+    --debug)
+        PROFILE_DIR=debug
+        BUILD_ARGS=""
+        ;;
+    *)
+        echo "用法：$0 [--fast | --debug]" >&2
+        exit 1
+        ;;
+esac
 
 missing=
 command -v cargo-xwin >/dev/null 2>&1 || missing="$missing cargo-xwin( cargo install cargo-xwin --locked )"

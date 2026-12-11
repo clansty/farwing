@@ -1,2 +1,7 @@
 [alias]
 dist = ["run", "--quiet", "--locked", "--manifest-path", "xtask/Cargo.toml", "--"]
+# 本地迭代：继承 release 优化但开并行代码生成与增量编译，产物在 target/fast/；
+# 正式打包仍使用 release（cargo dist / cargo deb / packaging/arch/build.sh）。
+fast = ["build", "--profile", "fast"]
+fast-run = ["run", "--profile", "fast"]
+fast-test = ["test", "--profile", "fast"]
