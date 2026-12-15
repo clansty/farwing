@@ -226,7 +226,7 @@ impl Grab {
     pub fn open(screen: &Screen, cursor: bool, size: (u32, u32)) -> Result<Self> {
         ensure!(!super::wayland_session(), "NvFBC 只支持 X11 会话");
         ensure!(
-            crate::media::encoding::nvenc::Api::load().is_ok(),
+            crate::media::encoding::nvenc::Api::load(crate::media::encoding::Codec::H264).is_ok(),
             "NVENC 不可用，NvFBC 画面无法直接编码"
         );
         let api = api()?;

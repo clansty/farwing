@@ -35,7 +35,7 @@ pub(crate) fn probe(
         (None, None) => bail!("尚未取得所选桌面画面"),
     };
     let mut candidates = Vec::new();
-    if crate::media::encoding::nvenc::Api::load().is_ok() {
+    if crate::media::encoding::nvenc::Api::load(Codec::H264).is_ok() {
         for codec in [Codec::H264, Codec::H265, Codec::Av1] {
             for chroma in [1, 3] {
                 let format = Format {
@@ -63,6 +63,7 @@ pub(crate) fn probe(
         target: 2_000_000,
         peak: 2_000_000,
         fps: 30,
+        observed_fps: 0,
         quality: 1,
         quality_target: QualityTarget {
             bitrate: 2_000_000,
@@ -407,6 +408,7 @@ mod tests {
             target: 2_000_000,
             peak: 2_000_000,
             fps: 30,
+            observed_fps: 0,
             quality: 1,
             quality_target: QualityTarget {
                 bitrate: 2_000_000,
@@ -481,6 +483,7 @@ mod tests {
             target: 4_000_000,
             peak: 4_000_000,
             fps: 30,
+            observed_fps: 0,
             quality: 1,
             quality_target: QualityTarget {
                 bitrate: 4_000_000,
@@ -578,6 +581,7 @@ mod throughput_tests {
             target: 20_000_000,
             peak: 20_000_000,
             fps: 60,
+            observed_fps: 0,
             quality: QUALITY,
             quality_target: crate::media::encoding::QualityTarget {
                 bitrate: 20_000_000,

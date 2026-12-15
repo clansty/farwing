@@ -49,6 +49,7 @@ pub(super) struct Metrics {
     pub encoded_bytes: u64,
     /// 本窗口最后一帧用的目标码率，用来判断关键帧是不是被码控压成糊的。
     pub bitrate: u32,
+    pub tier_changes: u64,
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -75,6 +76,7 @@ impl Default for Metrics {
             keyframe_bytes: 0,
             encoded_bytes: 0,
             bitrate: 0,
+            tier_changes: 0,
         }
     }
 }
@@ -107,7 +109,13 @@ impl Metrics {
         self.transfer_busy += stats.busy;
         self.coalesced_frames += stats.coalesced;
     }
-    pub fn report(&mut self, target_fps: u32, source_adapter: u64, encoder_adapter: u64) {
+    pub fn report(
+        &mut self,
+        target_fps: u32,
+        observed_fps: u32,
+        source_adapter: u64,
+        encoder_adapter: u64,
+    ) {
         let elapsed = self.started.elapsed();
         if elapsed < Duration::from_secs(5) {
             return;
@@ -115,6 +123,8 @@ impl Metrics {
         if self.capture.count != 0 {
             tracing::info!(
                 target_fps,
+                observed_fps,
+                tier_changes = self.tier_changes,
                 source_adapter,
                 encoder_adapter,
                 sample_ms = elapsed.as_millis(),

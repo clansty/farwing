@@ -123,6 +123,7 @@ mod tests {
             target: 20_000_000,
             peak: 20_000_000,
             fps: 30,
+            observed_fps: 0,
             quality: 4,
             quality_target: crate::media::encoding::QualityTarget {
                 bitrate: 20_000_000,
@@ -195,6 +196,7 @@ mod memory_tests {
             target: 20_000_000,
             peak: 20_000_000,
             fps: 60,
+            observed_fps: 0,
             quality: 4,
             quality_target: crate::media::encoding::QualityTarget {
                 bitrate: 20_000_000,

@@ -3167,7 +3167,7 @@ impl Player {
             );
             self.report("显示器操作失败", error);
         }
-        mutex_lock(&self.session.frame_queue).is_some()
+        !mutex_lock(&self.session.frame_queue).is_empty()
     }
 
     /// Take the newest decoded frame; the decoder already replaced any the

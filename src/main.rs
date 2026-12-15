@@ -161,6 +161,18 @@ enum Commands {
         #[arg(long, hide = true)]
         via_gui: bool,
     },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ProbeEncoders {
+        #[arg(long)]
+        adapter: u64,
+        #[arg(long)]
+        vendor: u32,
+        #[arg(long)]
+        gpu_compatibility: bool,
+        #[arg(long)]
+        software: bool,
+    },
     #[command(hide = true)]
     PluginVideoHost,
 
@@ -309,6 +321,21 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
+    }
+    #[cfg(windows)]
+    if let Commands::ProbeEncoders {
+        adapter,
+        vendor,
+        gpu_compatibility,
+        software,
+    } = &command
+    {
+        return openuuyc::application::probe_encoders(
+            *adapter,
+            *vendor,
+            *gpu_compatibility,
+            *software,
+        );
     }
     if matches!(command, Commands::Gui { .. }) && openuuyc::application::route_installed_gui()? {
         openuuyc::application::bootstrap::handoff();
@@ -461,6 +488,10 @@ fn main() -> Result<()> {
             } else {
                 openuuyc::application::terminal_attach(session.as_deref(), list, new)
             }
+        }
+        #[cfg(windows)]
+        Commands::ProbeEncoders { .. } => {
+            unreachable!("encoder probe worker is handled before application startup")
         }
         Commands::PluginVideoHost => openuuyc::plugins::video::host(),
         #[cfg(windows)]
@@ -616,6 +647,7 @@ fn internal_role(command: &Commands) -> bool {
         Commands::Service { .. } | Commands::GreeterGrant => true,
         #[cfg(windows)]
         Commands::Notification { .. }
+        | Commands::ProbeEncoders { .. }
         | Commands::Component { .. }
         | Commands::Service
         | Commands::HostResident { .. }

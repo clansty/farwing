@@ -503,6 +503,7 @@ mod tests {
             target: 24_000_000,
             peak: 24_000_000,
             fps: 30,
+            observed_fps: 0,
             quality: 4,
             quality_target: QualityTarget {
                 bitrate: 24_000_000,
@@ -736,6 +737,7 @@ mod tests {
             target: 24_000_000,
             peak: 24_000_000,
             fps: 30,
+            observed_fps: 0,
             quality: 4,
             quality_target: QualityTarget {
                 bitrate: 24_000_000,
