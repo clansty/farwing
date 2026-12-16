@@ -43,6 +43,7 @@ pub struct EditionProfile {
     pub streamer_sdk_version: &'static str,
     pub entitlements_public_key_pkcs1: &'static str,
     pub wallpaper_upload_host: &'static str,
+    pub screensaver_media_host_suffixes: &'static [&'static str],
     pub terms_url: &'static str,
     pub privacy_url: &'static str,
 }
@@ -59,11 +60,12 @@ const DOMESTIC_PROFILE: EditionProfile = EditionProfile {
     lang: "zh-CN",
     cnt: "zh-CN",
     client_version: crate::protocol::official_version::CLIENT,
-    client_version_code: "6652",
+    client_version_code: "7252",
     streamer_sdk_version: crate::protocol::official_version::SDK,
     // 4.48.1 / 4.50.0 权益响应验签 RSA 公钥（PKCS#1 DER Base64）
     entitlements_public_key_pkcs1: "MIIBCgKCAQEAxFwOA5SFhnnn3AbEa9IJt3dd7wuyMj3vuowmxM6xHogzjFY96OuwUmyGaBKd91nZla5/lbUZ/6rnsOQGo3TqBbiA4arexZULy129zwvTsA0jz6m6h/xjIxho3YkmAHKcK+AuGXPsy3r9fIqAqRx/VGB5vRtnJ0Hz/K1BZIUJgQAm0zhwqjPPTpQSgi7kWm61sNXwIrsYwetf1sZm0KEevUeBYZvkHCdFvTb0NqsS45VR+XaczUScssMdwkRJSIV8MAjdvx0ldM8u15HdynNUN7zFMuR7buqigCdJAhuVp+ZUFcXT34W05neUR8M4743qVU2Gn7HgpvTvQlyTzDYCGwIDAQAB",
     wallpaper_upload_host: "fp.ps.netease.com",
+    screensaver_media_host_suffixes: &["netease.com", "126.net", "127.net", "163.com", "163yun.com"],
     terms_url: "https://adl.netease.com/d/g/uuremote/c/licenseandservice?type=pc&direct=1",
     privacy_url: "https://adl.netease.com/d/g/uuremote/c/privacy?type=pc&direct=1",
 };
@@ -82,6 +84,7 @@ const INTERNATIONAL_PROFILE: EditionProfile = EditionProfile {
     // StarDesk 2.0.1.283 正式环境响应验签公钥（从 SubjectPublicKeyInfo 剥离算法头后的 PKCS#1 DER Base64，用于 ring RSA_PKCS1 验证）
     entitlements_public_key_pkcs1: "MIIBCgKCAQEAmhr/0NJK9xfOGhNiN0EGPpK/Kd3uyx1KOJF6WN2RnCEfRdogAw4uv6lOoJyLB0SvkPDlrpNUTIuMY9jbyrIINScVTYCm+T8aP546lJlz+EzV4n+989LC9LMMyB0oK3Gcr8uWi1gocrz+ed3frgko8UbfVurH1foHHfZu0ieskRownbEhpaoWhO4ej3OhPk5HyDHqy4qglCBr3OKfgjM2r8T2wZ9Lu7G7fZfSbrnqY31gyLHgwvdJnJiQnGOUKrMxRMOwehrLOV3YIfec2LCMT7s1nqQ137owscSgGGdiO5aSAUS3BaYRU+cCwNhOw3Nnq9jpYqtHB/7q/zZNw692QQIDAQAB",
     wallpaper_upload_host: "fp.guinfra.com",
+    screensaver_media_host_suffixes: &["guinfra.com", "stardesk.net"],
     terms_url: "https://www.stardesk.net/license/user-agreement",
     privacy_url: "https://www.stardesk.net/license/privacy-policy",
 };
@@ -333,6 +336,11 @@ mod tests {
             intl.entitlements_public_key_pkcs1
         );
         assert_ne!(cn.wallpaper_upload_host, intl.wallpaper_upload_host);
+        assert!(
+            cn.screensaver_media_host_suffixes
+                .iter()
+                .all(|s| !intl.screensaver_media_host_suffixes.contains(s))
+        );
         assert_ne!(cn.terms_url, intl.terms_url);
         assert_ne!(cn.privacy_url, intl.privacy_url);
     }

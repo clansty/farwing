@@ -827,7 +827,7 @@ impl DesktopWindow {
         sync_tray(self.tray.as_ref(), controlled, can_disconnect);
         let output = self.context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
-            super::chrome::resize_regions(ui, &self.window, |response, direction| {
+            if !super::chrome::resize_regions(ui, &self.window, |response, direction| {
                 super::chrome::update_nonmodal_window_resize(
                     &ctx,
                     &self.window,
@@ -836,7 +836,9 @@ impl DesktopWindow {
                     &mut self.window_resize,
                     None,
                 );
-            });
+            }) {
+                self.window_resize.cancel();
+            }
             if self.notification.is_none() && !self.floating && self.window.fullscreen().is_none() {
                 super::chrome::title_bar_panel_alert(
                     ui,

@@ -172,7 +172,7 @@ impl ResolvedConnection {
                         .feature_catalog()
                         .policy(self.target_platform, &self.target_version),
                 );
-                if matches!(self.target_platform, 1 | 4) {
+                if matches!(self.target_platform, 1 | 4 | 8) {
                     handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(
                         Arc::clone(&self.client),
                         self.target_device_id.clone(),
@@ -182,7 +182,20 @@ impl ResolvedConnection {
                         cancel,
                     ));
                 }
+                if self.assist.is_none() {
+                    handle.set_screensaver_context(
+                        Arc::clone(&self.client),
+                        self.target_device_id.clone(),
+                        cancel.clone(),
+                    );
+                }
                 store.restore_device(&handle).await;
+                match store.load_microphone().await {
+                    Ok(quality) => {
+                        handle.microphone().set_quality(quality)?;
+                    }
+                    Err(error) => handle.set_audio_persistence_error(Some(error.to_string())),
+                }
                 connection.preference_writer = Some(store.clone().bind(handle.clone()));
                 connection.local_preference_writer = Some(store.bind_local_preferences(handle));
                 connection.activate_viewing().await
@@ -190,9 +203,11 @@ impl ResolvedConnection {
             if let Err(error) =
                 cancellable(cancel, await_media_startup(session.ended(), setup)).await
             {
+                connection.stream_control_handle().clear_screensaver_context();
                 drop(session);
                 return Err(connection.close_after_startup_error(error).await);
             }
+            self.refresh_after_upgrade = false;
             return Ok(connection);
         }
         self.client.schedule_feature_refresh(true);
@@ -429,7 +444,14 @@ impl ResolvedConnection {
         if self.assist.is_none() {
             shared::register(key, &connection.forwarder.session, self.client.ended());
         }
-        if self.assist.is_none() && matches!(self.target_platform, 1 | 4) {
+        if self.assist.is_none() {
+            handle.set_screensaver_context(
+                Arc::clone(&self.client),
+                self.target_device_id.clone(),
+                cancel.clone(),
+            );
+        }
+        if self.assist.is_none() && matches!(self.target_platform, 1 | 4 | 8) {
             handle.set_remote_upgrade(crate::features::remote_upgrade::RemoteUpgrade::new(
                 Arc::clone(&self.client),
                 self.target_device_id.clone(),
@@ -509,7 +531,6 @@ pub(super) async fn resolve_saved_connection(
     }
     result
 }
-
 pub(super) async fn resolve_connection_with_client(
     client: Arc<AuthenticatedClient>,
     alias: &str,
@@ -556,7 +577,7 @@ pub(super) async fn resolve_connection_with_client(
     if let Some(reporter) = reporter {
         reporter(ConnectionProgress::background(background.clone()));
     }
-    if !matches!(device.platform, 1 | 4) {
+    if !matches!(device.platform, 1 | 4 | 8) {
         bail!("this device type is for account management only");
     }
     if !device.is_connected() {

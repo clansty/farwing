@@ -13,8 +13,9 @@ struct End {
 
 #[derive(Default)]
 struct LeaseState {
-    count: usize,
+    leases: usize,
     closing: bool,
+    pool_key: Option<String>,
 }
 
 impl LeaseState {
@@ -22,13 +23,13 @@ impl LeaseState {
         if self.closing {
             return false;
         }
-        self.count += 1;
+        self.leases += 1;
         true
     }
 
     fn release(&mut self) -> bool {
-        self.count = self.count.saturating_sub(1);
-        if self.count == 0 {
+        self.leases = self.leases.saturating_sub(1);
+        if self.leases == 0 {
             self.closing = true;
             true
         } else {
@@ -37,7 +38,7 @@ impl LeaseState {
     }
 
     fn has_others(&self) -> bool {
-        self.count > 1
+        self.leases > 1
     }
 
     fn mark_closing(&mut self) {
@@ -59,7 +60,7 @@ pub(super) struct Session {
     /// 别的会话，socket 会继续跑）。
     ended_sender: Mutex<Option<watch::Sender<Option<Option<End>>>>>,
     viewing: AtomicBool,
-    leases: Mutex<LeaseState>,
+    lease_state: Mutex<LeaseState>,
     owner: Mutex<Option<CancellationToken>>,
     /// 本路会话所属房间与自己的 `ice_id`；关闭时按 `ice_id` 精准摘除自己。
     room: Arc<Room>,
@@ -81,7 +82,7 @@ pub(super) fn get(key: &str) -> Option<Arc<Session>> {
     pool.retain(|_, s| s.strong_count() > 0);
     pool.get(key).and_then(Weak::upgrade).filter(|s| {
         s.ended.borrow().is_none()
-            && !lock(&s.leases).is_closing()
+            && !lock(&s.lease_state).is_closing()
             && crate::platform::suspend::valid(s.power_epoch)
             && lock(&s.owner)
                 .as_ref()
@@ -90,7 +91,9 @@ pub(super) fn get(key: &str) -> Option<Arc<Session>> {
 }
 pub(super) fn register(key: String, session: &Arc<Session>, owner: CancellationToken) {
     *lock(&session.owner) = Some(owner);
-    lock(pool()).insert(key, Arc::downgrade(session));
+    let mut pool = lock(pool());
+    lock(&session.lease_state).pool_key = Some(key.clone());
+    pool.insert(key, Arc::downgrade(session));
 }
 pub(super) fn connection_gate(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     static GATES: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
@@ -268,7 +271,7 @@ impl Session {
             ended,
             ended_sender,
             viewing: AtomicBool::new(false),
-            leases: Mutex::new(LeaseState::default()),
+            lease_state: Mutex::new(LeaseState::default()),
             owner: Mutex::new(None),
             room,
             ice_id: Mutex::new(Some(ice_id)),
@@ -282,16 +285,16 @@ impl Session {
         session
     }
     pub(super) fn has_other_leases(&self) -> bool {
-        lock(&self.leases).has_others()
+        lock(&self.lease_state).has_others()
     }
     pub fn try_lease(self: &Arc<Self>, viewing: bool) -> Result<Option<ForwarderLease>> {
         anyhow::ensure!(
             crate::platform::suspend::valid(self.power_epoch),
             "设备会话已因系统休眠结束"
         );
-        // 统一按 leases -> forwarder 的顺序加锁，避免与 release 形成死锁。
-        let mut leases = lock(&self.leases);
-        if leases.is_closing() {
+        // 统一按 lease_state -> forwarder 的顺序加锁，避免与 release 形成死锁。
+        let mut state = lock(&self.lease_state);
+        if state.is_closing() {
             return Ok(None);
         }
         let forwarder = if viewing {
@@ -305,7 +308,8 @@ impl Session {
         } else {
             None
         };
-        assert!(leases.try_acquire(), "checked non-closing lease state");
+        assert!(state.try_acquire(), "checked non-closing lease state");
+        drop(state);
         Ok(Some(ForwarderLease {
             session: Arc::clone(self),
             forwarder,
@@ -342,7 +346,7 @@ impl Session {
     }
     pub fn request_close(&self) {
         tracing::debug!("shared session close requested");
-        lock(&self.leases).mark_closing();
+        lock(&self.lease_state).mark_closing();
         let detached = if let Some(ice_id) = lock(&self.ice_id).take() {
             self.room
                 .requests
@@ -375,7 +379,7 @@ pub(super) fn viewing_count(account: &str) -> usize {
             s.account == account
                 && s.viewing.load(Ordering::Acquire)
                 && s.ended.borrow().is_none()
-                && !lock(&s.leases).is_closing()
+                && !lock(&s.lease_state).is_closing()
         })
         .count()
 }
@@ -398,18 +402,66 @@ impl ForwarderLease {
             self.session.start_audio();
         }
     }
-    pub(super) fn release(&mut self) -> bool {
+    /// Atomically releases this lease ONLY if it is the sole remaining lease on
+    /// the session, initiating teardown and removing the entry from the pool.
+    /// Returns false without releasing `viewing` or decrementing `leases` when
+    /// another business lease is still active (allowing the caller to send
+    /// `quit_capture().await` before giving up the viewing slot).
+    pub fn release_if_last(&mut self) -> bool {
         if self.released {
             return false;
         }
+        let mut pool = lock(pool());
+        let mut state = lock(&self.session.lease_state);
+        if state.has_others() {
+            return false;
+        }
         self.released = true;
-        // 与 try_lease 保持相同的锁顺序：先 leases 再 forwarder。
-        let mut leases = lock(&self.session.leases);
+        state.release();
+        if let Some(key) = state.pool_key.take()
+            && pool
+                .get(&key)
+                .is_some_and(|weak| Weak::ptr_eq(weak, &Arc::downgrade(&self.session)))
+        {
+            pool.remove(&key);
+        }
+        drop(state);
+        drop(pool);
         if self.viewing {
             *lock(&self.session.forwarder) = self.forwarder.take();
             self.session.viewing.store(false, Ordering::Release);
         }
-        leases.release()
+        self.session.request_close();
+        true
+    }
+    /// Atomically releases this lease and, if it was the last lease, marks the
+    /// session closing, removes it from the shared pool, and triggers teardown.
+    /// Returns true iff this call initiated teardown and should await `ended()`.
+    pub fn release(&mut self) -> bool {
+        if self.released {
+            return false;
+        }
+        self.released = true;
+        if self.viewing {
+            *lock(&self.session.forwarder) = self.forwarder.take();
+            self.session.viewing.store(false, Ordering::Release);
+        }
+        let mut pool = lock(pool());
+        let mut state = lock(&self.session.lease_state);
+        if !state.release() {
+            return false;
+        }
+        if let Some(key) = state.pool_key.take()
+            && pool
+                .get(&key)
+                .is_some_and(|weak| Weak::ptr_eq(weak, &Arc::downgrade(&self.session)))
+        {
+            pool.remove(&key);
+        }
+        drop(state);
+        drop(pool);
+        self.session.request_close();
+        true
     }
 }
 impl std::ops::Deref for ForwarderLease {

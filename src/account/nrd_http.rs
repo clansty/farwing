@@ -4,6 +4,7 @@
 use std::{
     error::Error as _,
     io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -17,6 +18,15 @@ use bytes::Bytes;
 use reqwest::{Client, Method, StatusCode, header::HeaderMap};
 use tracing::Instrument;
 
+const DOMESTIC_PRIMARY: &str = "https://api.nrd.nie.163.com";
+const DOMESTIC_PRIMARY_HOST: &str = "api.nrd.nie.163.com";
+/// Official 4.51 direct-IP HTTPS fallback addresses (used via reqwest DNS
+/// override for `api.nrd.nie.163.com` so strict TLS SNI + certificate
+/// verification remains enforced).
+const DIRECT_IP_FALLBACKS: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(106, 2, 57, 57),
+    Ipv4Addr::new(123, 58, 184, 232),
+];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetryPolicy {
     /// Queries and protocol replies which permit resending the same body.
@@ -39,11 +49,34 @@ struct RouteAttempt {
 }
 
 #[derive(Clone)]
+struct EndpointRoute {
+    client: Client,
+    base_url: String,
+}
+
+#[derive(Clone)]
 pub(crate) struct NrdHttp {
     edition: Edition,
-    client: Client,
-    endpoints: Vec<String>,
+    default_client: Client,
+    endpoints: Vec<EndpointRoute>,
     route: Arc<Mutex<Route>>,
+}
+
+fn build_client(resolve_primary: Option<Ipv4Addr>) -> Result<Client> {
+    let mut builder = crate::transport::http_client()
+        .https_only(true)
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        // Leave time in the 30s API budget for another HTTPS endpoint
+        // when DNS, TCP or TLS on the preferred route stops responding.
+        .connect_timeout(Duration::from_secs(5))
+        .gzip(true)
+        .user_agent(concat!("OpenUUYC/", env!("CARGO_PKG_VERSION")));
+    if let Some(ip) = resolve_primary {
+        builder = builder.resolve(DOMESTIC_PRIMARY_HOST, SocketAddr::new(IpAddr::V4(ip), 443));
+    }
+    builder.build().context("build NRD HTTPS client")
 }
 
 impl NrdHttp {
@@ -51,21 +84,28 @@ impl NrdHttp {
         // 按版本拆分开故障转移路由，防止国内/国际端点列表与退避状态相互污染或越界。
         static ROUTES: [OnceLock<Arc<Mutex<Route>>>; 2] = [OnceLock::new(), OnceLock::new()];
         let profile = edition.profile();
+        let default_client = build_client(None)?;
+        let mut endpoints: Vec<EndpointRoute> = profile
+            .endpoints
+            .iter()
+            .map(|url| EndpointRoute {
+                client: default_client.clone(),
+                base_url: (*url).to_owned(),
+            })
+            .collect();
+        // 直连 IP 兜底仅面向国内版 api.nrd.nie.163.com，国际版不混用国内 IP。
+        if edition == Edition::Domestic {
+            for ip in DIRECT_IP_FALLBACKS {
+                endpoints.push(EndpointRoute {
+                    client: build_client(Some(ip))?,
+                    base_url: DOMESTIC_PRIMARY.to_owned(),
+                });
+            }
+        }
         Ok(Self {
             edition,
-            client: crate::transport::http_client()
-                .https_only(true)
-                .http1_only()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                // Leave time in the 30s API budget for another HTTPS endpoint
-                // when DNS, TCP or TLS on the preferred route stops responding.
-                .connect_timeout(Duration::from_secs(5))
-                .gzip(true)
-                .user_agent(concat!("OpenUUYC/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .context("build NRD HTTPS client")?,
-            endpoints: profile.endpoints.iter().map(|s| (*s).to_owned()).collect(),
+            default_client,
+            endpoints,
             route: Arc::clone(ROUTES[edition.index()].get_or_init(Default::default)),
         })
     }
@@ -73,8 +113,11 @@ impl NrdHttp {
     pub(crate) fn ipv4_route(&self) -> Self {
         Self {
             edition: self.edition,
-            client: self.client.clone(),
-            endpoints: vec![self.edition.profile().ipv4_endpoint.to_owned()],
+            default_client: self.default_client.clone(),
+            endpoints: vec![EndpointRoute {
+                client: self.default_client.clone(),
+                base_url: self.edition.profile().ipv4_endpoint.to_owned(),
+            }],
             route: Arc::new(Mutex::new(Route::default())),
         }
     }
@@ -112,11 +155,25 @@ impl NrdHttp {
             let index = selected.index;
             visited[index] = true;
             let endpoint = &self.endpoints[index];
-            let mut request = self
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // Split the budget across failover endpoints only for standard replayable
+            // requests. ConnectOnly operations (which cannot retry after connect) and
+            // long-poll endpoints (> 30s) must retain their full contract timeout so
+            // waiting for remote confirmation or QR scan does not abort prematurely
+            // and poison a healthy primary route.
+            let attempt_timeout = if retry == RetryPolicy::Replayable
+                && timeout <= Duration::from_secs(30)
+                && attempt + 1 < self.endpoints.len()
+            {
+                remaining.min((remaining / 2).max(Duration::from_millis(750)))
+            } else {
+                remaining
+            };
+            let mut request = endpoint
                 .client
-                .request(method.clone(), format!("{endpoint}{path}"))
+                .request(method.clone(), format!("{}{path}", endpoint.base_url))
                 .headers(headers.clone())
-                .timeout(deadline.saturating_duration_since(Instant::now()));
+                .timeout(attempt_timeout);
             if !body.is_empty() || method == Method::POST || method == Method::PUT {
                 request = request.body(body.clone());
             }

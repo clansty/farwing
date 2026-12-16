@@ -45,6 +45,7 @@ const WORKER_TICK: Duration = Duration::from_millis(250);
 
 pub struct GuiOptions {
     pub background: bool,
+    pub resume_resident: bool,
     pub media: ConnectionMediaOptions,
     pub startup_warning: Option<String>,
     /// 系统按 `uuremote://` 或 `stardesk://` 协议注册拉起的协助链接，原样交给界面。
@@ -56,6 +57,15 @@ pub fn run(options: GuiOptions) -> Result<()> {
     // 凭据服务叫醒。
     #[cfg(target_os = "linux")]
     crate::platform::linux::gamescope::prepare_wallet();
+    #[cfg(windows)]
+    if !options.resume_resident
+        && matches!(
+            crate::platform::windows::host_service::resident::paused(),
+            Ok(true)
+        )
+    {
+        return Ok(());
+    }
     // The installed Windows service's user-side backend and its migration
     // recovery; Linux has no installed service.
     #[cfg(windows)]
@@ -143,6 +153,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
                 options.media,
                 viewer_window_mode,
                 display_warning,
+                options.resume_resident,
             );
             if let Some(graphics) = graphics {
                 app.diagnostics.graphics.push(graphics);
@@ -394,13 +405,14 @@ impl DeviceCenterApp {
         media: ConnectionMediaOptions,
         viewer_window_mode: crate::application::viewer::ViewerWindowMode,
         display_warning: Option<String>,
+        resume_resident: bool,
     ) -> Self {
         Self {
             brand_texture: crate::ui::branding::load_texture(ctx),
             updates: updates::UpdateCheck::start(ctx),
             center_ui: CenterUi::default(),
             viewers: Default::default(),
-            worker: GuiWorker::spawn(),
+            worker: GuiWorker::spawn(resume_resident),
             editions: [
                 EditionState::new(Edition::Domestic),
                 EditionState::new(Edition::International),
@@ -976,6 +988,7 @@ impl DeviceCenterApp {
                             if self.login_modal_edition == Some(edition) {
                                 self.login_modal_edition = None;
                             }
+                            self.center_ui.guest_assist_open = false;
                             let state = self.edition_mut(edition);
                             // The worker accepted this session and invalidated
                             // old flows before exposing the new epoch.
@@ -1054,8 +1067,9 @@ impl DeviceCenterApp {
                 GuiEvent::AccountEnded(edition, message) => {
                     self.cancel_login(edition);
                     self.clear_edition_catalog(edition);
-                    for session in &self.viewers.active {
+                    for session in &mut self.viewers.active {
                         if session.edition == edition {
+                            session.closing = true;
                             session.handle.request_close();
                         }
                     }
@@ -1067,6 +1081,7 @@ impl DeviceCenterApp {
                         state.devices = None;
                         state.presence = PresenceState::Offline;
                         state.refresh_pending = false;
+                        state.login_error = Some(message.clone());
                         state.login_status = "登录已失效".into();
                     }
                     self.normalize_selection();
@@ -1550,7 +1565,7 @@ impl DeviceCenterApp {
 
     fn show_in_watching_list(&self, edition: Edition, device: &DeviceInfo) -> bool {
         let state = self.edition_state(edition);
-        matches!(device.platform, 1 | 4)
+        matches!(device.platform, 1 | 4 | 8)
             && state
                 .devices
                 .as_ref()

@@ -11,6 +11,19 @@ const WAIT_LEAD: Duration = Duration::from_micros(500);
 /// Cap any single pre-capture sleep so cancel/keyframe/settings changes stay responsive.
 const MAX_WAIT_SLICE: Duration = Duration::from_millis(16);
 
+#[cfg(not(target_os = "windows"))]
+#[derive(Default)]
+struct WaitTimer;
+
+#[cfg(not(target_os = "windows"))]
+impl WaitTimer {
+    fn sleep(&self, duration: Duration) {
+        if !duration.is_zero() {
+            std::thread::sleep(duration);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 struct WaitTimer(Option<windows::Win32::Foundation::HANDLE>);
 
@@ -70,19 +83,6 @@ impl Drop for WaitTimer {
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(handle);
             }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-#[derive(Default)]
-struct WaitTimer;
-
-#[cfg(not(target_os = "windows"))]
-impl WaitTimer {
-    fn sleep(&self, duration: Duration) {
-        if !duration.is_zero() {
-            std::thread::sleep(duration);
         }
     }
 }

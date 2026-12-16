@@ -37,7 +37,7 @@ unsafe impl Send for Wake {}
 #[cfg(windows)]
 unsafe impl Sync for Wake {}
 #[cfg(windows)]
-const PREFIX: &str = "Global\\OpenUUYC.Clipboard.Wake.";
+const PREFIX: &str = "Local\\OpenUUYC.Clipboard.Wake.";
 #[cfg(windows)]
 impl Wake {
     pub fn new() -> Result<Self> {

@@ -196,6 +196,8 @@ enum Commands {
     Gui {
         #[arg(long)]
         background: bool,
+        #[arg(long, hide = true)]
+        service_launched: bool,
         /// 初始码流帧率：auto、144、90、60 或 30
         #[arg(long)]
         fps: Option<media::FrameRateChoice>,
@@ -312,6 +314,7 @@ fn main() -> Result<()> {
     let link = cli.link.clone();
     let command = cli.command.unwrap_or(Commands::Gui {
         background: false,
+        service_launched: false,
         fps: None,
         codec: None,
         hardware_decode: None,
@@ -349,9 +352,18 @@ fn main() -> Result<()> {
             (None, _) => app::instance::Activation::Show,
         };
         match app::instance::acquire(activation)? {
-            Some(instance) => Some(instance),
-            None => {
+            app::instance::Acquired::Primary(instance) => Some(instance),
+            app::instance::Acquired::Existing => {
                 openuuyc::application::bootstrap::handoff();
+                return Ok(());
+            }
+            app::instance::Acquired::ElevatedPresent => {
+                openuuyc::application::bootstrap::handoff();
+                if matches!(activation, app::instance::Activation::Quiet) {
+                    let _logging =
+                        logging::init(cli.log_level.as_deref(), cli.log_file.as_deref())?;
+                    app::instance::run_elevated_companion_user_backend();
+                }
                 return Ok(());
             }
         }
@@ -502,6 +514,7 @@ fn main() -> Result<()> {
         Commands::PluginHost { manifest } => openuuyc::plugins::host(&manifest),
         Commands::Gui {
             background,
+            service_launched,
             fps,
             codec,
             hardware_decode,
@@ -530,6 +543,7 @@ fn main() -> Result<()> {
             media::preferences::set_decoder_zero_copy(options.zero_copy);
             app::run(app::GuiOptions {
                 background,
+                resume_resident: !service_launched,
                 media: options,
                 startup_warning,
                 link,
@@ -601,7 +615,7 @@ fn main() -> Result<()> {
     }
     #[cfg(windows)]
     if result.is_ok() && openuuyc::application::take_installed_handoff() {
-        openuuyc::application::launch_installed(std::env::args_os().skip(1))?;
+        openuuyc::application::launch_installed([std::ffi::OsString::from("gui")])?;
     }
     result
 }
@@ -633,7 +647,16 @@ fn parse_cli() -> std::result::Result<Cli, clap::Error> {
                 error
             }
         })?;
-    Cli::from_arg_matches(&matches)
+    let cli = Cli::from_arg_matches(&matches)?;
+    if let Some(link) = cli.link.as_deref()
+        && !link.to_ascii_lowercase().starts_with("uuremote:")
+    {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::InvalidSubcommand,
+            format!("未知命令或无效协助链接：{link}\n使用 `OpenUUYC --help` 查看可用命令\n"),
+        ));
+    }
+    Ok(cli)
 }
 
 /// Roles the executable starts itself in, which report to their parent

@@ -207,7 +207,9 @@ impl Session {
                         self.active_encoder = None;
                         self.send_capability(signal).await?;
                         while let Some(data) = self.early_soac.pop_front() {
-                            self.soac(&data, signal).await?;
+                            if let Err(error) = self.soac(&data, signal).await {
+                                tracing::warn!(%error, "host early SOAC event rejected");
+                            }
                         }
                     }
                     Ok(prepared) => prepared.peer.close().await,
@@ -756,6 +758,7 @@ impl Session {
                                 options.client_type,
                             ),
                             options.clipboard_level(),
+                            options.private_screen_level(),
                             options.file_capabilities(),
                             data_only,
                             terminal_only,

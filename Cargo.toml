@@ -142,18 +142,28 @@ windows-core = "0.62.2"
 # The host role's Intel VPL and AMD AMF encoders beside NVENC.
 openuuyc-amf-sys = { path = "vendor/amf-sys" }
 openuuyc-vpl-sys = { path = "vendor/vpl-sys" }
+windows-collections = "0.3.2"
 egui-directx11 = { path = "vendor/egui-directx11" }
 windows = { version = "0.62.2", default-features = false, features = [
+    "Devices_Display",
+    "Devices_Display_Core",
     "Foundation",
+    "Foundation_Collections",
+    "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Display",
     "Win32_System_Variant",
     "Win32_Devices_Display",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_System_IO",
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
@@ -198,12 +208,11 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Security_Cryptography",
     "Win32_UI_Input_Ime",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
     "Graphics_Capture",
-    "Graphics_DirectX",
-    "Graphics_DirectX_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_System_WinRT_Direct3D11",
 ] }
@@ -235,8 +244,9 @@ ksni = { version = "0.3.6", default-features = false, features = ["blocking", "a
 # Desktop notifications (org.freedesktop.Notifications), the counterpart of
 # Windows toasts; the same async-io zbus as above.
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
-# Host capture through the XDG ScreenCast portal (Wayland, and X11 on request).
-ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "screencast"] }
+# Host capture through the XDG ScreenCast portal (Wayland, and X11 on request),
+# plus FileChooser portal for selecting custom privacy screensaver images.
+ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "screencast", "file_chooser"] }
 pollster = "0.4"
 # wlr-screencopy, the compositor's own copy protocol: niri, wlroots and
 # everything built on them serve it, and unlike the portal it never asks the

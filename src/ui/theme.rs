@@ -53,7 +53,7 @@ pub const VIEWER_FULLSCREEN_BUTTON_WIDTH: f32 = 44.0;
 /// 标题栏右侧动作区的固定宽度：每个按钮 VIEWER_CAPTION_BUTTON 再加 4px 间距，
 /// 全屏按钮按 VIEWER_FULLSCREEN_BUTTON_WIDTH 算，两头各留 4px。这是抢标题和屏标签
 /// 地方换来的，加减按钮时要跟着改，不然排在最左边（最后添加）的按钮会被裁掉。
-pub const VIEWER_ACTIONS_WIDTH: f32 = 248.0 + VIEWER_FULLSCREEN_BUTTON_WIDTH + 4.0;
+pub const VIEWER_ACTIONS_WIDTH: f32 = 282.0 + VIEWER_FULLSCREEN_BUTTON_WIDTH + 4.0;
 pub const VIEWER_FLOATING_WIDTH: f32 = 1100.0;
 /// 收起后的全屏把手刻意做窄，改由点击展开，避免鼠标移过顶边时误抢输入。
 pub const VIEWER_FULLSCREEN_HANDLE_HIT_SIZE: egui::Vec2 = egui::vec2(96.0, 12.0);

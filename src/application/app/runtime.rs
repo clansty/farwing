@@ -23,7 +23,7 @@ pub(super) struct GuiWorker {
 }
 
 impl GuiWorker {
-    pub(super) fn spawn() -> Self {
+    pub(super) fn spawn(resume_resident: bool) -> Self {
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (focus, foreground) = watch::channel(false);
         let (event_sender, events) = std::sync::mpsc::channel();
@@ -42,6 +42,7 @@ impl GuiWorker {
                 self_commands,
                 event_sender,
                 foreground,
+                resume_resident,
             ));
         });
         Self {
@@ -1140,7 +1141,6 @@ impl EditionWorker {
                         );
                     }
                     PresenceEvent::DevicesResync => self.device_sync.resynchronize(),
-                    PresenceEvent::AccountEnded => {}
                 }
             }
         }
@@ -1450,8 +1450,9 @@ pub(super) async fn gui_worker_loop(
     self_commands: mpsc::UnboundedSender<GuiCommand>,
     events: Sender<GuiEvent>,
     mut foreground: watch::Receiver<bool>,
+    resume_resident: bool,
 ) {
-    if crate::platform::host_service::resident::managed() {
+    if resume_resident && crate::platform::host_service::resident::managed() {
         if let Err(error) = crate::platform::host_service::resident::request(
             crate::platform::host_service::resident::Request::Resume,
         )

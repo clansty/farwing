@@ -89,6 +89,11 @@ pub(crate) enum Request {
         account: String,
         session: String,
     },
+    DisablePrivacyAndLock {
+        #[serde(default)]
+        edition: Edition,
+        account: String,
+    },
     Retry {
         #[serde(default)]
         edition: Edition,

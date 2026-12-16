@@ -29,6 +29,16 @@ fn need_keyframe(flag: &AtomicBool, reason: &'static str) {
     flag.store(true, Ordering::Release);
 }
 
+#[cfg(not(target_os = "windows"))]
+struct TimerResolutionGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl TimerResolutionGuard {
+    fn acquire_1ms() -> Self {
+        Self
+    }
+}
+
 #[cfg(target_os = "windows")]
 struct TimerResolutionGuard {
     active: bool,
@@ -57,16 +67,6 @@ impl Drop for TimerResolutionGuard {
                 let _ = timeEndPeriod(1);
             }
         }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-struct TimerResolutionGuard;
-
-#[cfg(not(target_os = "windows"))]
-impl TimerResolutionGuard {
-    fn acquire_1ms() -> Self {
-        Self
     }
 }
 
@@ -337,10 +337,6 @@ pub(super) fn capture_loop(
             }
             wanted.quality = policy.quality();
             wanted.fps = policy.fps();
-        } else if wanted.quality != 6 {
-            // The fallback encoder's real size limit also limits the fixed
-            // quality budget and QoS label, not only the GPU texture size.
-            wanted.quality = wanted.quality.min(maximum_quality);
         }
         cadence.configure(wanted.fps, screen.fps);
         metrics.report(
@@ -935,6 +931,22 @@ pub(super) fn capture_loop(
         // 以帧自己为准：后端重建（换屏、换光标设置）之后可能没切回来，也可能这一帧
         // 走的是「上一帧原样再发」，编码器要跟着它走，不然一个喂显存帧、一个等系统内存帧。
         let zero_copy = frame.hardware_image();
+        #[cfg(windows)]
+        let size = {
+            let (width, height) = output_size(screen.width, screen.height, wanted.quality);
+            let size = crate::media::geometry::fit_size(width, height, wanted.maximum);
+            let mut tex_desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                frame.image.GetDesc(&mut tex_desc);
+            }
+            if (frame.width, frame.height) != size || (tex_desc.Width, tex_desc.Height) != size {
+                cached = None;
+                pending_new = false;
+                continue;
+            }
+            size
+        };
+        #[cfg(not(windows))]
         let size = output_size(frame.width, frame.height, wanted.quality);
         // 采集源可能刚被换掉（GDI↔DXGI 恢复），设备要按这一帧所属的采集源取。
         let (source_adapter, source_handle) = {
@@ -1224,6 +1236,8 @@ pub(super) fn capture_loop(
                     continue;
                 }
                 encode_errors += 1;
+                cached = None;
+                pending_new = false;
                 tracing::warn!(%error,hardware,consecutive=encode_errors,"host encoding failed");
                 need_keyframe(&keyframe, "encode_failed");
                 std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(wanted.fps)));

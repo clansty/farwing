@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use winit::dpi::PhysicalPosition;
 
@@ -42,7 +43,8 @@ pub(crate) struct ConnectionTab {
 struct ConnectionTabsState {
     tabs: Vec<ConnectionTab>,
     active: Option<String>,
-    command: Option<ConnectionTabCommand>,
+    commands: VecDeque<ConnectionTabCommand>,
+    dragging: Option<String>,
 }
 
 /// Shared model for the device tabs rendered by the UI thread.
@@ -169,7 +171,9 @@ impl ConnectionTabs {
     }
 
     pub fn request_close(&self, key: impl Into<String>) {
-        self.lock().command = Some(ConnectionTabCommand::Close(key.into()));
+        self.lock()
+            .commands
+            .push_back(ConnectionTabCommand::Close(key.into()));
     }
 
     pub fn remove(&self, key: &str) -> Option<String> {
@@ -221,11 +225,13 @@ impl ConnectionTabs {
     }
 
     pub fn take_command(&self) -> Option<ConnectionTabCommand> {
-        self.lock().command.take()
+        self.lock().commands.pop_front()
     }
 
     pub fn request_select(&self, key: impl Into<String>) {
-        self.lock().command = Some(ConnectionTabCommand::Select(key.into()));
+        self.lock()
+            .commands
+            .push_back(ConnectionTabCommand::Select(key.into()));
     }
 
     pub fn request_detach(
@@ -233,7 +239,7 @@ impl ConnectionTabs {
         key: impl Into<String>,
         position: Option<PhysicalPosition<i32>>,
     ) {
-        self.lock().command = Some(ConnectionTabCommand::Detach {
+        self.lock().commands.push_back(ConnectionTabCommand::Detach {
             key: key.into(),
             position,
         });
@@ -279,7 +285,12 @@ impl ConnectionTabs {
                         let (response, close_clicked) = ui
                             .push_id(("connection-tab", tab.key.as_str()), |ui| {
                                 crate::ui::controls::screen_tab(
-                                    ui, &label, selected, pending, detachable, true,
+                                    ui,
+                                    &label,
+                                    selected,
+                                    pending,
+                                    detachable,
+                                    Some("关闭当前连接标签"),
                                 )
                             })
                             .inner;
@@ -352,11 +363,13 @@ impl ConnectionTabs {
             && let Ok(handle) = window.window_handle()
             && let RawWindowHandle::Win32(handle) = handle.as_raw()
         {
+            self.set_dragging(Some(key.to_owned()));
             unsafe {
                 SetCapture(HWND(handle.hwnd.get() as _));
             }
         }
         if response.drag_stopped() {
+            self.set_dragging(None);
             let mut point = POINT::default();
             if unsafe { GetCursorPos(&mut point) }.is_ok()
                 && released_off_windows_bar(window, point.x, point.y)
@@ -377,6 +390,29 @@ impl ConnectionTabs {
         _window: &winit::window::Window,
         _bar: egui::Rect,
     ) {
+    }
+
+    pub fn set_dragging(&self, key: Option<String>) {
+        self.lock().dragging = key;
+    }
+
+    /// Clears a tracked tab drag and returns true when Win32 mouse capture must
+    /// be released because the pointer was released, tab count dropped to <= 1,
+    /// or the dragged tab disappeared mid-drag.
+    pub fn release_stale_drag(&self, primary_down: bool) -> bool {
+        let mut state = self.lock();
+        let Some(dragged) = state.dragging.as_deref() else {
+            return false;
+        };
+        if !primary_down
+            || state.tabs.len() <= 1
+            || !state.tabs.iter().any(|tab| tab.key == dragged)
+        {
+            state.dragging = None;
+            true
+        } else {
+            false
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ConnectionTabsState> {

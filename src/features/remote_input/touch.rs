@@ -56,8 +56,7 @@ pub(crate) struct Forwarder {
 }
 
 impl Forwarder {
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.active.is_empty() && self.pointer.is_none()
     }
 

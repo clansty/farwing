@@ -11,6 +11,27 @@ pub(crate) mod topology;
 pub(crate) mod virtual_driver;
 pub(crate) mod wayland;
 
+/// Linux 端不提供 Windows DirectDisplay 物理屏专用化接管；保留序列化与恢复桩类型。
+pub(crate) mod direct_display {
+    use anyhow::Result;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) struct SpecializedTargetRecord {
+        pub identity: String,
+        pub adapter: u64,
+        pub target: u32,
+    }
+
+    pub(crate) fn tier1_supported() -> bool {
+        false
+    }
+
+    pub(crate) fn recover_persisted(_records: &[SpecializedTargetRecord]) -> Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) use crate::media::capture::source_id;
 
 /// The compositor's own layout, when there is one to describe it.

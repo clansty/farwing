@@ -91,5 +91,60 @@ impl CompositorLayout {
 }
 
 pub(crate) mod paths;
+#[cfg(windows)]
+pub(crate) use windows::privacy_screen;
+#[cfg(not(windows))]
+pub(crate) mod privacy_screen {
+    use anyhow::Result;
+    use std::sync::Arc;
+
+    pub(crate) struct DecodedImage;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct ScreensaverBitmaps {
+        pub primary: Option<Arc<DecodedImage>>,
+        pub vertical: Option<Arc<DecodedImage>>,
+    }
+
+    pub(crate) struct PrivacyNativeSession;
+
+    impl PrivacyNativeSession {
+        pub(crate) fn start_overlay(
+            _bitmaps: ScreensaverBitmaps,
+            _hide_cursor: bool,
+            _emergency: Arc<dyn Fn() + Send + Sync + 'static>,
+        ) -> Result<Self> {
+            anyhow::bail!("当前平台不支持原生隐私屏")
+        }
+
+        pub(crate) fn start_hotkey_only(
+            _emergency: Arc<dyn Fn() + Send + Sync + 'static>,
+        ) -> Result<Self> {
+            anyhow::bail!("当前平台不支持原生隐私屏")
+        }
+
+        pub(crate) fn update_bitmaps(&self, _bitmaps: ScreensaverBitmaps) {}
+
+        pub(crate) fn set_cursor_hidden(&self, _hidden: bool) {}
+    }
+
+    pub(crate) fn check_os_support() -> bool {
+        false
+    }
+
+    pub(crate) fn has_ui_access() -> bool {
+        false
+    }
+
+    pub(crate) fn is_rdp_session() -> bool {
+        false
+    }
+
+    pub(crate) fn lock_workstation() {}
+
+    pub(crate) fn decode_screensaver_image(_bytes: &[u8]) -> Result<DecodedImage> {
+        anyhow::bail!("当前平台不支持原生隐私屏")
+    }
+}
 pub(crate) mod suspend;
 pub(crate) mod wallpaper;

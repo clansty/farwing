@@ -22,12 +22,9 @@ use tokio_tungstenite::tungstenite::Message;
 use transport::SignalTransport;
 pub(crate) use transport::{SignalFailure, SocketState};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
-pub use wire::{EnginePacket, SocketPacket, decode, encode_event, encode_pong};
+pub use wire::{EnginePacket, SocketPacket, decode, encode_event};
 use wire::{encode_binary_event, gzip_sdp};
 
-pub const AUTH_HEADER: &str = "X-NRD-AUTH";
-pub const RECONNECT_HEADER: &str = "X-NRD-RECONN-KEY";
-pub const CONTROLLING_HEADER: &str = "X-NRD-CONTROLLING";
 const STREAMER_VERSION_HEADER: &str = "streamer_version";
 const STREAMER_FLAG_HEADER: &str = "streamer_flag";
 const STREAMER_FLAG: &str = r#"{"sdp_flags":{"gzip_sdp":true}}"#;
@@ -74,7 +71,6 @@ pub(crate) struct SideChannelRequest {
 pub struct SignalSession {
     edition: crate::account::edition::Edition,
     transport: SignalTransport,
-    room_info: Value,
     reconnect_key: Option<String>,
     last_reconnect_key_refresh: Option<Instant>,
     next_refresh_ack_id: u64,
@@ -227,10 +223,6 @@ impl SignalSession {
         self.transport.state_receiver()
     }
 
-    pub async fn connect(room: RoomSession, role: SignalRole) -> Result<Self> {
-        Self::connect_cancellable(room, role, &tokio_util::sync::CancellationToken::new()).await
-    }
-
     pub(crate) async fn connect_cancellable(
         room: RoomSession,
         role: SignalRole,
@@ -251,7 +243,6 @@ impl SignalSession {
         let mut session = Self {
             edition,
             transport: SignalTransport::spawn(room, role, push),
-            room_info: Value::Null,
             reconnect_key: None,
             last_reconnect_key_refresh: None,
             next_refresh_ack_id: 3,
@@ -296,14 +287,13 @@ impl SignalSession {
                 EnginePacket::Message(SocketPacket::Ack { id, args, .. })
                     if id == ROOM_INFO_ACK_ID =>
                 {
-                    let info = args
+                    let _info = args
                         .first()
                         .and_then(Value::as_object)
                         .filter(|info| !info.is_empty())
                         .ok_or_else(|| {
                             SignalFailure::Socket("room_info ACK is empty or invalid (2011)".into())
                         })?;
-                    self.room_info = Value::Object(info.clone());
                     return Ok(());
                 }
                 packet => self.deferred.push_back(packet),
@@ -661,12 +651,26 @@ impl SignalSession {
                             None => {}
                         }
                     }
-                    EnginePacket::Ping(payload) => self.send_text(encode_pong(&payload)).await?,
-                    EnginePacket::Close | EnginePacket::Message(SocketPacket::Disconnect { .. }) => {
-                        bail!("signaling server closed during WebRTC negotiation")
+                    EnginePacket::Message(SocketPacket::Event { event, args, .. })
+                        if matches!(event.as_str(), "left" | "released") =>
+                    {
+                        let matches_ice = !info.ice_id.is_empty()
+                            && args
+                                .first()
+                                .and_then(|v| v.get("ice_id"))
+                                .and_then(Value::as_str)
+                                == Some(info.ice_id.as_str());
+                        if matches_ice {
+                            return Err(SignalFailure::Kicked.into());
+                        }
                     }
-                    EnginePacket::Message(SocketPacket::ConnectError { .. }) => {
-                        bail!("signaling server rejected WebRTC negotiation")
+                    EnginePacket::Message(SocketPacket::Event { event, args, binary, .. })
+                        if event == "streamer_push" =>
+                    {
+                        let _ = handle_signal_app_data(&args, &binary, peer);
+                    }
+                    EnginePacket::Message(SocketPacket::Disconnect { .. }) => {
+                        bail!("signaling server closed during WebRTC negotiation")
                     }
                     _ => {}
                 },
@@ -710,10 +714,6 @@ impl SignalSession {
                     }
                     return Ok(info);
                 }
-                EnginePacket::Message(SocketPacket::ConnectError { .. }) => {
-                    bail!("Socket.IO rejected the control handshake")
-                }
-                EnginePacket::Ping(payload) => self.send_text(encode_pong(&payload)).await?,
                 packet => self.deferred.push_back(packet),
             }
         }
@@ -1263,15 +1263,45 @@ impl SignalSession {
                                 None => {}
                             }
                         }
-                        Ok(EnginePacket::Ping(payload)) => {
-                            self.send_text(encode_pong(&payload)).await?;
+                        Ok(EnginePacket::Message(SocketPacket::Event { event, args, .. }))
+                            if matches!(event.as_str(), "left" | "released") =>
+                        {
+                            let ice_id = args
+                                .first()
+                                .and_then(|v| v.get("ice_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if !ice_id.is_empty()
+                                && let Some(index) =
+                                    slots.iter().position(|slot| slot.control.ice_id == ice_id)
+                            {
+                                let mut slot = slots.remove(index);
+                                slot.watcher_stop.cancel();
+                                let _ = slot.peer.close().await;
+                                if let Some(ended) = slot.ended.take() {
+                                    let _ = ended.send(Err(SignalFailure::Kicked.into()));
+                                }
+                                if slots.is_empty() {
+                                    break Err(SignalFailure::Kicked.into());
+                                }
+                            }
                         }
-                        Ok(EnginePacket::Close)
-                        | Ok(EnginePacket::Message(SocketPacket::Disconnect { .. })) => {
+                        Ok(EnginePacket::Message(SocketPacket::Event { event, args, binary, .. }))
+                            if event == "streamer_push" =>
+                        {
+                            let target_slot = slots
+                                .iter()
+                                .find(|s| {
+                                    s.purpose
+                                        != crate::session::negotiation::ControlPurpose::Terminal
+                                })
+                                .or_else(|| slots.first());
+                            if let Some(slot) = target_slot {
+                                let _ = handle_signal_app_data(&args, &binary, &slot.peer);
+                            }
+                        }
+                        Ok(EnginePacket::Message(SocketPacket::Disconnect { .. })) => {
                             break Err(SignalFailure::NamespaceClosed.into());
-                        }
-                        Ok(EnginePacket::Message(SocketPacket::ConnectError { .. })) => {
-                            break Err(anyhow!("signaling server rejected the room session"));
                         }
                         _ => {}
                     }
@@ -1321,6 +1351,15 @@ impl SignalSession {
         }
         close_result?;
         result
+    }
+
+    pub(crate) async fn keep_alive_until(
+        self,
+        shutdown: impl Future<Output = Result<()>>,
+        peer: Option<std::sync::Arc<NativePeer>>,
+        control: Option<ControlSessionInfo>,
+    ) -> Result<()> {
+        self.keep_alive_inner(shutdown, peer, control, None).await
     }
 
     pub(crate) async fn keep_alive_host(
@@ -1600,15 +1639,30 @@ impl SignalSession {
                                 None => {}
                             }
                         }
-                        Ok(EnginePacket::Ping(payload)) => {
-                            self.send_text(encode_pong(&payload)).await?;
+                        Ok(EnginePacket::Message(SocketPacket::Event { event, args, .. }))
+                            if matches!(event.as_str(), "left" | "released") =>
+                        {
+                            let matches_ice = control.as_ref().is_some_and(|info| {
+                                !info.ice_id.is_empty()
+                                    && args
+                                        .first()
+                                        .and_then(|v| v.get("ice_id"))
+                                        .and_then(Value::as_str)
+                                        == Some(info.ice_id.as_str())
+                            });
+                            if matches_ice {
+                                break Err(SignalFailure::Kicked.into());
+                            }
                         }
-                        Ok(EnginePacket::Close)
-                        | Ok(EnginePacket::Message(SocketPacket::Disconnect { .. })) => {
+                        Ok(EnginePacket::Message(SocketPacket::Event { event, args, binary, .. }))
+                            if event == "streamer_push" =>
+                        {
+                            if let Some(peer) = peer.as_ref() {
+                                let _ = handle_signal_app_data(&args, &binary, peer);
+                            }
+                        }
+                        Ok(EnginePacket::Message(SocketPacket::Disconnect { .. })) => {
                             break Err(SignalFailure::NamespaceClosed.into());
-                        }
-                        Ok(EnginePacket::Message(SocketPacket::ConnectError { .. })) => {
-                            break Err(anyhow!("signaling server rejected the room session"));
                         }
                         _ => {}
                     }

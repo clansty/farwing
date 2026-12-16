@@ -57,6 +57,8 @@ pub(crate) fn enroll_resident() -> Result<()> {
         }
     }
     crate::features::host::displays::transfer_preferences(true)?;
+    crate::features::host::privacy_screen::transfer_preferences(true)?;
+    crate::features::host::system_controls::transfer_preferences(true)?;
     std::fs::write(vault::root()?.join("enabled"), b"OpenUUYC unattended v1\n")?;
     for edition in Edition::ALL {
         SecretEntry::new(SERVICE, session_account_name(edition))?.clear_portable()?;
@@ -98,6 +100,8 @@ pub(crate) fn restore_portable() -> Result<()> {
         SecretEntry::new(SERVICE, generation::account_name(edition))?.restore_portable()?;
     }
     crate::features::host::displays::transfer_preferences(false)?;
+    crate::features::host::privacy_screen::transfer_preferences(false)?;
+    crate::features::host::system_controls::transfer_preferences(false)?;
     Ok(())
 }
 

@@ -367,7 +367,6 @@ impl WindowsAtlasTarget {
                 rotation: shared.rotation,
             },
             target.size,
-            0,
         )?;
         unsafe {
             let _ = target.swap_chain.Present(0, DXGI_PRESENT(0));

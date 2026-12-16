@@ -35,12 +35,29 @@ pub(crate) struct Status {
     pub audio: super::audio::Status,
     #[serde(default)]
     pub microphone: super::microphone::Status,
+    /// Active host privacy screen mode: 1=off, 2=normal overlay, 3=enhanced virtual-only.
+    #[serde(default = "default_privacy_mode")]
+    pub privacy_mode: i32,
+    #[serde(default)]
+    pub direct_display: DirectDisplayStatus,
     pub saving: bool,
     pub encoder: Option<(i32, (u32, u32))>,
     pub capture: Option<String>,
     pub screen: Option<capture::Screen>,
     pub video: Option<ActiveEncoding>,
     pub streams: std::collections::BTreeMap<usize, StreamStatus>,
+}
+
+fn default_privacy_mode() -> i32 {
+    1
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DirectDisplayStatus {
+    /// 0 = inactive / CCD fallback, 1 = Tier 1 Specialization, 2 = Tier 2 EDID Override.
+    pub tier: u8,
+    pub target_count: u32,
+    pub note: Option<String>,
 }
 
 impl Status {
@@ -164,6 +181,7 @@ struct Ownership {
     remote_action: Option<RemoteAction>,
     updating: bool,
     update_notice: Option<Arc<super::peer::UpdateNotice>>,
+    privacy_emergency: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     status: Status,
 }
 
@@ -192,6 +210,7 @@ pub(crate) struct Handle {
     edition: crate::account::edition::Edition,
     scope: String,
     account: String,
+    device: String,
     guest: bool,
 }
 
@@ -243,6 +262,7 @@ impl Default for Handle {
                 remote_action: None,
                 updating: false,
                 update_notice: None,
+                privacy_emergency: None,
                 status: Status::default(),
             })),
             store: None,
@@ -251,6 +271,7 @@ impl Default for Handle {
             edition: crate::account::edition::Edition::Domestic,
             scope: String::new(),
             account: String::new(),
+            device: String::new(),
             guest: false,
         }
     }
@@ -311,6 +332,9 @@ fn clear_session(state: &mut Ownership) {
     state.connected_since = None;
     state.status.connection = None;
     state.update_notice = None;
+    state.privacy_emergency = None;
+    state.status.privacy_mode = 1;
+    state.status.direct_display = Default::default();
     if state.status.connected {
         state.last_controlled = Some(std::time::Instant::now());
     }
@@ -384,7 +408,12 @@ impl Handle {
     // a desktop client's update exit never returns.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn cancel_update(&self) {
-        lock(&self.ownership).updating = false;
+        let mut state = lock(&self.ownership);
+        state.updating = false;
+        if let Some(notice) = &state.update_notice {
+            notice.reset();
+        }
+        drop(state);
         if let Err(error) = super::update_resume::clear(&self.scope) {
             tracing::warn!(%error, "cancelled update media handoff cleanup failed");
         }
@@ -499,6 +528,10 @@ impl Handle {
         handle.guest = true;
         handle
     }
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
+    }
+
     pub(crate) fn edition(&self) -> crate::account::edition::Edition {
         self.edition
     }
@@ -518,6 +551,8 @@ impl Handle {
             "{:x}",
             Sha256::digest(format!("{}\0{account}\0{device}", edition.code()))
         );
+        handle.account = account.to_owned();
+        handle.device = device.to_owned();
         let result = store.and_then(|store| {
             handle.store = Some(store.clone());
             store.load()
@@ -1233,6 +1268,20 @@ impl Handle {
         }
         disconnected
     }
+    pub(crate) fn disable_privacy_and_lock(&self) -> bool {
+        #[cfg(windows)]
+        if crate::platform::windows::host_service::resident::managed() {
+            return crate::platform::windows::host_service::resident::call(
+                crate::platform::windows::host_service::resident::Request::DisablePrivacyAndLock {
+                    edition: self.edition,
+                    account: self.account.clone(),
+                },
+            )
+            .is_ok();
+        }
+        let cb = lock(&self.ownership).privacy_emergency.clone();
+        cb.is_some_and(|cb| cb())
+    }
     pub(crate) fn requested(&self) -> bool {
         let state = lock(&self.ownership);
         want_online(&state)
@@ -1733,9 +1782,24 @@ impl Lease {
     }
     pub(crate) fn diagnostic_input(&self) -> crate::diagnostics::bundle::Input {
         let status = self.handle.status();
+        let mut private_values = vec![self.handle.scope.clone()];
+        if !self.handle.account.is_empty() && self.handle.account != "guest" {
+            private_values.push(self.handle.account.clone());
+        }
+        if !self.handle.device.is_empty() {
+            private_values.push(self.handle.device.clone());
+        }
+        if let Some(connection) = &status.connection {
+            if !connection.device_id.is_empty() {
+                private_values.push(connection.device_id.clone());
+            }
+            if !connection.client_id.is_empty() {
+                private_values.push(connection.client_id.clone());
+            }
+        }
         crate::diagnostics::bundle::Input {
             summary: serde_json::json!({"host": status, "source": "remote_host"}),
-            private_values: vec![self.handle.scope.clone()],
+            private_values,
         }
     }
     pub(crate) fn file_access(&self) -> bool {
@@ -1808,6 +1872,21 @@ impl Lease {
             }
             state.status.input_backend = backend.map(str::to_owned);
             state.status.input_error = error;
+        });
+    }
+    pub(crate) fn privacy_mode(&self, mode: i32) {
+        self.modify(|state| {
+            state.status.privacy_mode = mode;
+        });
+    }
+    pub(crate) fn direct_display_status(&self, status: DirectDisplayStatus) {
+        self.modify(|state| {
+            state.status.direct_display = status;
+        });
+    }
+    pub(crate) fn set_privacy_emergency(&self, cb: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.modify(|state| {
+            state.privacy_emergency = Some(cb);
         });
     }
     pub(crate) fn recovery_failed(&self, error: impl Into<String>) {

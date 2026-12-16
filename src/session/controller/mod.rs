@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use viewing::run_viewer_window;
-pub use viewing::{run_native_viewer_session, run_saved_viewer_window};
+pub use viewing::run_saved_viewer_window;
 
 pub type ConnectionProgressReporter = Arc<dyn Fn(ConnectionProgress) + Send + Sync>;
 /// 让房间的 socket 所有者再开一路会话。房间按设备分配、一条信令 socket 只能
@@ -271,7 +271,7 @@ impl ControllerConnection {
         // 本机已经在这台设备上有房间（终端先连）时不再 join：第二次 join 会让
         // 服务端释放那个房间，先连的那条随之断开。如果复用途中原有房间恰好退出了，
         // 则回退到重新 join 建房。
-        let connection = loop {
+        let (connection, bitrate_limit) = loop {
             let reuse_room = shared::room(&key).is_some();
             let room = if reuse_room {
                 None
@@ -290,10 +290,21 @@ impl ControllerConnection {
                         })?,
                 )
             };
-            let expiration = room
-                .as_ref()
-                .filter(|room| room.international_connect)
-                .map(|_| client.membership.cross_border_room());
+            let international_connect = room.as_ref().is_some_and(|room| room.international_connect);
+            let expiration = international_connect
+                .then(|| client.membership.cross_border_room());
+            let bitrate_limit = if international_connect {
+                match cancellable(cancel, client.international_bitrate_limit()).await {
+                    Ok(limit) => limit,
+                    Err(error) if cancel.is_cancelled() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error, "international bitrate configuration unavailable");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let establish = Self::establish(
                 room,
                 &key,
@@ -312,7 +323,7 @@ impl ControllerConnection {
             )
             .await;
             match establish {
-                Ok(connection) => break connection,
+                Ok(connection) => break (connection, bitrate_limit),
                 Err(error)
                     if reuse_room && !cancel.is_cancelled() && shared::room(&key).is_none() =>
                 {
@@ -322,6 +333,11 @@ impl ControllerConnection {
                 Err(error) => return Err(error),
             }
         };
+        if bitrate_limit.is_some() {
+            connection
+                .stream_control_handle()
+                .set_custom_bitrate_limit(bitrate_limit);
+        }
         // 池子里只放观看会话：文件、端口映射这些也是「本机连着」，但它们
         // 复用观看的 peer 就够了，登记进来会让界面以为开着观看窗口。
         if matches!(
@@ -368,13 +384,24 @@ impl ControllerConnection {
         }
         self.wait_port_mapping_ready().await?;
         let handle = self.stream_control_handle();
-        handle.set_viewing_enabled(true);
-        let snapshot = handle.snapshot();
-        let screen = snapshot
-            .screens
-            .first()
-            .context("被控端尚未提供显示器列表")?;
-        handle.set_screen_capture(screen.id, true).await?;
+        let changed = handle.protocol_notifications();
+        let screen_id = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let wake = changed.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if let Some(screen) = handle.snapshot().screens.first() {
+                    return screen.id;
+                }
+                tokio::select! {
+                    _ = wake => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            }
+        })
+        .await
+        .context("被控端尚未提供显示器列表")?;
+        handle.set_screen_capture(screen_id, true).await?;
         handle.set_viewing_enabled(true);
         Ok(())
     }
@@ -451,7 +478,7 @@ impl ControllerConnection {
                 let wake = changed.notified();
                 tokio::pin!(wake);
                 wake.as_mut().enable();
-                if control.handshake_status().connected {
+                if control.handshake_status().connected && control.snapshot().text_channel_open {
                     break;
                 }
                 wake.await;
@@ -460,6 +487,30 @@ impl ControllerConnection {
         .await
         .context("端口转发协议握手未完成")?;
         self.port_mapping_transport().wait_ready().await
+    }
+    pub(crate) async fn wait_file_transfer_ready(&self) -> Result<()> {
+        let control = self.stream_control_handle();
+        let changed = control.protocol_notifications();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let wake = changed.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if control.handshake_status().connected && control.snapshot().text_channel_open {
+                    break;
+                }
+                wake.await;
+            }
+        })
+        .await
+        .context("文件传输协议握手未完成")?;
+        if !control.file_transfer().supported() {
+            anyhow::bail!("被控端不支持当前文件传输协议");
+        }
+        if control.file_transfer().speedy() {
+            self.port_mapping_transport().wait_ready().await?;
+        }
+        Ok(())
     }
     pub fn stream_control_handle(&self) -> StreamControlHandle {
         self.peer.stream_control_handle()
@@ -554,16 +605,19 @@ impl ControllerConnection {
         }
         let rights = account.membership.rights_updates.subscribe();
         let initial_rights = rights.borrow().clone();
-        let initial_snapshot = initial_rights
-            .as_ref()
-            .map(|t| t.snapshot.clone())
-            .unwrap_or_else(|| {
-                crate::protocol::entitlements::Snapshot::new(
-                    crate::protocol::entitlements::Schedule::builtin_free(),
-                    0,
-                )
-                .expect("static rights")
-            });
+        let initial_snapshot = match initial_rights.as_ref() {
+            Some(t) if !t.enforced() => crate::protocol::entitlements::Snapshot::new(
+                crate::protocol::entitlements::Schedule::unrestricted(),
+                0,
+            )
+            .expect("static rights"),
+            Some(t) => t.snapshot.clone(),
+            None => crate::protocol::entitlements::Snapshot::new(
+                crate::protocol::entitlements::Schedule::builtin_free(),
+                0,
+            )
+            .expect("static rights"),
+        };
         if let Some(table) = &initial_rights {
             if matches!(
                 purpose,
@@ -732,21 +786,6 @@ impl ControllerConnection {
         )
     }
 
-    pub async fn start_native_viewer(
-        &mut self,
-        alias: &str,
-    ) -> Result<(NativeViewerSession, PlaybackSummary)> {
-        let (mut viewer, summary) = self
-            .start_native_viewer_with_progress(alias, None, ViewerDisplayHandle::default())
-            .await?;
-        // The progress-window entry awaits startup separately. This direct
-        // API must consume it before run() selects the native presenter.
-        tokio::time::timeout(Duration::from_secs(30), viewer.startup())
-            .await
-            .context("first-frame decoder startup timeout")??;
-        Ok((viewer, summary))
-    }
-
     pub(crate) async fn start_native_viewer_with_progress(
         &mut self,
         alias: &str,
@@ -908,7 +947,7 @@ impl ControllerConnection {
     }
 
     pub async fn close(mut self) -> Result<()> {
-        if self.forwarder.viewing {
+        let closing = if self.forwarder.viewing {
             let handle = self.stream_control_handle();
             handle.mouse().disable();
             handle.audio().suspend();
@@ -916,15 +955,19 @@ impl ControllerConnection {
             // wait. A shared file/port session must not keep a closing viewer's
             // microphone alive while screen-stop messages are backpressured.
             handle.set_viewing_enabled(false);
-            if self.forwarder.session.has_other_leases() {
-                for screen in handle.snapshot().screens {
-                    let _ = handle.set_screen_capture(screen.id, false).await;
-                }
+            if self.forwarder.release_if_last() {
+                true
+            } else {
+                // Keep the viewing lease held across `quit_capture().await` so a
+                // reconnecting viewer cannot acquire the viewing slot and get
+                // torn down by this outgoing QUIT_CAPTURE message.
+                let _ = handle.quit_capture().await;
+                self.forwarder.release()
             }
-        }
-        let result = if self.forwarder.release() {
-            self.stream_control_handle().audio().suspend();
-            self.forwarder.session.request_close();
+        } else {
+            self.forwarder.release()
+        };
+        let result = if closing {
             self.forwarder.session.ended().await
         } else {
             Ok(())

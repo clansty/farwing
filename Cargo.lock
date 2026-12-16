@@ -3732,6 +3732,7 @@ dependencies = [
  "webrtc-srtp",
  "wgpu",
  "windows",
+ "windows-collections",
  "windows-core",
  "winit",
  "x11rb",

@@ -165,6 +165,7 @@ impl Store {
             record.device_policies,
         ))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn save(
         &self,
         allowed: bool,

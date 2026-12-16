@@ -36,6 +36,7 @@ pub(crate) use entitlements::Entitlements;
 pub(crate) mod guest;
 mod host_assist;
 mod power;
+pub(crate) mod screensaver;
 pub(crate) mod wallpaper;
 mod wol;
 
@@ -228,7 +229,6 @@ pub const ROOM_JOIN_BY_DEVICE: Contract = Contract {
 pub fn url(edition: Edition, contract: Contract) -> String {
     format!("{}{}", edition.profile().endpoints[0], contract.path)
 }
-
 pub const CLIENT_ID_HEADER: &str = "X-Param-client-id";
 pub const DEVICE_ID_HEADER: &str = "X-Param-device-id";
 pub const SYSTEM_ID_HEADER: &str = "X-Param-system-id";
@@ -662,6 +662,7 @@ impl DeviceInfo {
             5 => "TV".to_owned(),
             8 => "Linux".to_owned(),
             9 => "HarmonyOS".to_owned(),
+            51 => "云电脑".to_owned(),
             value => format!("未知平台 ({value})"),
         }
     }
@@ -1173,13 +1174,7 @@ impl NrdApi {
         device_id: &str,
         force_join: bool,
     ) -> Result<ApiEnvelope<RoomSession>> {
-        if device_id.is_empty()
-            || !device_id
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        {
-            bail!("device_id must be a lowercase alphanumeric identifier");
-        }
+        validate_device_id(device_id)?;
         let path = format!("{}/{device_id}", ROOM_JOIN_BY_DEVICE.path);
         let mut response: ApiEnvelope<RoomSession> = self
             .send(
@@ -1268,14 +1263,18 @@ impl NrdApi {
                 || contract == THIRD_PARTY_AUTH_SESSION
                 || contract == THIRD_PARTY_AUTH_STATUS
                 || contract == LOGIN_BY_GOOGLE_AUTH
+                || contract == LOGIN_QR_GENERATE
+                || contract == LOGIN_QR_STATUS
+                || contract == LOGIN_BY_QR
                 || assist::is_sensitive(contract)
                 || host_assist::is_sensitive(contract)
                 || guest::is_sensitive(contract)
                 || contract == wallpaper::TOKEN
                 || contract == wallpaper::BIND
+                || screensaver::is_sensitive(contract)
             {
-                // A service error may echo the phone/email/OTP/token. Never log its text.
-                tracing::debug!(path, %status, code, "NRD auth request failed");
+                // A service error may echo credentials, QR tickets, phone, email, or OTP. Never log its text.
+                tracing::debug!(path, %status, code, "NRD sensitive request failed");
             } else {
                 tracing::debug!(path, %status, code, message = %envelope.msg, "NRD business request failed");
             }
