@@ -24,7 +24,7 @@ pub(crate) fn probe(
         if !is_active() {
             bail!("被控准备已取消");
         }
-        if let Some(captured) = desktop.next(50, 1, false, false, (1280, 720))? {
+        if let Some(captured) = desktop.next(50, 1, false, false, (1280, 720), None)? {
             frame = Some(captured);
             break;
         }
@@ -612,7 +612,7 @@ mod throughput_tests {
         while started.elapsed() < std::time::Duration::from_secs(3) {
             let t = std::time::Instant::now();
             // `maximum` 就是 `size`：抓帧这一步再缩放一次的话又会和编码器对不上。
-            if let Some(frame) = desktop.next(16, QUALITY, false, false, size).unwrap() {
+            if let Some(frame) = desktop.next(16, QUALITY, false, false, size, None).unwrap() {
                 cached = Some(frame);
             }
             capture += t.elapsed();

@@ -223,6 +223,7 @@ mod real {
             quality: i32,
             hdr: bool,
             maximum: (u32, u32),
+            mask_policy: Option<&crate::features::host::assist::WindowProtection>,
         ) -> Result<Option<capture::RawCapture>> {
             anyhow::ensure!(!self.output.is_closed(), "画面发送队列已关闭");
             let submitted = (self.output.capacity() > 0).then(|| {
@@ -243,6 +244,7 @@ mod real {
                 },
                 submitted,
                 &mut self.ring,
+                mask_policy,
             )
         }
 
@@ -448,6 +450,7 @@ mod real {
                 job.capture.white,
                 job.capture.source_hdr,
                 job.capture.request,
+                job.capture.mask.as_ref(),
             )?;
             let timestamp_100ns =
                 (job.capture.captured.duration_since(started).as_nanos() / 100) as i64;
@@ -641,6 +644,7 @@ impl Pipeline {
         _quality: i32,
         _hdr: bool,
         _maximum: (u32, u32),
+        _mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<capture::RawCapture>> {
         Ok(None)
     }

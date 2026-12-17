@@ -42,6 +42,7 @@ pub(crate) mod terminal;
 pub(crate) mod transfer;
 pub(crate) mod virtual_audio;
 pub(crate) mod window_atlas;
+pub(crate) mod window_mask;
 pub(crate) mod wol;
 
 use crate::media::encoding as format;

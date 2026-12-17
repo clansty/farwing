@@ -95,6 +95,8 @@ pub(super) struct CenterUi {
     #[cfg(target_os = "linux")]
     login_screen: unattended_linux::ViewState,
     host_assist_password: Option<host_assist::PasswordEditor>,
+    #[cfg(windows)]
+    host_assist_window_protection: Option<host_assist::WindowProtectionEditor>,
     host_assist_settings_edition: Option<Edition>,
     host_assist_show_code: bool,
     pub(super) guest_assist_open: bool,
@@ -191,6 +193,10 @@ impl CenterUi {
 
     pub(super) fn clear_host_assist(&mut self) {
         self.host_assist_password = None;
+        #[cfg(windows)]
+        {
+            self.host_assist_window_protection = None;
+        }
         self.host_assist_settings_edition = None;
         self.host_assist_show_code = false;
     }

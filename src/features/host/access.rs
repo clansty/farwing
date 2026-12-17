@@ -1729,6 +1729,14 @@ impl Lease {
     pub(crate) fn clipboard_settings(&self) -> super::clipboard::Settings {
         self.handle.clipboard_settings()
     }
+    /// 当前会话生效的敏感窗口保护策略；远程协助始终适用，普通会话仅在开启“全部连接生效”时适用。
+    pub(crate) fn window_protection(&self) -> Option<super::assist::WindowProtection> {
+        if !self.requested() {
+            return None;
+        }
+        let policy = self.handle.assistance.window_protection();
+        policy.applies_to(self.is_assistance()).then_some(policy)
+    }
     pub(crate) fn port_changes(&self) -> watch::Receiver<u64> {
         self.handle.port_changed.subscribe()
     }

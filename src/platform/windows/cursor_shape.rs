@@ -28,9 +28,39 @@ pub(crate) struct Snapshot {
 pub(crate) struct Sampler {
     handle: usize,
     image: Option<Image>,
+    forbidden: Option<Image>,
     sampled: Option<std::time::Instant>,
 }
 impl Sampler {
+    /// 当远程光标位于受保护的敏感窗口上方时，返回缓存的 `IDC_NO`（禁止）图标提示远端操作被拦截，
+    /// 同时不改变本机真实光标样式。
+    pub fn forbidden_image(&mut self) -> Result<Image> {
+        if let Some(image) = &self.forbidden {
+            return Ok(image.clone());
+        }
+        use base64::Engine;
+        use image::ImageEncoder;
+        let handle = unsafe { LoadCursorW(None, IDC_NO) }?.0 as usize;
+        let shape = shape(handle)?;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(
+            &shape.rgba,
+            shape.width,
+            shape.height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        ensure!(png.len() <= 4 * 1024 * 1024, "光标图片过大");
+        let image = Image {
+            width: shape.width,
+            height: shape.height,
+            hotspot: shape.hotspot,
+            kind: IDC_NO.0 as usize as i32,
+            png: base64::engine::general_purpose::STANDARD.encode(png),
+        };
+        self.forbidden = Some(image.clone());
+        Ok(image)
+    }
+
     pub fn sample(&mut self) -> Result<Snapshot> {
         let pointer = pointer()?;
         if pointer.showing

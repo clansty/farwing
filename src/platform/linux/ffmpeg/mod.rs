@@ -573,7 +573,7 @@ mod tests {
         let mut index = 0i64;
         let (mut before, mut after) = ((0usize, 0u32), (0usize, 0u32));
         while after.1 < settle && started.elapsed() < std::time::Duration::from_secs(120) {
-            let Ok(Some(frame)) = desktop.next(33, quality, false, false, maximum) else {
+            let Ok(Some(frame)) = desktop.next(33, quality, false, false, maximum, None) else {
                 continue;
             };
             let size = (frame.width, frame.height);
@@ -655,7 +655,7 @@ mod tests {
         let (mut frames, mut keyframes, mut bytes) = (0, 0, 0usize);
         let mut sizes = Vec::new();
         while started.elapsed() < std::time::Duration::from_secs(15) {
-            let Ok(Some(frame)) = desktop.next(33, quality, false, false, maximum) else {
+            let Ok(Some(frame)) = desktop.next(33, quality, false, false, maximum, None) else {
                 continue;
             };
             let size = (frame.width, frame.height);
@@ -769,7 +769,7 @@ mod tests {
         let started = std::time::Instant::now();
         while started.elapsed() < std::time::Duration::from_secs(15) {
             let at = std::time::Instant::now();
-            let Ok(Some(frame)) = desktop.next(33, quality, false, false, maximum) else {
+            let Ok(Some(frame)) = desktop.next(33, quality, false, false, maximum, None) else {
                 continue;
             };
             // 只统计真的拿到画面那几次：等合成器出帧（画面没动就没有）不算工作。
@@ -851,7 +851,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             // niri 只在有 damage 的时候才提交一帧，静止的屏幕得等到下一次变化。
             while std::time::Instant::now() < deadline {
-                let Ok(Some(frame)) = desktop.next(200, 4, false, false, (3840, 2160)) else {
+                let Ok(Some(frame)) = desktop.next(200, 4, false, false, (3840, 2160), None) else {
                     continue;
                 };
                 let pixels = frame.image.pixels().unwrap();

@@ -1005,6 +1005,7 @@ impl AtlasCapturer {
                 hdr: false,
             },
             None,
+            None,
         )?;
         let mut out_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
