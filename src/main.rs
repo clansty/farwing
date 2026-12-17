@@ -101,6 +101,9 @@ enum Commands {
     },
     #[cfg(windows)]
     #[command(hide = true)]
+    TerminalDaemon,
+    #[cfg(windows)]
+    #[command(hide = true)]
     Component {
         #[arg(value_enum)]
         component: openuuyc::application::ComponentKind,
@@ -151,6 +154,18 @@ enum Commands {
         /// 新建一个会话并直接接上；位置参数作为名字
         #[arg(long)]
         new: bool,
+        /// 新建远端会话时指定的 Shell 标识（如 `pwsh`、`cmd`、`zsh`、`bash`）
+        #[arg(long)]
+        shell: Option<String>,
+        /// 列出远端可用 Shell
+        #[arg(long)]
+        shells: bool,
+        /// 结束指定的远端终端会话编号
+        #[arg(long)]
+        kill: bool,
+        /// 重命名指定的远端终端会话编号
+        #[arg(long)]
+        rename: Option<String>,
         /// 对端设备名称（必须唯一且完全匹配）
         #[arg(long, conflicts_with = "device_id")]
         device: Option<String>,
@@ -473,6 +488,8 @@ fn main() -> Result<()> {
         Commands::CaptureAgent { pipe, parent } => {
             openuuyc::application::capture_agent(&pipe, parent)
         }
+        #[cfg(windows)]
+        Commands::TerminalDaemon => openuuyc::application::terminal_daemon(),
         #[cfg(target_os = "linux")]
         Commands::Service { .. } | Commands::GreeterGrant => {
             openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
@@ -483,6 +500,10 @@ fn main() -> Result<()> {
             session,
             list,
             new,
+            shell,
+            shells,
+            kill,
+            rename,
             device,
             device_id,
             via_gui,
@@ -493,6 +514,10 @@ fn main() -> Result<()> {
                     session.as_deref(),
                     list,
                     new,
+                    shell,
+                    shells,
+                    kill,
+                    rename,
                     device,
                     device_id,
                     via_gui,
@@ -675,7 +700,8 @@ fn internal_role(command: &Commands) -> bool {
         | Commands::Service
         | Commands::HostResident { .. }
         | Commands::InputAgent { .. }
-        | Commands::CaptureAgent { .. } => true,
+        | Commands::CaptureAgent { .. }
+        | Commands::TerminalDaemon => true,
         _ => false,
     }
 }

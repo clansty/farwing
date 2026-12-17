@@ -46,7 +46,7 @@ impl DataChannels {
         profile: ConnectionMediaProfile,
         uu_kcp: UuKcpControl,
         connection: Weak<RTCPeerConnection>,
-        terminal: bool,
+        _terminal: bool,
     ) -> Self {
         let workers = SessionWorkers::new("RTC peer");
         let streamer_sender_started = Arc::new(AtomicBool::new(false));
@@ -59,24 +59,37 @@ impl DataChannels {
                 // Local channels start with id == 0 before SCTP assigns stream IDs.
                 // Bind the real stream ID on open so stream 0 (CONTROL_DATA_CHANNEL)
                 // is never poisoned as Rejected during pre-open mixed-KCP buffering.
+                terminal_transport.attach_channel(channel);
+                let binary = Arc::clone(channel);
+                let term_low = Arc::clone(&terminal_transport);
+                workers.spawn(async move {
+                    binary
+                        .set_buffered_amount_low_threshold(4 * 1024 * 1024)
+                        .await;
+                    binary
+                        .on_buffered_amount_low(Box::new(move || {
+                            term_low.wake();
+                            Box::pin(async {})
+                        }))
+                        .await;
+                });
                 let weak_channel = Arc::downgrade(channel);
                 let kcp = uu_kcp.clone();
+                let term_open = Arc::clone(&terminal_transport);
                 channel.on_open(Box::new(move || {
+                    term_open.wake();
                     if let Some(ch) = weak_channel.upgrade() {
                         kcp.bind_stream(ch.id(), false);
                     }
                     Box::pin(async {})
                 }));
-                terminal_transport.attach_channel(channel);
-                let diagnostics_sink = (!terminal).then(|| stream_control.diagnostics().attach(channel));
+                let diagnostics_sink = stream_control.diagnostics().attach(channel);
                 let message_terminal = Arc::clone(&terminal_transport);
                 let message_diagnostics = diagnostics_sink.clone();
                 channel.on_message(Box::new(move |message| {
-                    // OUDIAG01 与 TERM / protobuf 头部互斥，可安全复用观看会话的同一条 BINARY 通道。
+                    // OUDIAG01 与 TERM / protobuf / OUTERM01 头部互斥，可安全复用同一条 BINARY 通道。
                     if message.data.starts_with(crate::diagnostics::remote::MAGIC) {
-                        if let Some(sink) = &message_diagnostics {
-                            sink.handle_message(&message.data);
-                        }
+                        message_diagnostics.handle_message(&message.data);
                     } else {
                         message_terminal.handle_message(&message.data);
                     }
@@ -85,9 +98,7 @@ impl DataChannels {
                 let close_terminal = Arc::clone(&terminal_transport);
                 let close_diagnostics = diagnostics_sink;
                 channel.on_close(Box::new(move || {
-                    if let Some(sink) = &close_diagnostics {
-                        sink.handle_close();
-                    }
+                    close_diagnostics.handle_close();
                     close_terminal.handle_close();
                     Box::pin(async {})
                 }));

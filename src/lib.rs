@@ -65,12 +65,17 @@ pub async fn debug_dual_probe(
     let handle = features::terminal::service::start_for(client.clone(), &device.device_id).await?;
     let sessions = handle.list().await?;
     println!("终端会话 {} 条", sessions.len());
-    let mut attach = handle.attach(None, Some(format!("probe-{}", std::process::id())), 80, 24)?;
+    let mut attach = handle.attach(
+        None,
+        Some(format!("probe-{}", std::process::id())),
+        None,
+        80,
+        24,
+    )?;
     let info = attach
         .ready
         .await
-        .map_err(|_| anyhow::anyhow!("终端服务未回复"))?
-        .map_err(anyhow::Error::msg)?;
+        .map_err(|_| anyhow::anyhow!("终端服务未回复"))??;
     println!("已接上新会话 {} （{}）", info.handle, info.name);
     attach
         .input

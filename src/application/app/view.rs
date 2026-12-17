@@ -104,6 +104,12 @@ pub(super) struct CenterUi {
     pub(super) terminal_popup_target: Option<DeviceKey>,
     /// 上一次给终端服务续期的时刻；面板开着时每两秒一次。
     pub(super) terminal_last_touch: Option<Instant>,
+    /// 远端终端锁屏密码输入框缓冲（关闭弹窗或提交后即刻 zeroize）。
+    pub(super) terminal_unlock_password: String,
+    /// 远端终端正在内联重命名的 `(session_id, draft_name)`。
+    pub(super) terminal_rename: Option<(u32, String)>,
+    /// 新建远端终端时选择的 Shell ID（空串表示使用对端默认 Shell）。
+    pub(super) terminal_selected_shell: String,
     /// 从设备列表「应用窗口」跳转到详情页时自动展开应用窗口面板。
     pub(super) open_atlas_popup: Option<DeviceKey>,
     pub(super) shortcuts: crate::application::viewer_shortcuts::Editor,
@@ -204,6 +210,9 @@ impl CenterUi {
         self.terminal_auto_target = None;
         self.terminal_popup_target = None;
         self.terminal_last_touch = None;
+        crate::features::terminal::protocol::zeroize_string(&mut self.terminal_unlock_password);
+        self.terminal_rename = None;
+        self.terminal_selected_shell.clear();
         self.open_atlas_popup = None;
     }
     pub(super) fn close_details_for(&mut self, edition: Edition) {

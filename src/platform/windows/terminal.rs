@@ -44,6 +44,7 @@ pub(crate) fn foreground_supported() -> bool {
 /// SYSTEM 交给主控，而授权只承诺“以当前用户身份开终端”，这和 POSIX 后端
 /// 拒绝 root 是同一类越权。读不到身份时也拒绝——没核对过的账号不能开
 /// shell。结果进程内不会变，缓存一次省掉每次连接都去查令牌。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn unavailable() -> Option<&'static str> {
     /// LocalSystem 的固定 SID。
     const LOCAL_SYSTEM: &str = "S-1-5-18";
@@ -67,6 +68,7 @@ pub(crate) fn unavailable() -> Option<&'static str> {
 /// would search `PATH` for a bare name, but callers and tests compare the
 /// answer against the filesystem, and an absolute path also keeps a stray
 /// `cmd.exe` earlier in `PATH` from being run instead.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_shell(requested: &str) -> String {
     let name = match requested.trim().to_ascii_lowercase().as_str() {
         "powershell" | "powershell.exe" | "pwsh" => "powershell.exe",
@@ -89,6 +91,24 @@ pub(crate) fn resolve_shell(requested: &str) -> String {
 /// `ComSpec`, which is `cmd.exe` unless the user changed it.
 pub(crate) fn default_shell() -> String {
     std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned())
+}
+
+pub(crate) fn shell_label(path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("pwsh") {
+        "PowerShell 7".into()
+    } else if lower.contains("powershell") {
+        "PowerShell".into()
+    } else if lower.contains("cmd") {
+        "CMD".into()
+    } else {
+        path.to_owned()
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn discover_shells() -> Vec<crate::features::terminal::protocol::ShellOption> {
+    Vec::new()
 }
 
 /// The shell and everything it starts, held in one Windows job.
@@ -242,6 +262,7 @@ impl Session {
 
     /// The shell this session runs.
     /// ConPTY 不暴露前台进程组，控制台 API 也不给进程树；这里先不报。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn foreground(&self) -> Option<crate::platform::Foreground> {
         None
     }
@@ -322,23 +343,25 @@ impl Session {
         unsafe { ResizePseudoConsole(self.console, size) }.context("调整伪控制台尺寸失败")
     }
 
-    /// Whether the shell has exited.
-    pub(crate) fn exited(&mut self) -> bool {
+    /// Whether the shell has exited, returning its exit code when known.
+    pub(crate) fn exited(&mut self) -> Option<i32> {
         // SAFETY: the process handle is open for the life of `self`.
         let waited = unsafe { WaitForSingleObject(self.process, 0) };
+        let mut code = 0u32;
         if waited == WAIT_OBJECT_0 {
-            return true;
+            let _ = unsafe { GetExitCodeProcess(self.process, &mut code) };
+            return Some(code as i32);
         }
         // A bad handle must not look like a live shell.
         if waited == WAIT_FAILED {
-            return true;
+            return Some(-1);
         }
-        let mut code = 0u32;
         // SAFETY: as above, with a live out-parameter.
-        matches!(
-            unsafe { GetExitCodeProcess(self.process, &mut code) },
-            Ok(())
-        ) && code != 259 // STILL_ACTIVE
+        if unsafe { GetExitCodeProcess(self.process, &mut code) }.is_ok() && code != 259 {
+            Some(code as i32)
+        } else {
+            None
+        }
     }
 }
 
@@ -629,7 +652,7 @@ mod tests {
         session.write(b"exit\r\n").expect("write");
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            if session.exited() {
+            if session.exited().is_some() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));

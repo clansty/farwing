@@ -1,10 +1,9 @@
-//! 主控端到对端终端通道的连接。
+//! 主控端到对端终端通道的连接与可靠分片传输适配。
 //!
-//! 一条 `kind = 8` 的会话只承载终端。被控端把 `BINARY_DATA_CHANNEL` 交给
-//! TERM 帧处理器，所以这里也直接接管同一条数据通道：会话列表、开 shell、
-//! 标准输入输出都在这条通道上排队。
+//! 既可接管独立 `kind = 8` 会话的 `BINARY_DATA_CHANNEL`，也可复用正在观看的
+//! 主会话 `BINARY_DATA_CHANNEL`（与 `OUDIAG01` 远端诊断按前缀互斥共存）。
 
-use super::protocol::{Frame, FrameType, MAGIC};
+use super::protocol::{Frame, FrameType, Packet, SCTP_CHUNK_MAX, is_native_frame, is_terminal_frame};
 use crate::account::api::DeviceInfo;
 use crate::account::client::AuthenticatedClient;
 use crate::media::ConnectionMediaOptions;
@@ -13,10 +12,15 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+
+const BUFFER_LIMIT: usize = 8 * 1024 * 1024;
+const WIRE_LIMIT: usize = 1024 * 1024 + 64;
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|error| error.into_inner())
@@ -30,56 +34,79 @@ fn hex_prefix(data: &[u8], limit: usize) -> String {
         .join(" ")
 }
 
-fn control_payload_preview(kind: FrameType, payload: &[u8]) -> Option<String> {
-    if matches!(kind, FrameType::Stdout | FrameType::Stdin) || payload.is_empty() {
-        return None;
+fn packet_preview(packet: &Packet) -> Option<String> {
+    match packet {
+        Packet::Frame(frame) => {
+            if matches!(frame.kind, FrameType::Stdout | FrameType::Stdin | FrameType::UnlockReq)
+                || frame.payload.is_empty()
+            {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&frame.payload);
+            let mut out: String = text.chars().take(256).collect();
+            if text.chars().count() > 256 {
+                out.push_str("...");
+            }
+            Some(out)
+        }
+        Packet::Pb(pb) => Some(format!("{pb:?}")),
+        Packet::Native(native) => Some(format!("{native:?}")),
     }
-    let text = String::from_utf8_lossy(payload);
-    let mut out: String = text.chars().take(256).collect();
-    if text.chars().count() > 256 {
-        out.push_str("...");
-    }
-    Some(out)
 }
 
-/// 终端连接的数据通道与帧订阅队列。
-///
-/// 既可接管独立 `kind = 8` 会话的 `BINARY_DATA_CHANNEL`，也可复用正在观看的
-/// 主会话 `BINARY_DATA_CHANNEL`；通过订阅 ID 进退，退订时不影响底层观看通道。
 #[derive(Default)]
 struct Subscriber {
     next_id: u64,
-    active: Option<(u64, mpsc::UnboundedSender<Frame>)>,
+    active: Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>,
 }
 
-#[derive(Default)]
+/// 终端连接的数据通道与原始包订阅队列。
+///
+/// 通过订阅 ID 进退，退订时不影响底层观看通道。
 pub(crate) struct Transport {
     channel: Mutex<Option<Weak<RTCDataChannel>>>,
     subscriber: Mutex<Subscriber>,
+    changed: Notify,
+    send_lock: tokio::sync::Mutex<()>,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            channel: Mutex::new(None),
+            subscriber: Mutex::new(Subscriber::default()),
+            changed: Notify::new(),
+            send_lock: tokio::sync::Mutex::new(()),
+        }
+    }
 }
 
 impl Transport {
     pub(crate) fn attach_channel(&self, channel: &Arc<RTCDataChannel>) {
         *lock(&self.channel) = Some(Arc::downgrade(channel));
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn wake(&self) {
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn handle_message(&self, data: &[u8]) {
-        if data.starts_with(MAGIC) {
-            if let Some(frame) = Frame::parse(data) {
-                let preview = control_payload_preview(frame.kind, &frame.payload);
+        if data.starts_with(crate::diagnostics::remote::MAGIC) {
+            return;
+        }
+        if data.len() > WIRE_LIMIT {
+            tracing::warn!(bytes = data.len(), "dropping oversized terminal packet");
+            return;
+        }
+        if is_terminal_frame(data) {
+            if let Ok(frame) = Frame::decode(data) {
                 tracing::debug!(
                     kind = ?frame.kind,
                     session = frame.session,
                     bytes = frame.payload.len(),
-                    preview = ?preview,
                     "terminal frame received"
                 );
-                let mut sub = lock(&self.subscriber);
-                if let Some((_, sender)) = &sub.active
-                    && sender.send(frame).is_err()
-                {
-                    sub.active = None;
-                }
             } else {
                 tracing::warn!(
                     bytes = data.len(),
@@ -87,25 +114,31 @@ impl Transport {
                     "terminal frame unparsed"
                 );
             }
+        } else if is_native_frame(data) {
+            tracing::debug!(bytes = data.len(), "terminal native message received");
         } else {
-            tracing::debug!(
-                bytes = data.len(),
-                head = %hex_prefix(data, 32),
-                "terminal non-TERM message received"
-            );
+            tracing::debug!(bytes = data.len(), "terminal pb message received");
+        }
+        let mut sub = lock(&self.subscriber);
+        if let Some((_, sender)) = &sub.active
+            && sender.send(data.to_vec()).is_err()
+        {
+            sub.active = None;
         }
     }
 
     pub(crate) fn handle_close(&self) {
         // 丢掉发送端让正在等帧的终端服务看到 None 并走退出/重连逻辑。
+        *lock(&self.channel) = None;
         lock(&self.subscriber).active = None;
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn close(&self) {
         self.handle_close();
     }
 
-    pub(crate) fn subscribe(&self) -> (u64, mpsc::UnboundedReceiver<Frame>) {
+    pub(crate) fn subscribe(&self) -> (u64, mpsc::UnboundedReceiver<Vec<u8>>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let mut sub = lock(&self.subscriber);
         sub.next_id = sub.next_id.wrapping_add(1).max(1);
@@ -125,34 +158,72 @@ impl Transport {
         lock(&self.channel).as_ref().and_then(Weak::upgrade)
     }
 
+    pub(crate) fn ready(&self) -> bool {
+        self.channel()
+            .is_some_and(|c| c.ready_state() == RTCDataChannelState::Open)
+    }
+
     pub(crate) async fn wait_open(&self, cancel: &CancellationToken) -> Result<Arc<RTCDataChannel>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Some(channel) = self.channel()
-                && channel.ready_state() == RTCDataChannelState::Open
-            {
-                return Ok(channel);
-            }
-            if cancel.is_cancelled() {
-                bail!("终端连接已取消");
-            }
-            if tokio::time::Instant::now() >= deadline {
-                bail!("终端数据通道未建立");
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("终端连接已取消"),
+            res = tokio::time::timeout(OPEN_TIMEOUT, async {
+                loop {
+                    let wake = self.changed.notified();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    if let Some(ch) = self.channel()
+                        && ch.ready_state() == RTCDataChannelState::Open
+                    {
+                        return ch;
+                    }
+                    wake.await;
+                }
+            }) => res.context("终端数据通道未建立"),
         }
+    }
+
+    pub(crate) async fn send_packet(&self, packet: &Packet) -> Result<()> {
+        if let Some(preview) = packet_preview(packet) {
+            tracing::debug!(%preview, "terminal packet sending");
+        }
+        let bytes = Bytes::from(packet.encode()?);
+        self.send_raw(bytes).await
+    }
+
+    pub(crate) async fn send_raw(&self, bytes: Bytes) -> Result<()> {
+        ensure!(bytes.len() <= WIRE_LIMIT, "终端消息过大");
+        let channel = self.channel().context("远程终端连接已关闭")?;
+        tokio::time::timeout(SEND_TIMEOUT, async {
+            let _guard = self.send_lock.lock().await;
+            loop {
+                let wake = self.changed.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                ensure!(
+                    channel.ready_state() == RTCDataChannelState::Open,
+                    "远程终端数据通道已关闭"
+                );
+                if channel.buffered_amount().await + bytes.len() <= BUFFER_LIMIT {
+                    break;
+                }
+                wake.await;
+            }
+            channel.send(&bytes).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("发送终端消息超时")??;
+        Ok(())
     }
 }
 
 /// 一条已经握手完成的终端连接。
-///
-/// 统一经 `ControllerConnection::connect_terminal` 复用或创建设备房间，
-/// 关闭时通过共享会话只摘掉自己的那一路，房间里的其他会话不受影响。
 pub(crate) struct Connection {
     inner: Option<ControllerConnection>,
     transport: Arc<Transport>,
     subscription: u64,
-    frames: mpsc::UnboundedReceiver<Frame>,
+    incoming: mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
 impl Drop for Connection {
@@ -178,7 +249,7 @@ impl Connection {
         )
         .await?;
         let transport = inner.terminal_transport();
-        let (subscription, frames) = transport.subscribe();
+        let (subscription, incoming) = transport.subscribe();
         if let Err(error) = transport.wait_open(cancel).await {
             transport.unsubscribe(subscription);
             let _ = inner.close().await;
@@ -188,33 +259,40 @@ impl Connection {
             inner: Some(inner),
             transport,
             subscription,
-            frames,
+            incoming,
         })
     }
 
-    pub(crate) async fn send(&self, kind: FrameType, session: u32, payload: &[u8]) -> Result<()> {
-        let channel = self.transport.channel().context("终端连接已断开")?;
-        ensure!(
-            channel.ready_state() == RTCDataChannelState::Open,
-            "终端数据通道已关闭"
-        );
-        let preview = control_payload_preview(kind, payload);
-        tracing::debug!(
-            kind = ?kind,
-            session,
-            bytes = payload.len(),
-            preview = ?preview,
-            "terminal frame sending"
-        );
-        let bytes = Bytes::from(Frame::encode(kind, session, payload));
-        tokio::time::timeout(Duration::from_secs(10), channel.send(&bytes))
-            .await
-            .context("发送终端消息超时")??;
+    pub(crate) async fn send_packet(&self, packet: &Packet) -> Result<()> {
+        self.transport.send_packet(packet).await
+    }
+
+    pub(crate) async fn send_stdin_chunked(&self, session: u32, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        for chunk in data.chunks(SCTP_CHUNK_MAX) {
+            let packet = Packet::Frame(Frame::new(FrameType::Stdin, session, chunk.to_vec()));
+            self.transport.send_packet(&packet).await?;
+        }
         Ok(())
     }
 
-    pub(crate) async fn next_frame(&mut self) -> Option<Frame> {
-        self.frames.recv().await
+    pub(crate) async fn next_packet(&mut self) -> Option<Packet> {
+        while let Some(raw) = self.incoming.recv().await {
+            match Packet::decode(&raw) {
+                Ok(packet) => return Some(packet),
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        bytes = raw.len(),
+                        head = %hex_prefix(&raw, 32),
+                        "ignored unparsed terminal packet"
+                    );
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn alive(&self) -> bool {

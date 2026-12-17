@@ -5,7 +5,8 @@
 //! `127.0.0.1` 上开一个带随机令牌的通道，CLI 先在这里列出、开终端、接上；
 //! GUI 没跑时 CLI 会在自己进程里起同样的私有通道，代码路径完全一致。
 
-use super::service::{self, Attach, ClientInput, ServiceOutput};
+use super::protocol::zeroize_string;
+use super::service::{self, Attach, ClientInput, LockedError, ServiceOutput};
 use crate::account::{client::AuthenticatedClient, edition::Edition};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -272,18 +273,86 @@ async fn handle_connection(stream: TcpStream, resolver: Resolver, token: String)
         .and_then(serde_json::Value::as_str)
         .context("终端控制请求缺少设备")?;
     let handle = resolver.handle(edition, device_id).await?;
-    match request
+    let action = request
         .get("action")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-    {
-        "list" => {
-            let sessions = handle.list().await?;
-            write_json(
-                &mut write_half,
-                &serde_json::json!({"ok": true, "sessions": sessions}),
-            )
-            .await?;
+        .unwrap_or_default();
+    match action {
+        "list" => match handle.list().await {
+            Ok(sessions) => {
+                write_json(
+                    &mut write_half,
+                    &serde_json::json!({"ok": true, "sessions": sessions}),
+                )
+                .await?;
+            }
+            Err(error) => {
+                write_error(&mut write_half, &error).await?;
+            }
+        },
+        "shells" => match handle.shells().await {
+            Ok(shells) => {
+                write_json(
+                    &mut write_half,
+                    &serde_json::json!({"ok": true, "shells": shells}),
+                )
+                .await?;
+            }
+            Err(error) => {
+                write_error(&mut write_half, &error).await?;
+            }
+        },
+        "unlock" => {
+            let mut password = request
+                .get("password")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let res = handle.unlock(std::mem::take(&mut password)).await;
+            zeroize_string(&mut password);
+            match res {
+                Ok(()) => {
+                    write_json(&mut write_half, &serde_json::json!({"ok": true})).await?;
+                }
+                Err(error) => {
+                    write_error(&mut write_half, &error).await?;
+                }
+            }
+        }
+        "kill" => {
+            let session = request
+                .get("session")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .context("终端结束请求缺少有效的 session 编号")?;
+            match handle.kill(session).await {
+                Ok(()) => {
+                    write_json(&mut write_half, &serde_json::json!({"ok": true})).await?;
+                }
+                Err(error) => {
+                    write_error(&mut write_half, &error).await?;
+                }
+            }
+        }
+        "rename" => {
+            let session = request
+                .get("session")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .context("终端重命名请求缺少有效的 session 编号")?;
+            let name = request
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .context("终端重命名请求缺少新名称")?
+                .to_owned();
+            match handle.rename(session, name).await {
+                Ok(()) => {
+                    write_json(&mut write_half, &serde_json::json!({"ok": true})).await?;
+                }
+                Err(error) => {
+                    write_error(&mut write_half, &error).await?;
+                }
+            }
         }
         "attach" => {
             let session = request
@@ -292,6 +361,10 @@ async fn handle_connection(stream: TcpStream, resolver: Resolver, token: String)
                 .and_then(|value| u32::try_from(value).ok());
             let name = request
                 .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let shell = request
+                .get("shell")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
             let cols = request
@@ -304,7 +377,7 @@ async fn handle_connection(stream: TcpStream, resolver: Resolver, token: String)
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| u16::try_from(value).ok())
                 .unwrap_or(24);
-            let attach = handle.attach(session, name, cols, rows)?;
+            let attach = handle.attach(session, name, shell, cols, rows)?;
             let Attach {
                 ready,
                 input,
@@ -316,12 +389,8 @@ async fn handle_connection(stream: TcpStream, resolver: Resolver, token: String)
                 .context("终端服务已停止")?;
             let attached = match attached {
                 Ok(attached) => attached,
-                Err(message) => {
-                    write_json(
-                        &mut write_half,
-                        &serde_json::json!({"ok": false, "message": message}),
-                    )
-                    .await?;
+                Err(error) => {
+                    write_error(&mut write_half, &error).await?;
                     return Ok(());
                 }
             };
@@ -340,6 +409,19 @@ async fn handle_connection(stream: TcpStream, resolver: Resolver, token: String)
         other => bail!("未知的终端控制操作：{other}"),
     }
     Ok(())
+}
+
+async fn write_error(writer: &mut (impl AsyncWrite + Unpin), error: &anyhow::Error) -> Result<()> {
+    let locked = error.downcast_ref::<LockedError>().is_some();
+    write_json(
+        writer,
+        &serde_json::json!({
+            "ok": false,
+            "locked": locked,
+            "message": format!("{error:#}"),
+        }),
+    )
+    .await
 }
 
 async fn write_json(
@@ -369,7 +451,7 @@ async fn bridge(
                     let line = format!("\r\n\x1b[31m{message}\x1b[0m\r\n");
                     write_frame(&mut writer, FRAME_OUTPUT, line.as_bytes()).await?;
                 }
-                ServiceOutput::Exit => {
+                ServiceOutput::Exit(_) => {
                     let _ = write_frame(&mut writer, FRAME_EXIT, &[]).await;
                     if let Some(done) = done_tx.take() {
                         let _ = done.send(());

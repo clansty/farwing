@@ -854,11 +854,7 @@ impl DeviceCenterApp {
                 let state =
                     crate::features::terminal::service::snapshot(edition, &controller_id, &id);
                 let terminal_active = state.as_ref().is_some_and(|state| {
-                    matches!(
-                        state.phase,
-                        crate::features::terminal::service::Phase::Connecting
-                            | crate::features::terminal::service::Phase::Ready
-                    )
+                    state.phase != crate::features::terminal::service::Phase::Failed
                 });
                 let mut terminal_ui =
                     ui.new_child(egui::UiBuilder::new().max_rect(terminal_rect));
@@ -882,6 +878,11 @@ impl DeviceCenterApp {
                     self.center_ui.terminal_auto_target = None;
                     self.center_ui.terminal_popup_target = None;
                     self.center_ui.terminal_last_touch = None;
+                    crate::features::terminal::protocol::zeroize_string(
+                        &mut self.center_ui.terminal_unlock_password,
+                    );
+                    self.center_ui.terminal_rename = None;
+                    self.center_ui.terminal_selected_shell.clear();
                 }
                 let empty_ready = state.as_ref().is_some_and(|state| {
                     state.phase == crate::features::terminal::service::Phase::Ready
@@ -894,11 +895,17 @@ impl DeviceCenterApp {
                 let mut launch_session = None;
                 let mut manual_new = false;
                 let mut retry = false;
+                let mut kill_session = None;
+                let mut rename_submit: Option<(u32, String)> = None;
+                let mut unlock_submit: Option<String> = None;
+                let mut takeover_confirm: Option<crate::account::api::DeviceInfo> = None;
+                let mut clear_error = false;
                 egui::Popup::from_toggle_button_response(&terminal_button)
                     .id(popup_id)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
-                        ui.set_width(360.0);
+                        use crate::features::terminal::service::Phase;
+                        ui.set_width(390.0);
                         ui.ctx()
                             .request_repaint_after(Duration::from_millis(500));
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
@@ -926,11 +933,8 @@ impl DeviceCenterApp {
                             );
                         });
                         ui.separator();
-                        match &state {
-                            Some(state)
-                                if state.phase
-                                    == crate::features::terminal::service::Phase::Failed =>
-                            {
+                        match state.as_ref().map(|s| (&s.phase, s)) {
+                            Some((Phase::Failed, state)) => {
                                 ui.label(
                                     egui::RichText::new(
                                         state.error.as_deref().unwrap_or("连接终端服务失败"),
@@ -942,11 +946,84 @@ impl DeviceCenterApp {
                                     retry = true;
                                 }
                             }
-                            Some(state)
-                                if state.phase
-                                    == crate::features::terminal::service::Phase::Ready
-                                    && state.listed =>
-                            {
+                            Some((Phase::TakeoverRequired(target_dev), _)) => {
+                                ui.label(
+                                    egui::RichText::new("目标设备正在被其他设备控制，是否接管控制权以使用远程终端？")
+                                        .small()
+                                        .color(AMBER),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(crate::ui::controls::primary("确认接管"))
+                                        .clicked()
+                                    {
+                                        takeover_confirm = Some(target_dev.clone());
+                                    }
+                                    if ui
+                                        .add(crate::ui::controls::secondary("取消"))
+                                        .clicked()
+                                    {
+                                        terminal_disconnect = true;
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            Some((Phase::Locked { error, unlock_pending }, _)) => {
+                                ui.label(
+                                    egui::RichText::new("被控端处于锁屏状态，需验证系统登录密码后方可打开终端（不会解锁被控端物理屏幕）。")
+                                        .small()
+                                        .color(MUTED),
+                                );
+                                if let Some(err) = error {
+                                    ui.label(egui::RichText::new(err).small().color(RED));
+                                }
+                                let edit_resp = ui.add_enabled(
+                                    !*unlock_pending,
+                                    egui::TextEdit::singleline(
+                                        &mut self.center_ui.terminal_unlock_password,
+                                    )
+                                    .password(true)
+                                    .hint_text("输入被控端系统登录密码"),
+                                );
+                                let enter = edit_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                ui.horizontal(|ui| {
+                                    let btn = ui.add_enabled(
+                                        !*unlock_pending
+                                            && !self.center_ui.terminal_unlock_password.is_empty(),
+                                        crate::ui::controls::primary(if *unlock_pending {
+                                            "正在验证…"
+                                        } else {
+                                            "验证解锁"
+                                        }),
+                                    );
+                                    if (btn.clicked() || enter)
+                                        && !*unlock_pending
+                                        && !self.center_ui.terminal_unlock_password.is_empty()
+                                    {
+                                        unlock_submit = Some(std::mem::take(
+                                            &mut self.center_ui.terminal_unlock_password,
+                                        ));
+                                    }
+                                });
+                                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                            }
+                            Some((Phase::CheckingEnv, _)) => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(16.0));
+                                    ui.label("正在检查对端终端环境…");
+                                });
+                                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                            }
+                            Some((Phase::Ready, state)) if state.listed => {
+                                if let Some(err) = &state.error {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(err).small().color(RED));
+                                        if ui.small_button("忽略").clicked() {
+                                            clear_error = true;
+                                        }
+                                    });
+                                }
                                 if state.sessions.is_empty() {
                                     ui.label(
                                         egui::RichText::new("对端没有活跃终端会话")
@@ -955,54 +1032,153 @@ impl DeviceCenterApp {
                                     );
                                 }
                                 for session in &state.sessions {
+                                    let native = state.native_meta.get(&session.session_id);
                                     let (state_label, color) = match session.state.as_str() {
                                         "running" => ("运行中", GREEN),
                                         "detached" => ("已分离", MUTED),
                                         "exited" => ("已退出", RED),
                                         _ => ("未知", MUTED),
                                     };
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(if session.name.is_empty() {
-                                                "未命名"
-                                            } else {
-                                                &session.name
-                                            })
-                                            .strong(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(state_label).small().color(color),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
+                                    let is_renaming = self
+                                        .center_ui
+                                        .terminal_rename
+                                        .as_ref()
+                                        .is_some_and(|(sid, _)| *sid == session.session_id);
+                                    if is_renaming {
+                                        let mut cancel_rename = false;
+                                        if let Some((_, draft)) = &mut self.center_ui.terminal_rename {
+                                            ui.horizontal(|ui| {
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(draft)
+                                                        .desired_width(190.0)
+                                                        .hint_text("输入新会话名称"),
+                                                );
+                                                let enter = resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                                if (ui
+                                                    .add(crate::ui::controls::secondary("保存"))
+                                                    .clicked()
+                                                    || enter)
+                                                    && !draft.trim().is_empty()
+                                                {
+                                                    rename_submit =
+                                                        Some((session.session_id, draft.clone()));
+                                                }
                                                 if ui
-                                                    .add_enabled(
-                                                        session.state != "exited",
-                                                        crate::ui::controls::secondary("连接"),
-                                                    )
+                                                    .add(crate::ui::controls::secondary("取消"))
                                                     .clicked()
                                                 {
-                                                    launch_session = Some(session.session_id);
+                                                    cancel_rename = true;
                                                 }
-                                            },
-                                        );
-                                    });
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} · 编号 {}",
-                                            if session.shell.is_empty() {
-                                                "未知 shell"
+                                            });
+                                        }
+                                        if cancel_rename {
+                                            self.center_ui.terminal_rename = None;
+                                        }
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(if session.name.is_empty() {
+                                                    "未命名"
+                                                } else {
+                                                    &session.name
+                                                })
+                                                .strong(),
+                                            );
+                                            if let Some(exit_code) = native.and_then(|m| m.exit_code) {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{state_label} ({exit_code})"
+                                                    ))
+                                                    .small()
+                                                    .color(color),
+                                                );
                                             } else {
-                                                &session.shell
-                                            },
+                                                ui.label(
+                                                    egui::RichText::new(state_label)
+                                                        .small()
+                                                        .color(color),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            session.state != "exited",
+                                                            crate::ui::controls::secondary("连接"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        launch_session = Some(session.session_id);
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            session.state != "exited",
+                                                            crate::ui::controls::secondary("重命名"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.center_ui.terminal_rename = Some((
+                                                            session.session_id,
+                                                            session.name.clone(),
+                                                        ));
+                                                    }
+                                                    if ui
+                                                        .add(crate::ui::controls::secondary("结束"))
+                                                        .clicked()
+                                                    {
+                                                        kill_session = Some(session.session_id);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                    let shell_display = native
+                                        .and_then(|m| m.shell_label.as_deref())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(if session.shell.is_empty() {
+                                            "未知 shell"
+                                        } else {
+                                            session.shell.as_str()
+                                        });
+                                    let subtitle = match native
+                                        .and_then(|m| m.title.as_deref())
+                                        .filter(|t| !t.is_empty() && *t != session.name)
+                                    {
+                                        Some(title) => format!(
+                                            "{shell_display} · 编号 {} · {title}",
                                             session.session_id
-                                        ))
-                                        .small()
-                                        .color(MUTED),
-                                    );
+                                        ),
+                                        None => {
+                                            format!("{shell_display} · 编号 {}", session.session_id)
+                                        }
+                                    };
+                                    ui.label(egui::RichText::new(subtitle).small().color(MUTED));
                                 }
                                 ui.separator();
+                                if !state.available_shells.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(egui::RichText::new("Shell:").small().color(MUTED));
+                                        if ui
+                                            .selectable_label(
+                                                self.center_ui.terminal_selected_shell.is_empty(),
+                                                "默认",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.center_ui.terminal_selected_shell.clear();
+                                        }
+                                        for opt in &state.available_shells {
+                                            let selected =
+                                                self.center_ui.terminal_selected_shell == opt.id;
+                                            if ui.selectable_label(selected, &opt.label).clicked() {
+                                                self.center_ui.terminal_selected_shell =
+                                                    opt.id.clone();
+                                            }
+                                        }
+                                    });
+                                }
                                 if ui
                                     .add(crate::ui::controls::secondary("新建终端"))
                                     .clicked()
@@ -1013,7 +1189,7 @@ impl DeviceCenterApp {
                             _ => {
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Spinner::new().size(16.0));
-                                    ui.label("正在读取对端终端列表…");
+                                    ui.label("正在连接并读取对端终端…");
                                 });
                                 ui.ctx().request_repaint_after(Duration::from_millis(200));
                             }
@@ -1033,17 +1209,59 @@ impl DeviceCenterApp {
                 } else if !popup_open {
                     self.center_ui.terminal_popup_target = None;
                     self.center_ui.terminal_last_touch = None;
+                    if !self.center_ui.terminal_unlock_password.is_empty() {
+                        crate::features::terminal::protocol::zeroize_string(
+                            &mut self.center_ui.terminal_unlock_password,
+                        );
+                    }
+                    self.center_ui.terminal_rename = None;
+                }
+                if let Some(target_dev) = takeover_confirm {
+                    let approval =
+                        crate::session::controller::takeover::Approval::confirmed(&target_dev);
+                    crate::features::terminal::service::takeover_device(
+                        edition,
+                        &controller_id,
+                        &id,
+                        approval,
+                    );
+                }
+                if let Some(pwd) = unlock_submit {
+                    crate::features::terminal::service::unlock(edition, &controller_id, &id, pwd);
+                }
+                if let Some(sid) = kill_session {
+                    crate::features::terminal::service::kill(edition, &controller_id, &id, sid);
+                }
+                if let Some((sid, new_name)) = rename_submit {
+                    self.center_ui.terminal_rename = None;
+                    crate::features::terminal::service::rename(
+                        edition,
+                        &controller_id,
+                        &id,
+                        sid,
+                        new_name,
+                    );
+                }
+                if clear_error {
+                    crate::features::terminal::service::clear_error(edition, &controller_id, &id);
                 }
                 let is_auto = self.center_ui.terminal_auto_target.as_ref() == Some(&key);
-                if manual_new || (popup_open && empty_ready && !is_auto) {
+                let selected_shell = (!self.center_ui.terminal_selected_shell.is_empty())
+                    .then(|| self.center_ui.terminal_selected_shell.clone());
+                if manual_new
+                    || (popup_open
+                        && empty_ready
+                        && !is_auto
+                        && self.center_ui.terminal_rename.is_none())
+                {
                     self.center_ui.terminal_auto_target = Some(key.clone());
-                    self.launch_remote_terminal(edition, &id, None);
+                    self.launch_remote_terminal(edition, &id, None, selected_shell.as_deref());
                 } else if !popup_open && is_auto {
                     self.center_ui.terminal_auto_target = None;
                 }
                 if let Some(session) = launch_session {
                     self.center_ui.terminal_auto_target = Some(key.clone());
-                    self.launch_remote_terminal(edition, &id, Some(session));
+                    self.launch_remote_terminal(edition, &id, Some(session), None);
                 }
                 terminal_retry |= retry;
                 let rect = egui::Rect::from_min_size(

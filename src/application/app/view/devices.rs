@@ -667,7 +667,7 @@ impl DeviceCenterApp {
                 #[cfg(target_os = "linux")]
                 Action::FuseMount => self.mount_file_transfer_fuse(key),
                 Action::Ports => self.open_port_mapping(key),
-                Action::Terminal => self.launch_remote_terminal(edition, &key.id, None),
+                Action::Terminal => self.launch_remote_terminal(edition, &key.id, None, None),
                 Action::Power(power_action) => {
                     if let Some(device) = self.detail_device(&key).cloned() {
                         self.begin_power(edition, device, power_action);

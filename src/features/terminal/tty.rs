@@ -59,6 +59,36 @@ mod imp {
         let _ = stdout.write_all(sequence);
         let _ = stdout.flush();
     }
+
+    pub(crate) fn read_password(prompt: &str) -> Result<String> {
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(0, &mut original) } != 0 {
+            bail!("无法读取终端设置");
+        }
+        struct Restore(libc::termios);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::tcsetattr(0, libc::TCSANOW, &self.0);
+                }
+            }
+        }
+        let mut no_echo = original;
+        no_echo.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(0, libc::TCSANOW, &no_echo) } != 0 {
+            bail!("无法关闭终端回显");
+        }
+        let _restore = Restore(original);
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut password = String::new();
+        std::io::stdin().read_line(&mut password)?;
+        eprintln!();
+        while password.ends_with(['\n', '\r']) {
+            password.pop();
+        }
+        Ok(password)
+    }
 }
 
 #[cfg(windows)]
@@ -132,6 +162,30 @@ mod imp {
         let _ = stdout.write_all(sequence);
         let _ = stdout.flush();
     }
+
+    pub(crate) fn read_password(prompt: &str) -> Result<String> {
+        let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.context("读取标准输入失败")?;
+        let mut original = CONSOLE_MODE::default();
+        unsafe { GetConsoleMode(input, &mut original) }.context("读取控制台模式失败")?;
+        struct Restore(windows::Win32::Foundation::HANDLE, CONSOLE_MODE);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = unsafe { SetConsoleMode(self.0, self.1) };
+            }
+        }
+        let no_echo = CONSOLE_MODE(original.0 & !ENABLE_ECHO_INPUT.0);
+        unsafe { SetConsoleMode(input, no_echo) }.context("关闭控制台回显失败")?;
+        let _restore = Restore(input, original);
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut password = String::new();
+        std::io::stdin().read_line(&mut password)?;
+        eprintln!();
+        while password.ends_with(['\n', '\r']) {
+            password.pop();
+        }
+        Ok(password)
+    }
 }
 
-pub(crate) use imp::{RawMode, is_terminal, size};
+pub(crate) use imp::{RawMode, is_terminal, read_password, size};

@@ -27,12 +27,13 @@ impl super::DeviceCenterApp {
     }
 
     /// 在系统终端里打开 CLI，让它经控制中心的终端服务接入对端。
-    /// `session` 为 None 表示新建一个 shell 再接入。
+    /// `session` 为 None 表示新建一个 shell 再接入；`shell` 仅在新建时生效。
     pub(super) fn launch_remote_terminal(
         &mut self,
         edition: Edition,
         target: &str,
         session: Option<u32>,
+        shell: Option<&str>,
     ) {
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
@@ -52,7 +53,13 @@ impl super::DeviceCenterApp {
         ];
         match session {
             Some(handle) => args.push(handle.to_string().into()),
-            None => args.push("--new".into()),
+            None => {
+                args.push("--new".into());
+                if let Some(shell) = shell.filter(|s| !s.is_empty()) {
+                    args.push("--shell".into());
+                    args.push(shell.into());
+                }
+            }
         }
         if let Err(error) = crate::features::terminal::launch::open(args) {
             self.status = super::StatusMessage::error(format!("{error:#}"));

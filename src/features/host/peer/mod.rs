@@ -137,6 +137,7 @@ impl Peer {
         display_geometry: bool,
         diagnostics_extension: bool,
         drag_extension: bool,
+        terminal_extension: bool,
         controlling_features: Option<crate::account::feature_ability::FeatureCatalog>,
         clipboard_platform: crate::protocol::peer_platform::PeerPlatform,
         clipboard_level: i32,
@@ -827,15 +828,8 @@ impl Peer {
             }
             if channel.label() == crate::diagnostics::remote::CHANNEL {
                 channel_kcp.bind_stream(channel.id(), false);
-                if terminal && !diagnostics_extension {
-                    crate::features::host::terminal::bind(
-                        &channel,
-                        channel_screens.clone(),
-                        channel_cancel.clone(),
-                    );
-                    return Box::pin(async {});
-                }
-                // 观看等主会话的 BINARY 通道按魔数分流：OUDIAG01 交诊断，其余交共享终端处理器。
+                // 主会话与终端会话的 BINARY 通道统一按 OUDIAG01 魔数分流：
+                // 诊断走 attach_host，其余（TERM / PB / OUTERM01）走终端处理器。
                 let diagnostics = diagnostics_extension.then(|| {
                     let binding = crate::diagnostics::remote::attach_host(
                         Arc::clone(&channel),
@@ -848,15 +842,26 @@ impl Peer {
                     }
                     binding
                 });
-                let shared_terminal = crate::features::host::terminal::attach_shared(
-                    &channel,
-                    channel_screens.clone(),
-                    channel_cancel.clone(),
-                );
-                let message_terminal = shared_terminal.clone();
+                let host_terminal = if terminal {
+                    crate::features::host::terminal::attach_dedicated(
+                        &channel,
+                        channel_screens.clone(),
+                        channel_cancel.clone(),
+                        terminal_extension,
+                    )
+                } else {
+                    crate::features::host::terminal::attach_shared(
+                        &channel,
+                        channel_screens.clone(),
+                        channel_cancel.clone(),
+                        terminal_extension,
+                    )
+                };
+                let message_terminal = host_terminal.clone();
                 let message_diagnostics = diagnostics.clone();
                 channel.on_message(Box::new(move |message| {
                     let data = message.data.clone();
+                    let is_string = message.is_string;
                     let terminal = message_terminal.clone();
                     let diagnostics = message_diagnostics.clone();
                     Box::pin(async move {
@@ -865,11 +870,11 @@ impl Peer {
                                 diagnostics.handle_message(&data);
                             }
                         } else {
-                            terminal.handle_message(&data).await;
+                            terminal.handle_message(&data, is_string).await;
                         }
                     })
                 }));
-                let close_terminal = shared_terminal;
+                let close_terminal = host_terminal;
                 let close_diagnostics = diagnostics;
                 channel.on_close(Box::new(move || {
                     if let Some(diagnostics) = &close_diagnostics {

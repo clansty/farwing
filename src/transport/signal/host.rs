@@ -530,6 +530,8 @@ impl Session {
                     == Some(1);
                 let drag_extension =
                     streamer.get("openuuyc_drag_drop").and_then(Value::as_u64) == Some(1);
+                let terminal_extension =
+                    streamer.get("openuuyc_terminal").and_then(Value::as_u64) == Some(1);
                 let audio_only = streamer
                     .get("openuuyc_audio_only")
                     .and_then(Value::as_bool)
@@ -597,16 +599,9 @@ impl Session {
                     !ports_only || authorization.port_policy().0,
                     "本机未允许端口转发"
                 );
-                // 这台机器不能提供终端时先用自己的原因拒绝，再考虑授权。
-                if let Some(reason) =
-                    crate::features::host::terminal::unavailable().filter(|_| terminal_only)
-                {
-                    anyhow::bail!(reason);
-                }
-                anyhow::ensure!(
-                    !terminal_only || authorization.terminal_allowed(),
-                    "本机未允许终端"
-                );
+                // `terminal_only`（`kind == 8`）即使未开启终端或不可用也允许建立轻量
+                // `data_only` 通道，由 `CheckEnvReq` 立即返回 `code = 5` 及原因，
+                // 避免主控卡在 12 秒 ICE 超时；所有终端操作仍严格受 `lease` 门控。
                 let Some(arbiter_guard) =
                     crate::features::host::arbiter::try_acquire(self.client.edition())
                 else {
@@ -753,6 +748,7 @@ impl Session {
                             display_geometry,
                             diagnostics_extension,
                             drag_extension,
+                            terminal_extension,
                             configuration_client.controlling_features(),
                             crate::protocol::peer_platform::PeerPlatform::from_connect_client_type(
                                 options.client_type,

@@ -39,18 +39,42 @@
 //! The handle is chosen by the controller and echoed by the host, so it is the
 //! only thing that identifies a session on the wire.
 
-use crate::features::terminal::protocol::{Frame, FrameType, MAGIC};
+use crate::features::terminal::protocol::{
+    ExitPayload, Frame, FrameType, KillSessionPayload, NativeMessage, NativeSessionMeta,
+    OPTION_CLI_MUX, OpenPayload, Packet, SCTP_CHUNK_MAX, TerminalPb, extract_latest_osc_title,
+    zeroize_bytes,
+};
+#[cfg(not(windows))]
+use crate::features::terminal::protocol::{is_native_frame, is_terminal_frame};
+#[cfg(windows)]
+use crate::features::terminal::protocol::{
+    CodeMessagePayload, ResizePayload, SignalPayload, UnlockPayload,
+};
 #[cfg(test)]
-use crate::features::terminal::protocol::{HEADER, VERSION};
+use crate::features::terminal::protocol::{HEADER, MAGIC, VERSION};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod local;
+#[cfg(windows)]
+pub(crate) mod win_agent;
+#[cfg(windows)]
+mod win_auth;
+#[cfg(windows)]
+mod win_conpty;
+#[cfg(windows)]
+pub(crate) mod win_daemon;
+#[cfg(windows)]
+mod win_store;
 /// 本机 attach 目前只有 Unix socket 一套实现；Windows 用命名管道还没做，
 /// 侧边栏与子命令先明确说不支持。
 #[cfg(not(target_os = "linux"))]
@@ -87,7 +111,9 @@ const LOCAL_HANDLE_BASE: u32 = 1000;
 /// would go past it is refused whole (see [`Sessions::write`]).
 const PENDING_LIMIT: usize = 1024 * 1024;
 /// Most pty output one connection reads in a single pump tick.
-const PUMP_BUDGET: usize = 256 * 1024;
+const PUMP_BUDGET: usize = SCTP_CHUNK_MAX;
+/// 原生历史回放最大缓存（512 KiB）。
+const RAW_HISTORY_CAP: usize = 512 * 1024;
 /// Output the data channel may hold before the pump stops reading the ptys,
 /// the same mark the file transfer keeps to.
 const OUTPUT_HIGH_WATER: usize = 2 * 1024 * 1024;
@@ -144,7 +170,10 @@ pub(crate) enum Consumer {
 struct Session {
     pty: crate::platform::terminal::Session,
     name: String,
+    shell_label: String,
+    title: Option<String>,
     state: SessionState,
+    exit_code: Option<i32>,
     created_ms: i64,
     last_active_ms: i64,
     /// The shell's screen, kept as a terminal model rather than a byte log.
@@ -156,6 +185,9 @@ struct Session {
     /// full-screen program that never emits a newline has no safe cut at all —
     /// the byte cap left a `top` replay truncated in the middle of one.
     screen: vt100::Parser,
+    /// 为 OpenUUYC `OUTERM01` 保留的 512 KiB 原始滚动历史。
+    raw_history: VecDeque<u8>,
+    history_wrapped: bool,
     /// Input the pty would not take yet. A paste or a slow shell fills the
     /// pty buffer; dropping the rest would lose keystrokes silently.
     pending: Vec<u8>,
@@ -183,14 +215,49 @@ impl Session {
         }
     }
 
-    /// Feeds output to the session's screen model.
-    ///
-    /// The model applies the terminal's own rules — cursor motion, scrolling,
-    /// the alternate screen — so what a reattach replays is a screen rather
-    /// than a byte log. No scrollback is kept: a reattach shows the visible
-    /// screen, which is what `capture-pane` gives the reference server.
+    /// Feeds output to the session's screen model, 512 KiB history buffer, and OSC title tracker.
     fn record(&mut self, data: &[u8]) {
         self.screen.process(data);
+        if data.len() >= RAW_HISTORY_CAP {
+            self.raw_history.clear();
+            self.raw_history
+                .extend(&data[data.len() - RAW_HISTORY_CAP..]);
+            self.history_wrapped = true;
+        } else {
+            let excess = (self.raw_history.len() + data.len()).saturating_sub(RAW_HISTORY_CAP);
+            if excess > 0 {
+                self.raw_history.drain(..excess);
+                self.history_wrapped = true;
+            }
+            self.raw_history.extend(data);
+        }
+        if let Some(new_title) = extract_latest_osc_title(data)
+            && self.title.as_deref() != Some(new_title.as_str())
+        {
+            self.title = Some(new_title);
+        }
+    }
+
+    fn build_native_replay(&self) -> Vec<u8> {
+        if self.raw_history.is_empty() {
+            return Vec::new();
+        }
+        let mut raw = Vec::with_capacity(self.raw_history.len() + 16);
+        raw.extend_from_slice(b"\x1b[!p\x1b[2J\x1b[H");
+        let (a, b) = self.raw_history.as_slices();
+        let mut combined = Vec::with_capacity(a.len() + b.len());
+        combined.extend_from_slice(a);
+        combined.extend_from_slice(b);
+        let start = if self.history_wrapped {
+            combined
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(0, |pos| pos + 1)
+        } else {
+            0
+        };
+        raw.extend_from_slice(&combined[start..]);
+        raw
     }
 
     /// 让一个消费者离开。只有最后一个消费者走掉时才算「没人附着」。
@@ -407,12 +474,6 @@ impl<'a> From<&'a str> for Owner<'a> {
 impl Sessions {
     /// Opens a shell, or reattaches to one, and returns its handle, name and
     /// any output to replay. `connection` becomes the one its output goes to.
-    ///
-    /// The controller normally picks the handle, but its `open` frame may
-    /// carry zero when it wants the host to allocate one; the returned handle
-    /// is what later `stdin`/`resize` frames must use. Re-opening an existing
-    /// handle re-uses the shell and returns its screen, which is what the
-    /// controller redraws on reattach.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open<'a>(
         &mut self,
@@ -424,14 +485,27 @@ impl Sessions {
         cols: u16,
         rows: u16,
     ) -> Result<(u32, String, Vec<u8>), SessionError> {
+        self.open_with_replay(owner, handle, connection, shell, name, cols, rows, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_replay<'a>(
+        &mut self,
+        owner: impl Into<Owner<'a>>,
+        handle: u32,
+        connection: u64,
+        shell: &str,
+        name: Option<String>,
+        cols: u16,
+        rows: u16,
+        native_replay: bool,
+    ) -> Result<(u32, String, Vec<u8>), SessionError> {
         let owner = owner.into();
         let handle = if handle == 0 {
             self.free_handle(owner.account)
         } else {
             handle
         };
-        // Re-opening an existing handle happens on reconnect and when the
-        // size changes; replacing the pty would hang up a shell in use.
         if let Some(key) = self.resolve(owner, handle)
             && let Some(existing) = self.sessions.get_mut(&key)
         {
@@ -439,9 +513,6 @@ impl Sessions {
                 existing.state = SessionState::Running;
             }
             existing.remote_size = Some((cols, rows));
-            // 重开是接管：主控重连（或把标签页挪到另一条连接）时，旧连接的
-            // 通道可能还没关，队列会一直涨到高水位，把两边的 shell 都卡死。
-            // 摘掉其他远程消费者，本机终端留着不动。
             existing.output.retain(|consumer, _| match consumer {
                 Consumer::Remote(other) => *other == connection,
                 Consumer::Local(_) => true,
@@ -454,7 +525,32 @@ impl Sessions {
             existing.apply_size();
             existing.last_active_ms = now_ms();
             let name = existing.name.clone();
-            let replay = existing.screen.screen().state_formatted();
+            let replay = if native_replay {
+                let raw = existing.build_native_replay();
+                if raw.is_empty() {
+                    let state = existing.screen.screen().state_formatted();
+                    if state.is_empty() {
+                        state
+                    } else {
+                        let mut redraw = Vec::with_capacity(state.len() + 16);
+                        redraw.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[3J\x1b[H");
+                        redraw.extend_from_slice(&state);
+                        redraw
+                    }
+                } else {
+                    raw
+                }
+            } else {
+                let state = existing.screen.screen().state_formatted();
+                if state.is_empty() {
+                    state
+                } else {
+                    let mut redraw = Vec::with_capacity(state.len() + 16);
+                    redraw.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[3J\x1b[H");
+                    redraw.extend_from_slice(&state);
+                    redraw
+                }
+            };
             return Ok((handle, name, replay));
         }
         let owner = owner.account;
@@ -472,15 +568,21 @@ impl Sessions {
         let pty = crate::platform::terminal::Session::open(shell, cols, rows)
             .map_err(|_| SessionError::Gone)?;
         let stamp = now_ms();
+        let shell_label = crate::platform::terminal::shell_label(pty.shell());
         self.sessions.insert(
             key(owner, handle),
             Session {
                 pty,
                 name: name.clone(),
+                shell_label,
+                title: None,
                 state: SessionState::Running,
+                exit_code: None,
                 created_ms: stamp,
                 last_active_ms: stamp,
                 screen: vt100::Parser::new(rows, cols, 0),
+                raw_history: VecDeque::new(),
+                history_wrapped: false,
                 pending: Vec::new(),
                 output: BTreeMap::from([(Consumer::Remote(connection), Vec::new())]),
                 remote_size: Some((cols, rows)),
@@ -519,15 +621,21 @@ impl Sessions {
         let pty = crate::platform::terminal::Session::open(&shell, 80, 24)
             .map_err(|_| SessionError::Gone)?;
         let stamp = now_ms();
+        let shell_label = crate::platform::terminal::shell_label(pty.shell());
         self.sessions.insert(
             key(LOCAL_OWNER, handle),
             Session {
                 pty,
                 name,
+                shell_label,
+                title: None,
                 state: SessionState::Detached,
+                exit_code: None,
                 created_ms: stamp,
                 last_active_ms: stamp,
                 screen: vt100::Parser::new(24, 80, 0),
+                raw_history: VecDeque::new(),
+                history_wrapped: false,
                 pending: Vec::new(),
                 output: BTreeMap::new(),
                 remote_size: None,
@@ -619,6 +727,24 @@ impl Sessions {
     /// “这个主控看得见什么”，而不是整张表改过几次：别的登录开的 shell、
     /// 没获准看见的本机 shell 不会透出通知；本机接入授权开或关这种只改
     /// 可见性、不碰表的变化也能被抓到。
+    pub(crate) fn native_meta<'a>(&self, owner: impl Into<Owner<'a>>) -> Vec<NativeSessionMeta> {
+        let owner = owner.into();
+        let mut items: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|((who, _), _)| owner.sees(who))
+            .map(|((_, handle), session)| NativeSessionMeta {
+                session_id: *handle,
+                title: session.title.clone(),
+                shell_label: (!session.shell_label.is_empty())
+                    .then(|| session.shell_label.clone()),
+                exit_code: session.exit_code,
+            })
+            .collect();
+        items.sort_by_key(|item| item.session_id);
+        items
+    }
+
     pub(crate) fn listing<'a>(&self, owner: impl Into<Owner<'a>>) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
         let owner = owner.into();
@@ -633,6 +759,8 @@ impl Sessions {
                     session.name.as_str(),
                     session.created_ms,
                     session.pty.shell(),
+                    session.title.as_deref(),
+                    session.exit_code,
                 )
             })
             .collect();
@@ -933,8 +1061,9 @@ impl Sessions {
             }
             // 预算用完不等于读干净了，pty 里可能还压着最后一段输出；只有
             // 真的读到空/EOF，才敢认定这个 shell 已经退出。
-            if dry && session.pty.exited() {
+            if dry && let Some(code) = session.pty.exited() {
                 session.state = SessionState::Exited;
+                session.exit_code = Some(code);
             }
         }
     }
@@ -963,7 +1092,7 @@ impl Sessions {
             .collect();
         attached.sort_by_key(|(handle, _)| *handle);
         // Split the budget so one busy shell cannot starve the others.
-        let share = (budget / attached.len().max(1)).max(1);
+        let share = (budget / attached.len().max(1)).max(1).min(SCTP_CHUNK_MAX);
         for (handle, session) in attached {
             let Some(queue) = session.output.get_mut(&consumer) else {
                 continue;
@@ -976,7 +1105,11 @@ impl Sessions {
                 // 退出要排在最后一段输出之后；队列清空了才报，之后摘掉这个
                 // 消费者，等每个端都见过退出，`reap` 才能回收会话。
                 session.output.remove(&consumer);
-                out.push((handle, FrameType::Exit, b"{}".to_vec()));
+                let payload = serde_json::to_vec(&ExitPayload {
+                    exit_code: session.exit_code.unwrap_or(0),
+                })
+                .unwrap_or_else(|_| b"{}".to_vec());
+                out.push((handle, FrameType::Exit, payload));
             }
         }
         out
@@ -1034,7 +1167,7 @@ impl Sessions {
             if !session.output.is_empty() {
                 continue;
             }
-            if session.pty.exited() {
+            if session.pty.exited().is_some() {
                 exited.push(key.clone());
             } else if key.0 != LOCAL_OWNER
                 && session
@@ -1080,7 +1213,7 @@ fn signal_keystroke(payload: &[u8]) -> Option<u8> {
 /// `Unsupported screen mode: 1007 (private)`，严重时整个终端组件判定为
 /// 不可用。它只影响全屏程序里的滚轮，剥掉不改变画面；本机终端的
 /// alternateScroll 也已经由 attach 客户端关掉，两端行为一致。
-fn without_alternate_scroll(data: &[u8]) -> Vec<u8> {
+pub(super) fn without_alternate_scroll(data: &[u8]) -> Vec<u8> {
     const SEQ: &[u8] = b"\x1b[?1007";
     if !data.windows(SEQ.len()).any(|window| window == SEQ) {
         return data.to_vec();
@@ -1210,33 +1343,37 @@ pub(crate) fn end_login(account: &str) {
 
 /// Ends every shell, for the host's "end all" button.
 pub(crate) fn end_all() {
+    #[cfg(windows)]
+    win_agent::kill_all_existing();
     if let Some(table) = SESSIONS.get() {
         lock_table(table).kill_all().finish();
     }
 }
 
 /// Why this host cannot serve a terminal; `None` when it can.
-///
-/// 平台层只回答这个进程本身（POSIX 是 root，Windows 是 LocalSystem）。
-/// 无人值守模式下 shell 来自 SYSTEM 服务而不是当前用户，设置页跑在用户
-/// 会话里，必须得到和那条连接一样的答案，才不会摆出一个必然被拒的开关。
 pub(crate) fn unavailable() -> Option<&'static str> {
-    crate::platform::terminal::unavailable()
-        .or_else(|| {
-            crate::platform::host_service::resident::managed()
-                .then_some("无人值守模式以 SYSTEM 身份运行，不提供终端")
-        })
-        // 登录界面服务以专用系统用户运行，不会把系统用户的 shell 暴露给控制端。
-        .or_else(|| {
-            crate::platform::host_service::resident::is_owner().then_some("后台服务不提供终端")
-        })
+    #[cfg(windows)]
+    {
+        // Windows 通过 user_backend + 独立用户会话守护进程 terminal-daemon 隔离运行，
+        // 即使主服务以 SYSTEM 身份运行也可安全提供远程终端。
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        crate::platform::terminal::unavailable()
+            .or_else(|| {
+                crate::platform::host_service::resident::managed()
+                    .then_some("无人值守模式以 SYSTEM 身份运行，不提供终端")
+            })
+            // 登录界面服务以专用系统用户运行，不会把系统用户的 shell 暴露给控制端。
+            .or_else(|| {
+                crate::platform::host_service::resident::is_owner().then_some("后台服务不提供终端")
+            })
+    }
 }
 
 /// Why the local user cannot open a shell from this machine's sessions page
 /// or command line; `None` when they can.
-///
-/// 主控那边的拒绝理由同样适用（POSIX 的 root、Windows 的 SYSTEM），再加上
-/// 还没有本机接入的平台，页面就不会给出一个点了必然失败的按钮。
 pub(crate) fn local_unavailable() -> Option<&'static str> {
     if !local::SUPPORTED {
         return Some(local::UNSUPPORTED);
@@ -1246,20 +1383,58 @@ pub(crate) fn local_unavailable() -> Option<&'static str> {
 
 /// How many shells this process is running, for the host's settings page.
 pub(crate) fn running() -> usize {
-    SESSIONS.get().map_or(0, |table| lock_table(table).count())
+    #[cfg(windows)]
+    {
+        win_agent::query_existing_sessions()
+            .into_iter()
+            .filter(|s| s.state != "exited")
+            .count()
+    }
+    #[cfg(not(windows))]
+    {
+        SESSIONS.get().map_or(0, |table| lock_table(table).count())
+    }
 }
 
 /// 本机侧看到的会话列表，给侧边栏用。
 pub(crate) fn local_sessions() -> Vec<LocalSession> {
-    SESSIONS
-        .get()
-        .map(|table| lock_table(table).list_local())
-        .unwrap_or_default()
+    #[cfg(windows)]
+    {
+        win_agent::query_existing_sessions()
+            .into_iter()
+            .map(|s| LocalSession {
+                handle: s.session_id,
+                name: s.name,
+                shell: s.shell,
+                state: match s.state.as_str() {
+                    "running" => "running",
+                    "detached" => "detached",
+                    _ => "exited",
+                },
+                created_ms: s.created_at_ms,
+                last_active_ms: s.last_active_ms,
+                remote: s.state == "running",
+                local: false,
+                opened_here: false,
+                foreground: None,
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        SESSIONS
+            .get()
+            .map(|table| lock_table(table).list_local())
+            .unwrap_or_default()
+    }
 }
 
-/// 结束一个会话（本机侧，侧边栏的「结束」）。`opened_here` 来自页面上那一
-/// 行，主控与本机各有一个同号会话时结束的是点的那一个。
+/// 结束一个会话（本机侧，侧边栏的「结束」）。
 pub(crate) fn kill_local(handle: u32, opened_here: bool) -> bool {
+    #[cfg(windows)]
+    if !opened_here && win_agent::kill_existing_session(handle) {
+        return true;
+    }
     let Some(table) = SESSIONS.get() else {
         return false;
     };
@@ -1289,8 +1464,6 @@ pub(crate) fn foreground_supported() -> bool {
 
 /// 本机新建一个会话，返回它的编号。
 pub(crate) fn create_local(name: Option<String>) -> Result<u32, SessionError> {
-    // 检查放在入口而不是 `Sessions::create_local`，单元测试可以直接构造
-    // 表来测会话逻辑，root 环境下也不会整片测试被拒绝。
     if let Some(reason) = local_unavailable() {
         return Err(SessionError::Unavailable(reason));
     }
@@ -1309,65 +1482,108 @@ pub(crate) fn next_local_consumer() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Numbers each terminal connection, so a shell knows whose pump reads it.
+#[cfg_attr(windows, allow(dead_code))]
 fn next_connection() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Binds the terminal handler to `channel`.
-///
-/// Protobuf requests (the environment check, rename) go through the shared
-/// session handler. `TERM` frames are handled here. Responses return on the
-/// channel the request arrived on.
+const HOST_BUFFER_LIMIT: usize = 8 * 1024 * 1024;
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn send_packet_channel(channel: &Arc<RTCDataChannel>, packet: &Packet) -> anyhow::Result<()> {
+    let encoded = packet.encode()?;
+    tokio::time::timeout(SEND_TIMEOUT, async {
+        loop {
+            anyhow::ensure!(
+                channel.ready_state() == RTCDataChannelState::Open,
+                "远程终端数据通道未打开"
+            );
+            if channel.buffered_amount().await + encoded.len() <= HOST_BUFFER_LIMIT {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        channel.send(&Bytes::from(encoded)).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("发送远程终端响应超时"))??;
+    Ok(())
+}
+
+async fn send_pb_adaptive(
+    channel: &Arc<RTCDataChannel>,
+    pb_is_string: &AtomicBool,
+    pb: &TerminalPb,
+) -> anyhow::Result<()> {
+    let bytes = Bytes::from(pb.encode());
+    if pb_is_string.load(Ordering::Acquire) {
+        channel.send_text_bytes(&bytes).await?;
+    } else {
+        channel.send(&bytes).await?;
+    }
+    Ok(())
+}
+
+async fn send_stdout_chunked(
+    channel: &Arc<RTCDataChannel>,
+    session_id: u32,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    for chunk in data.chunks(SCTP_CHUNK_MAX) {
+        let frame = Frame::new(FrameType::Stdout, session_id, chunk.to_vec());
+        send_packet_channel(channel, &Packet::Frame(frame)).await?;
+    }
+    Ok(())
+}
+
+async fn forward_non_terminal_pb(
+    channel: &Arc<RTCDataChannel>,
+    screens: &Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    data: &[u8],
+    stop: &CancellationToken,
+) {
+    let responses = {
+        let mut state = screens.lock().await;
+        crate::features::stream_control::publisher::receive_session(&mut state, data, false).await
+    };
+    match responses {
+        Ok(responses) => {
+            for response in responses.messages {
+                if stop.is_cancelled() {
+                    break;
+                }
+                if let Err(error) = channel.send_text_bytes(&Bytes::from(response)).await {
+                    tracing::warn!(%error, "host terminal forward response failed");
+                    break;
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                bytes = data.len(),
+                "rejected host terminal message"
+            );
+        }
+    }
+}
+
 /// 挂载在 `BINARY_DATA_CHANNEL` 上的终端消息/输出泵句柄。
 #[derive(Clone)]
 pub(crate) struct ChannelBinding {
-    weak: std::sync::Weak<RTCDataChannel>,
-    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    incoming: mpsc::UnboundedSender<(Vec<u8>, bool)>,
     stop: CancellationToken,
-    connection: u64,
 }
 
 impl ChannelBinding {
-    pub(crate) async fn handle_message(&self, data: &[u8]) {
-        if self.stop.is_cancelled() {
-            return;
-        }
-        let Some(channel) = self.weak.upgrade() else {
-            return;
-        };
-        if data.starts_with(MAGIC) {
-            handle_frame(&channel, &self.screens, data, self.connection, &self.stop).await;
-            return;
-        }
-        let responses = {
-            let mut state = self.screens.lock().await;
-            crate::features::stream_control::publisher::receive_session(&mut state, data, false)
-                .await
-        };
-        match responses {
-            Ok(responses) => {
-                for response in responses.messages {
-                    if self.stop.is_cancelled() {
-                        break;
-                    }
-                    // 和项目里其他业务回复一样走 text PPID。官方客户端
-                    // 在业务通道上按文本消息收 protobuf，binary 的那一
-                    // 份它不解析，环境检查就会一直等到超时。
-                    if let Err(error) = channel.send_text_bytes(&Bytes::from(response)).await {
-                        tracing::warn!(%error, "host terminal response failed");
-                        break;
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    bytes = data.len(),
-                    "rejected host terminal message"
-                );
-            }
+    pub(crate) async fn handle_message(&self, data: &[u8], is_string: bool) {
+        if !self.stop.is_cancelled() {
+            let _ = self.incoming.send((data.to_vec(), is_string));
         }
     }
 
@@ -1377,18 +1593,40 @@ impl ChannelBinding {
 }
 
 /// 独占 `kind = 8` 终端通道的绑定入口。
+pub(crate) fn attach_dedicated(
+    channel: &Arc<RTCDataChannel>,
+    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    cancel: CancellationToken,
+    terminal_extension: bool,
+) -> ChannelBinding {
+    attach_inner(channel, screens, cancel, true, terminal_extension)
+}
+
+/// 复用主会话 `BINARY_DATA_CHANNEL` 时的绑定入口，由外部按魔数路由消息并通知关闭。
+pub(crate) fn attach_shared(
+    channel: &Arc<RTCDataChannel>,
+    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    cancel: CancellationToken,
+    terminal_extension: bool,
+) -> ChannelBinding {
+    attach_inner(channel, screens, cancel, false, terminal_extension)
+}
+
+/// 兼容旧签名的独占通道快捷绑定入口。
+#[allow(dead_code)]
 pub(crate) fn bind(
     channel: &Arc<RTCDataChannel>,
     screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
     cancel: CancellationToken,
 ) {
-    let binding = attach_inner(channel, screens, cancel, true);
+    let binding = attach_dedicated(channel, screens, cancel, false);
     let message_binding = binding.clone();
     channel.on_message(Box::new(move |message| {
         let binding = message_binding.clone();
         let data = message.data.clone();
+        let is_string = message.is_string;
         Box::pin(async move {
-            binding.handle_message(&data).await;
+            binding.handle_message(&data, is_string).await;
         })
     }));
     channel.on_close(Box::new(move || {
@@ -1397,143 +1635,923 @@ pub(crate) fn bind(
     }));
 }
 
-/// 复用主会话 `BINARY_DATA_CHANNEL` 时的绑定入口，由外部按魔数路由消息并通知关闭。
-pub(crate) fn attach_shared(
-    channel: &Arc<RTCDataChannel>,
-    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
-    cancel: CancellationToken,
-) -> ChannelBinding {
-    attach_inner(channel, screens, cancel, false)
-}
-
 fn attach_inner(
     channel: &Arc<RTCDataChannel>,
     screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
     cancel: CancellationToken,
     dedicated: bool,
+    terminal_extension: bool,
 ) -> ChannelBinding {
-    let connection = next_connection();
     let stop = cancel.child_token();
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     let binding = ChannelBinding {
-        weak: Arc::downgrade(channel),
-        screens: screens.clone(),
+        incoming: incoming_tx,
         stop: stop.clone(),
-        connection,
     };
 
-    // Pump shell output. The read side is non-blocking, so poll on a short
-    // interval; a shell that prints nothing costs one lock per tick.
-    let pump_channel = Arc::downgrade(channel);
-    let pump_screens = screens;
-    let pump_stop = stop;
-    let table = shared();
-    tokio::spawn(async move {
-        // 这条主控上一次看到的列表摘要；首 tick 只记录，连接本身不算变化。
-        let mut listed: Option<u64> = None;
-        // 上一次告诉访问提示“这条连接在本机终端里”的状态。
-        let mut notice_on_local = false;
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(20));
-        loop {
-            ticker.tick().await;
-            let Some(channel) = pump_channel.upgrade().filter(|_| !pump_stop.is_cancelled()) else {
-                break;
-            };
-            // The grant is re-read every tick, not only when a frame comes
-            // in: a controller that only watches output must lose it as soon
-            // as the terminal is turned off, remote control is disabled or
-            // the login ends. Ending the shells is the job of those switches
-            // (`end_login`); a lease that merely went stale (signalling
-            // reconnected) only closes this connection, so the shells wait
-            // for the reattach.
-            let lease = {
-                let state = pump_screens.lock().await;
-                state.authorization()
-            };
-            if !lease.terminal_allowed() {
-                if dedicated {
-                    tracing::info!("host terminal grant ended; closing the terminal connection");
-                    pump_stop.cancel();
-                    cancel.cancel();
-                    let _ = channel.close().await;
-                    break;
-                }
-                // 复用观看通道时绝不能关闭整条通道或取消观看租约：只摘掉本连接上的终端附着并跳过推送。
-                lock_table(&table).release(connection);
-                if notice_on_local {
-                    lease.terminal_on_local(false);
-                    notice_on_local = false;
-                }
-                listed = None;
-                continue;
-            }
-            // 本机开的 shell 同理：主控不再获准接入时，它在下一个 tick 就
-            // 放手，并把每个会话当作已结束告诉主控（先一条说明原因的
-            // Error，再一条 Exit），手机端据此关掉标签页，而不是对着一个
-            // 不再出声的终端干等。shell 本身继续为本机用户运行。
-            let mut frames = Vec::new();
-            if !lease.terminal_local_allowed() {
-                for handle in lock_table(&table).release_local(connection) {
-                    frames.push((
-                        handle,
-                        FrameType::Error,
-                        reply_payload(1, "本机已收回对这个本机终端会话的访问", handle),
-                    ));
-                    frames.push((handle, FrameType::Exit, b"{}".to_vec()));
-                }
-            }
-            let on_local = lock_table(&table).on_local(connection);
-            if on_local != notice_on_local {
-                lease.terminal_on_local(on_local);
-                notice_on_local = on_local;
-            }
-            // 列表变了就主动补推一份：客户端的会话列表页只会自己请求一次，
-            // 手机/Windows 端新建终端后不等它轮询就能看到。
-            // 会话列表变了就广播一条空通知，主控收到后自己重新拉列表。
-            // 主动推 type 10 没用：它只认自己发过 listSessionsReq 之后的
-            // 第一条响应，其余被在途门控直接丢掉。
-            let listing = lock_table(&table)
-                .listing(Owner::new(lease.account(), lease.terminal_local_allowed()));
-            if listed.is_some_and(|before| before != listing) {
-                let changed =
-                    crate::features::stream_control::publisher::terminal_session_changed();
-                tracing::debug!("host terminal session list changed");
-                if channel
-                    .send_text_bytes(&Bytes::from(changed))
-                    .await
-                    .is_err()
-                {
-                    pump_stop.cancel();
-                    break;
-                }
-            }
-            listed = Some(listing);
-            let room = OUTPUT_HIGH_WATER.saturating_sub(channel.buffered_amount().await);
-            if room > 0 {
-                frames.extend(lock_table(&table).pump(connection, room.min(PUMP_BUDGET)));
-            }
-            let mut failed = false;
-            for (handle, kind, payload) in frames {
-                let frame = Frame::encode(kind, handle, &payload);
-                if let Err(error) = channel.send(&Bytes::from(frame)).await {
-                    tracing::warn!(%error, "host terminal output failed");
-                    failed = true;
-                    break;
-                }
-            }
-            if failed {
-                // Output can no longer reach the controller; stop taking its
-                // input too, and let the shells wait for a reattach.
-                pump_stop.cancel();
-                break;
-            }
-            lock_table(&table).reap().finish();
-        }
-        lock_table(&table).release(connection);
-    });
+    #[cfg(not(windows))]
+    tokio::spawn(run_posix_channel(
+        Arc::downgrade(channel),
+        screens,
+        cancel,
+        stop,
+        dedicated,
+        terminal_extension,
+        incoming_rx,
+    ));
+
+    #[cfg(windows)]
+    tokio::spawn(run_windows_channel(
+        Arc::downgrade(channel),
+        screens,
+        cancel,
+        stop,
+        dedicated,
+        terminal_extension,
+        incoming_rx,
+    ));
+
     binding
 }
 
+#[cfg(not(windows))]
+async fn run_posix_channel(
+    weak_channel: std::sync::Weak<RTCDataChannel>,
+    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    dedicated: bool,
+    terminal_extension: bool,
+    mut incoming_rx: mpsc::UnboundedReceiver<(Vec<u8>, bool)>,
+) {
+    let connection = next_connection();
+    let table = shared();
+    let pb_is_string = AtomicBool::new(false);
+    let mut hello_sent = false;
+    let mut listed: Option<u64> = None;
+    let mut notice_on_local = false;
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            msg = incoming_rx.recv() => {
+                let Some((data, is_string)) = msg else { break; };
+                let Some(channel) = weak_channel.upgrade() else { break; };
+                if is_terminal_frame(&data) {
+                    handle_frame(
+                        &channel,
+                        &screens,
+                        &data,
+                        connection,
+                        &stop,
+                        terminal_extension,
+                    )
+                    .await;
+                } else if is_native_frame(&data) {
+                    // 客户端目前不会上行 NativeMessage，忽略即可。
+                } else if let Ok(pb) = TerminalPb::decode(&data) {
+                    pb_is_string.store(is_string, Ordering::Release);
+                    handle_posix_pb(
+                        &channel,
+                        &screens,
+                        &table,
+                        pb,
+                        &pb_is_string,
+                        terminal_extension,
+                        &mut hello_sent,
+                        &stop,
+                    )
+                    .await;
+                } else {
+                    forward_non_terminal_pb(&channel, &screens, &data, &stop).await;
+                }
+            }
+            _ = ticker.tick() => {
+                let Some(channel) = weak_channel.upgrade().filter(|_| !stop.is_cancelled()) else {
+                    break;
+                };
+                let lease = {
+                    let state = screens.lock().await;
+                    state.authorization()
+                };
+                if !lease.terminal_allowed() {
+                    if dedicated {
+                        tracing::info!("host terminal grant ended; closing the terminal connection");
+                        stop.cancel();
+                        cancel.cancel();
+                        let _ = channel.close().await;
+                        break;
+                    }
+                    lock_table(&table).release(connection);
+                    if notice_on_local {
+                        lease.terminal_on_local(false);
+                        notice_on_local = false;
+                    }
+                    listed = None;
+                    continue;
+                }
+                let mut frames = Vec::new();
+                if !lease.terminal_local_allowed() {
+                    for handle in lock_table(&table).release_local(connection) {
+                        frames.push((
+                            handle,
+                            FrameType::Error,
+                            reply_payload(1, "本机已收回对这个本机终端会话的访问", handle),
+                        ));
+                        frames.push((handle, FrameType::Exit, b"{}".to_vec()));
+                    }
+                }
+                let on_local = lock_table(&table).on_local(connection);
+                if on_local != notice_on_local {
+                    lease.terminal_on_local(on_local);
+                    notice_on_local = on_local;
+                }
+                let owner = Owner::new(lease.account(), lease.terminal_local_allowed());
+                let listing = lock_table(&table).listing(owner);
+                if listed.is_some_and(|before| before != listing) {
+                    tracing::debug!("host terminal session list changed");
+                    if send_pb_adaptive(&channel, &pb_is_string, &TerminalPb::SessionChanged)
+                        .await
+                        .is_err()
+                    {
+                        stop.cancel();
+                        break;
+                    }
+                    if terminal_extension {
+                        let items = lock_table(&table).native_meta(owner);
+                        let _ = send_packet_channel(
+                            &channel,
+                            &Packet::Native(NativeMessage::SessionsMeta { items }),
+                        )
+                        .await;
+                    }
+                }
+                listed = Some(listing);
+                let room = OUTPUT_HIGH_WATER.saturating_sub(channel.buffered_amount().await);
+                if room > 0 {
+                    frames.extend(lock_table(&table).pump(connection, room.min(PUMP_BUDGET)));
+                }
+                let mut failed = false;
+                for (handle, kind, payload) in frames {
+                    let result = if kind == FrameType::Stdout {
+                        send_stdout_chunked(&channel, handle, &payload).await
+                    } else {
+                        send_packet_channel(&channel, &Packet::Frame(Frame::new(kind, handle, payload))).await
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "host terminal output failed");
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
+                    stop.cancel();
+                    break;
+                }
+                lock_table(&table).reap().finish();
+            }
+        }
+    }
+    lock_table(&table).release(connection);
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+async fn handle_posix_pb(
+    channel: &Arc<RTCDataChannel>,
+    screens: &Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    table: &Arc<std::sync::Mutex<Sessions>>,
+    pb: TerminalPb,
+    pb_is_string: &AtomicBool,
+    terminal_extension: bool,
+    hello_sent: &mut bool,
+    _stop: &CancellationToken,
+) {
+    match pb {
+        TerminalPb::CheckEnvReq { request_id } => {
+            let (code, message, owner_account, local) = {
+                let state = screens.lock().await;
+                let lease = state.authorization();
+                let acct = lease.account().to_owned();
+                let local = lease.terminal_local_allowed();
+                if let Some(reason) = unavailable() {
+                    (5, reason.to_owned(), acct, local)
+                } else if !lease.terminal_allowed() {
+                    (
+                        5,
+                        "被控端未开启远程终端（请在被控端「设置 → 访问权限」中开启「远程终端」）"
+                            .to_owned(),
+                        acct,
+                        local,
+                    )
+                } else if crate::platform::capture::session_locked() == Some(true) {
+                    (2, "device_locked".to_owned(), acct, local)
+                } else {
+                    (0, "ok".to_owned(), acct, local)
+                }
+            };
+            let _ = send_pb_adaptive(
+                channel,
+                pb_is_string,
+                &TerminalPb::CheckEnvResp {
+                    request_id,
+                    code,
+                    message,
+                },
+            )
+            .await;
+            if code == 0 && terminal_extension && !*hello_sent {
+                *hello_sent = true;
+                let shells = crate::platform::terminal::discover_shells();
+                let _ = send_packet_channel(
+                    channel,
+                    &Packet::Native(NativeMessage::Hello { version: 1, shells }),
+                )
+                .await;
+                let items = lock_table(table).native_meta(Owner::new(&owner_account, local));
+                let _ = send_packet_channel(
+                    channel,
+                    &Packet::Native(NativeMessage::SessionsMeta { items }),
+                )
+                .await;
+            }
+        }
+        TerminalPb::RenameSessionReq {
+            request_id,
+            session_id,
+            name,
+        } => {
+            let lease = {
+                let state = screens.lock().await;
+                state.authorization()
+            };
+            let (code, detail) = if !lease.terminal_allowed() {
+                (1, "本机未允许终端".to_owned())
+            } else {
+                let owner = Owner::new(lease.account(), lease.terminal_local_allowed());
+                match lock_table(table).rename(owner, session_id, &name) {
+                    Ok(()) => (0, "ok".to_owned()),
+                    Err(SessionError::DuplicateName) => (3, "session_name_conflict".to_owned()),
+                    Err(SessionError::Gone) => (2, "session_not_found".to_owned()),
+                    Err(err) => (1, err.to_string()),
+                }
+            };
+            let _ = send_pb_adaptive(
+                channel,
+                pb_is_string,
+                &TerminalPb::RenameSessionResp {
+                    request_id,
+                    session_id,
+                    code,
+                    message: detail,
+                },
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
+#[cfg(windows)]
+async fn run_windows_channel(
+    weak_channel: std::sync::Weak<RTCDataChannel>,
+    screens: Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    dedicated: bool,
+    terminal_extension: bool,
+    mut incoming_rx: mpsc::UnboundedReceiver<(Vec<u8>, bool)>,
+) {
+    use win_agent::{AgentCommand, Backend, CommandResult};
+    use win_store::StoreEvent;
+
+    let pb_is_string = AtomicBool::new(false);
+    let mut unlocked = false;
+    let mut hello_sent = false;
+    let mut backend: Option<Backend> = None;
+    let mut events_rx: Option<mpsc::UnboundedReceiver<StoreEvent>> = None;
+
+    let mut grant_tick = tokio::time::interval(Duration::from_millis(200));
+    grant_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = grant_tick.tick() => {
+                let Some(channel) = weak_channel.upgrade().filter(|_| !stop.is_cancelled()) else {
+                    break;
+                };
+                let lease = {
+                    let state = screens.lock().await;
+                    state.authorization()
+                };
+                if !lease.terminal_allowed() {
+                    if dedicated {
+                        tracing::info!("host terminal grant ended; closing the terminal connection");
+                        stop.cancel();
+                        cancel.cancel();
+                        let _ = channel.close().await;
+                        break;
+                    }
+                    unlocked = false;
+                    hello_sent = false;
+                    backend = None;
+                    events_rx = None;
+                }
+            }
+            event = async {
+                match events_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(ev) = event else {
+                    backend = None;
+                    events_rx = None;
+                    continue;
+                };
+                let Some(channel) = weak_channel.upgrade() else { break; };
+                let lease = {
+                    let state = screens.lock().await;
+                    state.authorization()
+                };
+                if !lease.terminal_allowed() {
+                    unlocked = false;
+                    hello_sent = false;
+                    backend = None;
+                    events_rx = None;
+                    continue;
+                }
+                if !unlocked && matches!(win_auth::check_environment(), win_auth::EnvStatus::DeviceLocked) {
+                    continue;
+                }
+                match ev {
+                    StoreEvent::Stdout { session_id, data } => {
+                        let _ = send_stdout_chunked(&channel, session_id, &data).await;
+                    }
+                    StoreEvent::Exit { session_id, exit_code } => {
+                        if let Ok(frame) = Frame::json(FrameType::Exit, session_id, &ExitPayload { exit_code }) {
+                            let _ = send_packet_channel(&channel, &Packet::Frame(frame)).await;
+                        }
+                    }
+                    StoreEvent::SessionsChanged => {
+                        let _ = send_pb_adaptive(&channel, &pb_is_string, &TerminalPb::SessionChanged).await;
+                        if terminal_extension && let Some(b) = &backend {
+                            if let Ok(CommandResult::NativeMeta(items)) = b.call(AgentCommand::ListNativeMeta).await {
+                                let _ = send_packet_channel(
+                                    &channel,
+                                    &Packet::Native(NativeMessage::SessionsMeta { items }),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+            msg = incoming_rx.recv() => {
+                let Some((data, is_string)) = msg else { break; };
+                let Some(channel) = weak_channel.upgrade() else { break; };
+                let packet = match Packet::decode(&data) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        forward_non_terminal_pb(&channel, &screens, &data, &stop).await;
+                        continue;
+                    }
+                };
+                if matches!(packet, Packet::Pb(_)) {
+                    pb_is_string.store(is_string, Ordering::Release);
+                }
+                let lease = {
+                    let state = screens.lock().await;
+                    state.authorization()
+                };
+                if let Err(error) = handle_windows_packet(
+                    &channel,
+                    &lease,
+                    &pb_is_string,
+                    terminal_extension,
+                    &mut unlocked,
+                    &mut hello_sent,
+                    &mut backend,
+                    &mut events_rx,
+                    packet,
+                )
+                .await
+                {
+                    tracing::debug!(%error, "windows host terminal packet handling failed");
+                }
+            }
+        }
+    }
+    drop(backend);
+}
+
+#[cfg(windows)]
+fn ensure_win_backend<'a>(
+    backend: &'a mut Option<win_agent::Backend>,
+    events_rx: &mut Option<mpsc::UnboundedReceiver<win_store::StoreEvent>>,
+) -> anyhow::Result<&'a win_agent::Backend> {
+    if backend.is_none() {
+        let (b, rx) = win_agent::Backend::start()?;
+        *backend = Some(b);
+        *events_rx = Some(rx);
+    }
+    Ok(backend.as_ref().unwrap())
+}
+
+#[cfg(windows)]
+fn win_check_gate(
+    lease: &crate::features::host::Lease,
+    unlocked: bool,
+) -> std::result::Result<(), (i32, String)> {
+    if !lease.terminal_allowed() {
+        return Err((401, "terminal_disabled".to_owned()));
+    }
+    match win_auth::check_environment() {
+        win_auth::EnvStatus::Ok => Ok(()),
+        win_auth::EnvStatus::DeviceLocked => {
+            if unlocked {
+                Ok(())
+            } else {
+                Err((401, "device_locked".to_owned()))
+            }
+        }
+        win_auth::EnvStatus::DeviceNotLoggedIn => Err((401, "device_not_logged_in".to_owned())),
+        win_auth::EnvStatus::Failed(msg) => Err((500, msg)),
+    }
+}
+
+#[cfg(windows)]
+async fn send_win_native_hello(
+    channel: &Arc<RTCDataChannel>,
+    backend: &win_agent::Backend,
+) -> anyhow::Result<()> {
+    let shells = match backend.call(win_agent::AgentCommand::DiscoverShells).await {
+        Ok(win_agent::CommandResult::Shells(shells)) => shells,
+        _ => Vec::new(),
+    };
+    send_packet_channel(
+        channel,
+        &Packet::Native(NativeMessage::Hello { version: 1, shells }),
+    )
+    .await?;
+    if let Ok(win_agent::CommandResult::NativeMeta(items)) =
+        backend.call(win_agent::AgentCommand::ListNativeMeta).await
+    {
+        send_packet_channel(
+            channel,
+            &Packet::Native(NativeMessage::SessionsMeta { items }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+async fn handle_windows_packet(
+    channel: &Arc<RTCDataChannel>,
+    lease: &crate::features::host::Lease,
+    pb_is_string: &AtomicBool,
+    terminal_extension: bool,
+    unlocked: &mut bool,
+    hello_sent: &mut bool,
+    backend: &mut Option<win_agent::Backend>,
+    events_rx: &mut Option<mpsc::UnboundedReceiver<win_store::StoreEvent>>,
+    packet: Packet,
+) -> anyhow::Result<()> {
+    use win_agent::{AgentCommand, CommandResult};
+    match packet {
+        Packet::Native(_) => Ok(()),
+        Packet::Pb(TerminalPb::CheckEnvReq { request_id }) => {
+            let (code, message) = if !lease.terminal_allowed() {
+                (
+                    5,
+                    "被控端未开启远程终端（请在被控端「设置 → 访问权限」中开启「远程终端」）"
+                        .to_owned(),
+                )
+            } else {
+                match win_auth::check_environment() {
+                    win_auth::EnvStatus::Ok => (0, "ok".to_owned()),
+                    win_auth::EnvStatus::DeviceLocked if *unlocked => (0, "ok".to_owned()),
+                    other => other.to_check_env_code(),
+                }
+            };
+            send_pb_adaptive(
+                channel,
+                pb_is_string,
+                &TerminalPb::CheckEnvResp {
+                    request_id,
+                    code,
+                    message,
+                },
+            )
+            .await?;
+            if code == 0 && terminal_extension && !*hello_sent {
+                if let Ok(b) = ensure_win_backend(backend, events_rx) {
+                    *hello_sent = true;
+                    let _ = send_win_native_hello(channel, b).await;
+                }
+            }
+            Ok(())
+        }
+        Packet::Pb(TerminalPb::RenameSessionReq {
+            request_id,
+            session_id,
+            name,
+        }) => {
+            if let Err((_, msg)) = win_check_gate(lease, *unlocked) {
+                return send_pb_adaptive(
+                    channel,
+                    pb_is_string,
+                    &TerminalPb::RenameSessionResp {
+                        request_id,
+                        session_id,
+                        code: 5,
+                        message: msg,
+                    },
+                )
+                .await;
+            }
+            let b = ensure_win_backend(backend, events_rx)?;
+            match b
+                .call(AgentCommand::RenameSession {
+                    request_id,
+                    session_id,
+                    name,
+                })
+                .await
+            {
+                Ok(CommandResult::Renamed {
+                    request_id,
+                    session_id,
+                    result,
+                }) => {
+                    send_pb_adaptive(
+                        channel,
+                        pb_is_string,
+                        &TerminalPb::RenameSessionResp {
+                            request_id,
+                            session_id,
+                            code: result.code,
+                            message: result.message,
+                        },
+                    )
+                    .await
+                }
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    send_pb_adaptive(
+                        channel,
+                        pb_is_string,
+                        &TerminalPb::RenameSessionResp {
+                            request_id,
+                            session_id,
+                            code: 5,
+                            message: format!("{error:#}"),
+                        },
+                    )
+                    .await
+                }
+            }
+        }
+        Packet::Pb(_) => Ok(()),
+        Packet::Frame(mut frame) => match frame.kind {
+            FrameType::UnlockReq => {
+                if !lease.terminal_allowed() {
+                    zeroize_bytes(&mut frame.payload);
+                    let resp = Frame::json(
+                        FrameType::UnlockResp,
+                        0,
+                        &CodeMessagePayload::new(2, "unlock_not_available"),
+                    )?;
+                    return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                }
+                let parsed = serde_json::from_slice::<UnlockPayload>(&frame.payload);
+                zeroize_bytes(&mut frame.payload);
+                let Ok(mut payload) = parsed else {
+                    let resp = Frame::json(
+                        FrameType::UnlockResp,
+                        0,
+                        &CodeMessagePayload::new(2, "invalid_payload"),
+                    )?;
+                    return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                };
+                let outcome = tokio::task::spawn_blocking(move || {
+                    win_auth::verify_console_password(&mut payload.password)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    win_auth::UnlockOutcome::Unavailable("unlock_not_available".to_owned())
+                });
+                if matches!(
+                    outcome,
+                    win_auth::UnlockOutcome::Verified | win_auth::UnlockOutcome::AlreadyUnlocked
+                ) {
+                    *unlocked = true;
+                }
+                let (code, message) = outcome.to_wire();
+                let resp = Frame::json(
+                    FrameType::UnlockResp,
+                    0,
+                    &CodeMessagePayload::new(code, message),
+                )?;
+                send_packet_channel(channel, &Packet::Frame(resp)).await?;
+                if code == 0 && terminal_extension && !*hello_sent {
+                    if let Ok(b) = ensure_win_backend(backend, events_rx) {
+                        *hello_sent = true;
+                        let _ = send_win_native_hello(channel, b).await;
+                    }
+                }
+                Ok(())
+            }
+            FrameType::Open => {
+                if let Err((code, message)) = win_check_gate(lease, *unlocked) {
+                    let resp = Frame::json(
+                        FrameType::OpenResp,
+                        frame.session,
+                        &CodeMessagePayload::new(code, message),
+                    )?;
+                    return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                }
+                let payload: OpenPayload = if frame.payload.is_empty() {
+                    OpenPayload {
+                        cols: 0,
+                        rows: 0,
+                        option: String::new(),
+                        shell: None,
+                        name: None,
+                    }
+                } else {
+                    match serde_json::from_slice(&frame.payload) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let resp = Frame::json(
+                                FrameType::OpenResp,
+                                frame.session,
+                                &CodeMessagePayload::new(400, "invalid_payload"),
+                            )?;
+                            return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                        }
+                    }
+                };
+                if !payload.option.trim().is_empty() && payload.option.trim() != OPTION_CLI_MUX {
+                    let err = Frame::json(
+                        FrameType::Error,
+                        frame.session,
+                        &CodeMessagePayload::new(1004, "client_version_too_low"),
+                    )?;
+                    return send_packet_channel(channel, &Packet::Frame(err)).await;
+                }
+                let b = match ensure_win_backend(backend, events_rx) {
+                    Ok(b) => b,
+                    Err(error) => {
+                        let resp = Frame::json(
+                            FrameType::OpenResp,
+                            frame.session,
+                            &CodeMessagePayload::new(503, format!("{error:#}")),
+                        )?;
+                        return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                    }
+                };
+                let cols = payload.cols.min(u32::from(u16::MAX)) as u16;
+                let rows = payload.rows.min(u32::from(u16::MAX)) as u16;
+                match b
+                    .call(AgentCommand::Open {
+                        session_id: frame.session,
+                        cols,
+                        rows,
+                        shell: payload.shell.unwrap_or_default(),
+                        name: payload.name.unwrap_or_default(),
+                        native_replay: terminal_extension,
+                    })
+                    .await
+                {
+                    Ok(CommandResult::Opened(opened)) => {
+                        let resp = Frame::json(
+                            FrameType::OpenResp,
+                            opened.session_id,
+                            &CodeMessagePayload::new(opened.code, opened.message),
+                        )?;
+                        send_packet_channel(channel, &Packet::Frame(resp)).await?;
+                        if opened.code == 0 && !opened.replay.is_empty() {
+                            send_stdout_chunked(channel, opened.session_id, &opened.replay).await?;
+                        }
+                        Ok(())
+                    }
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        let resp = Frame::json(
+                            FrameType::OpenResp,
+                            frame.session,
+                            &CodeMessagePayload::new(500, format!("{error:#}")),
+                        )?;
+                        send_packet_channel(channel, &Packet::Frame(resp)).await
+                    }
+                }
+            }
+            FrameType::Stdin => {
+                if let Err((code, message)) = win_check_gate(lease, *unlocked) {
+                    let err = Frame::json(
+                        FrameType::Error,
+                        frame.session,
+                        &CodeMessagePayload::new(code, message),
+                    )?;
+                    return send_packet_channel(channel, &Packet::Frame(err)).await;
+                }
+                let b = ensure_win_backend(backend, events_rx)?;
+                if let Ok(CommandResult::FrameError {
+                    session_id,
+                    code,
+                    message,
+                }) = b
+                    .call(AgentCommand::Stdin {
+                        session_id: frame.session,
+                        data: frame.payload,
+                    })
+                    .await
+                {
+                    let err = Frame::json(
+                        FrameType::Error,
+                        session_id,
+                        &CodeMessagePayload::new(code, message),
+                    )?;
+                    send_packet_channel(channel, &Packet::Frame(err)).await?;
+                }
+                Ok(())
+            }
+            FrameType::Resize => {
+                if win_check_gate(lease, *unlocked).is_err() {
+                    return Ok(());
+                }
+                let Ok(payload) = serde_json::from_slice::<ResizePayload>(&frame.payload) else {
+                    return Ok(());
+                };
+                let b = ensure_win_backend(backend, events_rx)?;
+                let _ = b
+                    .call(AgentCommand::Resize {
+                        session_id: frame.session,
+                        cols: payload.cols.min(u32::from(u16::MAX)) as u16,
+                        rows: payload.rows.min(u32::from(u16::MAX)) as u16,
+                    })
+                    .await;
+                Ok(())
+            }
+            FrameType::Signal => {
+                if win_check_gate(lease, *unlocked).is_err() {
+                    return Ok(());
+                }
+                let Ok(payload) = serde_json::from_slice::<SignalPayload>(&frame.payload) else {
+                    return Ok(());
+                };
+                let b = ensure_win_backend(backend, events_rx)?;
+                let _ = b
+                    .call(AgentCommand::Signal {
+                        session_id: frame.session,
+                        sig: payload.sig,
+                    })
+                    .await;
+                Ok(())
+            }
+            FrameType::Detach => {
+                if let Some(b) = backend.as_ref() {
+                    let _ = b
+                        .call(AgentCommand::Detach {
+                            session_id: frame.session,
+                        })
+                        .await;
+                }
+                Ok(())
+            }
+            FrameType::Close => {
+                if let Err((_, message)) = win_check_gate(lease, *unlocked) {
+                    let err = Frame::json(
+                        FrameType::Error,
+                        frame.session,
+                        &CodeMessagePayload::new(1004, message),
+                    )?;
+                    return send_packet_channel(channel, &Packet::Frame(err)).await;
+                }
+                let b = ensure_win_backend(backend, events_rx)?;
+                if let Ok(CommandResult::FrameError {
+                    session_id,
+                    code,
+                    message,
+                }) = b
+                    .call(AgentCommand::CloseSession {
+                        session_id: frame.session,
+                    })
+                    .await
+                {
+                    let err = Frame::json(
+                        FrameType::Error,
+                        session_id,
+                        &CodeMessagePayload::new(code, message),
+                    )?;
+                    send_packet_channel(channel, &Packet::Frame(err)).await?;
+                }
+                Ok(())
+            }
+            FrameType::ListSessionsReq => {
+                if win_check_gate(lease, *unlocked).is_err() {
+                    let resp = Frame::new(FrameType::ListSessionsResp, 0, b"[]".to_vec());
+                    return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                }
+                let b = match ensure_win_backend(backend, events_rx) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        let resp = Frame::new(FrameType::ListSessionsResp, 0, b"[]".to_vec());
+                        return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                    }
+                };
+                let list = match b.call(AgentCommand::ListSessions).await {
+                    Ok(CommandResult::Sessions(list)) => list,
+                    _ => Vec::new(),
+                };
+                let resp = Frame::json(FrameType::ListSessionsResp, 0, &list)?;
+                send_packet_channel(channel, &Packet::Frame(resp)).await?;
+                if terminal_extension
+                    && let Ok(CommandResult::NativeMeta(items)) =
+                        b.call(AgentCommand::ListNativeMeta).await
+                {
+                    let _ = send_packet_channel(
+                        channel,
+                        &Packet::Native(NativeMessage::SessionsMeta { items }),
+                    )
+                    .await;
+                }
+                Ok(())
+            }
+            FrameType::KillSessionReq => {
+                if let Err((_, message)) = win_check_gate(lease, *unlocked) {
+                    let resp = Frame::json(
+                        FrameType::KillSessionResp,
+                        frame.session,
+                        &CodeMessagePayload::new(400, message),
+                    )?;
+                    return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                }
+                let target_id = if frame.payload.is_empty() {
+                    frame.session
+                } else {
+                    match serde_json::from_slice::<KillSessionPayload>(&frame.payload) {
+                        Ok(p) if p.session_id > 0 => p.session_id,
+                        _ if frame.session > 0 => frame.session,
+                        _ => {
+                            let resp = Frame::json(
+                                FrameType::KillSessionResp,
+                                0,
+                                &CodeMessagePayload::new(400, "invalid_kill_session_request"),
+                            )?;
+                            return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                        }
+                    }
+                };
+                if target_id == 0 {
+                    let resp = Frame::json(
+                        FrameType::KillSessionResp,
+                        0,
+                        &CodeMessagePayload::new(400, "invalid_kill_session_request"),
+                    )?;
+                    return send_packet_channel(channel, &Packet::Frame(resp)).await;
+                }
+                let b = ensure_win_backend(backend, events_rx)?;
+                match b
+                    .call(AgentCommand::KillSession {
+                        session_id: target_id,
+                    })
+                    .await
+                {
+                    Ok(CommandResult::Killed { session_id, result }) => {
+                        let resp = Frame::json(
+                            FrameType::KillSessionResp,
+                            session_id,
+                            &CodeMessagePayload::new(result.code, result.message),
+                        )?;
+                        send_packet_channel(channel, &Packet::Frame(resp)).await
+                    }
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        let resp = Frame::json(
+                            FrameType::KillSessionResp,
+                            target_id,
+                            &CodeMessagePayload::new(400, format!("{error:#}")),
+                        )?;
+                        send_packet_channel(channel, &Packet::Frame(resp)).await
+                    }
+                }
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
 /// 回复与 `Error` 帧里 `code`/`message`/`session_id` 那个对象。
+#[cfg_attr(windows, allow(dead_code))]
 fn reply_payload(code: i32, message: &str, session: u32) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "code": code,
@@ -1544,9 +2562,7 @@ fn reply_payload(code: i32, message: &str, session: u32) -> Vec<u8> {
 }
 
 /// Reads the request payload as JSON, falling back to `u16` columns and rows.
-///
-/// The client sends `open` and `resize` as JSON objects; keeping the binary
-/// fallback means a version that packs the pair differently still resizes.
+#[cfg_attr(windows, allow(dead_code))]
 fn geometry(payload: &[u8]) -> (Option<u16>, Option<u16>) {
     if let Ok(value) = serde_json::from_slice::<Value>(payload) {
         let number = |key: &str| {
@@ -1566,30 +2582,25 @@ fn geometry(payload: &[u8]) -> (Option<u16>, Option<u16>) {
     (None, None)
 }
 
+#[cfg(not(windows))]
 async fn handle_frame(
     channel: &Arc<RTCDataChannel>,
     screens: &Arc<tokio::sync::Mutex<crate::features::host::peer::screens::Screens>>,
     data: &[u8],
     connection: u64,
     stop: &CancellationToken,
+    terminal_extension: bool,
 ) {
     let Some(frame) = Frame::parse(data) else {
         tracing::warn!(bytes = data.len(), "host terminal frame unparsed");
         return;
     };
-    // Metadata only: payloads carry keystrokes, screen contents and replayed
-    // history, none of which may reach the log files or a diagnostics bundle.
     tracing::debug!(
         kind = ?frame.kind,
         session = frame.session,
         bytes = frame.payload.len(),
         "host terminal frame"
     );
-    // Re-check the grant on every frame, not only when the connection was
-    // accepted. A refused frame is answered and dropped; ending the shells is
-    // up to whatever ended the grant (`end_login`), because a lease that only
-    // went stale in a signalling reconnect must not take the shells with it.
-    // The output pump closes the connection within a tick.
     let (allowed, local, account, table) = {
         let state = screens.lock().await;
         let lease = state.authorization();
@@ -1603,6 +2614,9 @@ async fn handle_frame(
     let owner = Owner::new(&account, local);
     let reply = reply_payload;
     let mut outgoing = Vec::new();
+    let mut replay_chunk: Option<(u32, Vec<u8>)> = None;
+    let mut send_meta_after = false;
+
     if !allowed {
         tracing::warn!(kind = ?frame.kind, "host terminal frame refused");
         match frame.kind {
@@ -1632,23 +2646,43 @@ async fn handle_frame(
                 let payload =
                     serde_json::to_vec(&Value::Array(listed)).unwrap_or_else(|_| b"[]".into());
                 outgoing.push((FrameType::ListSessionsResp, frame.session, payload));
+                send_meta_after = terminal_extension;
             }
             FrameType::Open => {
-                let text = serde_json::from_slice::<Value>(&frame.payload).ok();
+                let parsed = serde_json::from_slice::<OpenPayload>(&frame.payload).ok();
+                if let Some(ref open_payload) = parsed {
+                    let opt = open_payload.option.trim();
+                    if !opt.is_empty() && opt != OPTION_CLI_MUX {
+                        outgoing.push((
+                            FrameType::Error,
+                            frame.session,
+                            reply(1004, "client_version_too_low", frame.session),
+                        ));
+                        for (kind, handle, payload) in outgoing {
+                            if stop.is_cancelled() {
+                                return;
+                            }
+                            let _ = send_packet_channel(
+                                channel,
+                                &Packet::Frame(Frame::new(kind, handle, payload)),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                }
                 let (cols, rows) = geometry(&frame.payload);
-                let shell = match text
+                let shell = match parsed
                     .as_ref()
-                    .and_then(|v| v.get("shell").and_then(Value::as_str))
+                    .and_then(|p| p.shell.as_deref())
+                    .filter(|s| !s.is_empty())
                 {
-                    Some(requested) if !requested.is_empty() => resolve_shell(requested),
-                    _ => Sessions::default_shell(),
+                    Some(requested) => resolve_shell(requested),
+                    None => Sessions::default_shell(),
                 };
                 tracing::info!(requested = shell, "host terminal shell selected");
-                let name = text
-                    .as_ref()
-                    .and_then(|v| v.get("name").and_then(Value::as_str))
-                    .map(str::to_owned);
-                let result = lock_table(&table).open(
+                let name = parsed.as_ref().and_then(|p| p.name.clone());
+                let result = lock_table(&table).open_with_replay(
                     owner,
                     frame.session,
                     connection,
@@ -1656,15 +2690,11 @@ async fn handle_frame(
                     name,
                     cols.unwrap_or(80),
                     rows.unwrap_or(24),
+                    terminal_extension,
                 );
                 let (payload, session, replay) = match result {
                     Ok((handle, name, replay)) => (
                         json!({
-                            // The client reads `code`/`message` and a session
-                            // id; the exact spelling of the id key is not
-                            // certain, so every plausible one carries the same
-                            // value and the client's decoder picks up
-                            // whichever it knows.
                             "code": 0,
                             "message": "",
                             "session_id": handle,
@@ -1693,14 +2723,7 @@ async fn handle_frame(
                     serde_json::to_vec(&payload).unwrap_or_default(),
                 ));
                 if !replay.is_empty() {
-                    // Redraw what the screen last held. The reset and the
-                    // clear come first so the replay lands on a blank screen:
-                    // the formatted state positions the cursor and sets
-                    // attributes itself, but assumes it draws onto one.
-                    let mut redraw = Vec::with_capacity(replay.len() + 16);
-                    redraw.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[3J\x1b[H");
-                    redraw.extend_from_slice(&replay);
-                    outgoing.push((FrameType::Stdout, session, redraw));
+                    replay_chunk = Some((session, replay));
                 }
             }
             FrameType::Stdin => {
@@ -1733,15 +2756,23 @@ async fn handle_frame(
                 }
             }
             FrameType::Close | FrameType::KillSessionReq => {
-                let result = lock_table(&table).kill(owner, frame.session);
-                // End the shell only once the table is released.
+                let target_id = if frame.kind == FrameType::KillSessionReq && !frame.payload.is_empty() {
+                    serde_json::from_slice::<KillSessionPayload>(&frame.payload)
+                        .ok()
+                        .map(|p| p.session_id)
+                        .filter(|&id| id > 0)
+                        .unwrap_or(frame.session)
+                } else {
+                    frame.session
+                };
+                let result = lock_table(&table).kill(owner, target_id);
                 let result = result.map(Ended::finish);
                 if frame.kind == FrameType::KillSessionReq {
                     let payload = match result {
-                        Ok(()) => reply(0, "", frame.session),
-                        Err(error) => reply(1, &error.to_string(), frame.session),
+                        Ok(()) => reply(0, "", target_id),
+                        Err(error) => reply(1, &error.to_string(), target_id),
                     };
-                    outgoing.push((FrameType::KillSessionResp, frame.session, payload));
+                    outgoing.push((FrameType::KillSessionResp, target_id, payload));
                 }
             }
             FrameType::Detach => {
@@ -1750,12 +2781,8 @@ async fn handle_frame(
                 }
             }
             FrameType::UnlockReq => {
-                // The controller drives a locked machine's unlock sheet with
-                // this: the macOS server checks `com.apple.screenIsUnlocked`
-                // and replies with `code`/`message`/`success`. We never drive
-                // an unlock (that needs the user's password); we only report
-                // the state we can actually observe, and an unknown state is
-                // not reported as unlocked.
+                let mut payload_bytes = frame.payload;
+                zeroize_bytes(&mut payload_bytes);
                 let payload = match crate::platform::capture::session_locked() {
                     Some(false) => json!({"success": true, "code": 0, "message": ""}),
                     Some(true) => json!({
@@ -1775,60 +2802,60 @@ async fn handle_frame(
                     serde_json::to_vec(&payload).unwrap_or_default(),
                 ));
             }
-            FrameType::Signal => {
-                // 实际帧是 `{"sig":"SIGINT"}`（16 字节）。翻译成终端控制
-                // 字符写进 pty 最稳妥：终端驱动会把它变成给前台进程组的
-                // SIGINT，和本机键盘按 Ctrl-C 走同一条路；直接杀进程会丢
-                // 掉程序自己的处理（比如 vim 想先问你）。
-                match signal_keystroke(&frame.payload) {
-                    Some(byte) => {
-                        if let Err(error) = lock_table(&table).write(owner, frame.session, &[byte])
-                        {
-                            tracing::debug!(
-                                %error,
-                                session = frame.session,
-                                "host terminal signal dropped"
-                            );
-                        }
-                    }
-                    None => {
-                        // 前 64 字节足够认出新的信号；帧本身可能任意长，
-                        // 全量记下来只会把日志淹掉。
-                        let payload: String = frame
-                            .payload
-                            .iter()
-                            .take(64)
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect();
+            FrameType::Signal => match signal_keystroke(&frame.payload) {
+                Some(byte) => {
+                    if let Err(error) = lock_table(&table).write(owner, frame.session, &[byte]) {
                         tracing::debug!(
+                            %error,
                             session = frame.session,
-                            bytes = frame.payload.len(),
-                            payload,
-                            "host terminal signal ignored"
+                            "host terminal signal dropped"
                         );
                     }
                 }
-            }
+                None => {
+                    let payload: String = frame
+                        .payload
+                        .iter()
+                        .take(64)
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    tracing::debug!(
+                        session = frame.session,
+                        bytes = frame.payload.len(),
+                        payload,
+                        "host terminal signal ignored"
+                    );
+                }
+            },
             other => {
                 tracing::debug!(?other, "host terminal frame ignored");
             }
         }
     }
+
     for (kind, handle, payload) in outgoing {
         if stop.is_cancelled() {
             return;
         }
-        let frame = Frame::encode(kind, handle, &payload);
-        tracing::debug!(
-            kind = ?kind,
-            session = handle,
-            bytes = payload.len(),
-            "host terminal reply"
-        );
-        if let Err(error) = channel.send(&Bytes::from(frame)).await {
+        if let Err(error) =
+            send_packet_channel(channel, &Packet::Frame(Frame::new(kind, handle, payload))).await
+        {
             tracing::warn!(%error, "host terminal reply failed");
             return;
         }
+    }
+    if let Some((session, replay)) = replay_chunk
+        && !stop.is_cancelled()
+    {
+        let _ = send_stdout_chunked(channel, session, &replay).await;
+    }
+    if send_meta_after && !stop.is_cancelled() {
+        let items = lock_table(&table).native_meta(owner);
+        let _ = send_packet_channel(
+            channel,
+            &Packet::Native(NativeMessage::SessionsMeta { items }),
+        )
+        .await;
     }
 }
 
@@ -2776,5 +3803,34 @@ mod tests {
         );
         assert_eq!(geometry(&[50, 0, 20, 0]), (Some(50), Some(20)));
         assert_eq!(geometry(b""), (None, None));
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "POSIX shell test"
+    )]
+    fn native_replay_and_meta_track_history_and_title() {
+        let mut sessions = Sessions::default();
+        let (handle, _, _) = sessions
+            .open_with_replay("acct", 0, 1, "/bin/sh", None, 80, 24, true)
+            .expect("open");
+        sessions
+            .write(
+                "acct",
+                handle,
+                &line("printf '\\033]0;MY_TITLE\\007'; echo HISTORY_TOKEN"),
+            )
+            .expect("write");
+        let _ = output_until(&mut sessions, 1, "HISTORY_TOKEN");
+        let meta = sessions.native_meta("acct");
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].title.as_deref(), Some("MY_TITLE"));
+        let (_, _, replay) = sessions
+            .open_with_replay("acct", handle, 1, "/bin/sh", None, 80, 24, true)
+            .expect("reattach");
+        assert!(String::from_utf8_lossy(&replay).contains("HISTORY_TOKEN"));
+        assert!(replay.starts_with(b"\x1b[!p\x1b[2J\x1b[H"));
+        sessions.kill_all().finish();
     }
 }

@@ -25,9 +25,10 @@
 //! spawn on another thread. The child gets the slave as 0–2 through `dup2`,
 //! which clears the flag on the copies, so the shell itself is unaffected.
 
+use crate::features::terminal::protocol::ShellOption;
 use anyhow::{Context, Result, bail};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -64,23 +65,86 @@ const DEFAULT_SHELL: &str = "/bin/zsh";
 
 /// Maps the controller's shell choice to a real program.
 ///
-/// The `open` payload names a shell *kind* (`powershell`, `cmd`, `bash`), not
-/// a path. The Windows names have no POSIX equivalent, so they fall back to
-/// the login shell rather than failing the request; the client shows its
-/// generic creation error when `open` is refused.
+/// The `open` payload names a shell *kind* (`powershell`, `cmd`, `bash`), or an
+/// executable path on POSIX. Unknown requests fall back to the login shell.
 pub(crate) fn resolve_shell(requested: &str) -> String {
-    let candidate = match requested.trim().to_ascii_lowercase().as_str() {
-        "bash" => Some("/bin/bash"),
-        "zsh" => Some("/bin/zsh"),
-        "sh" => Some("/bin/sh"),
-        "fish" => Some("/usr/bin/fish"),
-        "pwsh" => Some("/usr/bin/pwsh"),
-        _ => None,
-    };
-    match candidate {
-        Some(path) if std::path::Path::new(path).exists() => path.to_owned(),
-        _ => default_shell(),
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return default_shell();
     }
+    let lower = trimmed.to_ascii_lowercase();
+    let candidates: &[&str] = match lower.as_str() {
+        "bash" => &["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"],
+        "zsh" => &["/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh", "/opt/homebrew/bin/zsh"],
+        "sh" => &["/bin/sh", "/usr/bin/sh"],
+        "fish" => &["/usr/bin/fish", "/usr/local/bin/fish", "/opt/homebrew/bin/fish"],
+        "pwsh" => &["/usr/bin/pwsh", "/usr/local/bin/pwsh", "/opt/homebrew/bin/pwsh"],
+        _ => {
+            if std::path::Path::new(trimmed).is_file() && is_executable_file(trimmed) {
+                return trimmed.to_owned();
+            }
+            return default_shell();
+        }
+    };
+    candidates
+        .iter()
+        .find(|p| is_executable_file(p))
+        .map(|p| (*p).to_owned())
+        .unwrap_or_else(default_shell)
+}
+
+fn is_executable_file(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let p = std::path::Path::new(path);
+    p.is_file()
+        && std::fs::metadata(p)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+pub(crate) fn shell_label(path: &str) -> String {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path);
+    match name {
+        "zsh" => "Zsh".into(),
+        "bash" => "Bash".into(),
+        "fish" => "Fish".into(),
+        "pwsh" => "PowerShell".into(),
+        "sh" => "POSIX sh".into(),
+        other => other.to_owned(),
+    }
+}
+
+pub(crate) fn discover_shells() -> Vec<ShellOption> {
+    let mut out: Vec<ShellOption> = Vec::new();
+    let default = default_shell();
+    let mut push_if = |id: &str, path: &str, label: &str| {
+        if is_executable_file(path) && !out.iter().any(|item| item.id == id) {
+            out.push(ShellOption {
+                id: id.to_owned(),
+                label: label.to_owned(),
+            });
+        }
+    };
+    let default_name = std::path::Path::new(&default)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sh");
+    push_if(default_name, &default, &format!("{} (默认)", shell_label(&default)));
+    for (id, paths, label) in [
+        ("zsh", &["/bin/zsh", "/usr/bin/zsh", "/usr/local/bin/zsh", "/opt/homebrew/bin/zsh"][..], "Zsh"),
+        ("bash", &["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"][..], "Bash"),
+        ("fish", &["/usr/bin/fish", "/usr/local/bin/fish", "/opt/homebrew/bin/fish"][..], "Fish"),
+        ("pwsh", &["/usr/bin/pwsh", "/usr/local/bin/pwsh", "/opt/homebrew/bin/pwsh"][..], "PowerShell"),
+        ("sh", &["/bin/sh", "/usr/bin/sh"][..], "POSIX sh"),
+    ] {
+        if let Some(found) = paths.iter().find(|p| is_executable_file(p)) {
+            push_if(id, found, label);
+        }
+    }
+    out
 }
 
 /// A shell running on a pty, with the master side owned by this process.
@@ -88,6 +152,7 @@ pub(crate) struct Session {
     master: OwnedFd,
     child: Child,
     shell: String,
+    exit_code: Option<i32>,
 }
 
 impl Session {
@@ -171,6 +236,7 @@ impl Session {
             master,
             child,
             shell: shell.to_owned(),
+            exit_code: None,
         })
     }
 
@@ -284,9 +350,20 @@ impl Session {
         Ok(())
     }
 
-    /// Whether the shell has exited.
-    pub(crate) fn exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    /// Whether the shell has exited, returning its exit code when known.
+    pub(crate) fn exited(&mut self) -> Option<i32> {
+        if let Some(code) = self.exit_code {
+            return Some(code);
+        }
+        if let Ok(Some(status)) = self.child.try_wait() {
+            let code = status
+                .code()
+                .or_else(|| status.signal().map(|sig| 128 + sig))
+                .unwrap_or(0);
+            self.exit_code = Some(code);
+            return Some(code);
+        }
+        None
     }
 }
 
@@ -338,7 +415,7 @@ impl Session {
                 libc::kill(-leader, libc::SIGHUP);
             }
             let deadline = Instant::now() + HANGUP_GRACE;
-            while Instant::now() < deadline && !self.exited() {
+            while Instant::now() < deadline && self.exited().is_none() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             // SAFETY: as above.
@@ -546,7 +623,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn the_foreground_reports_the_running_command() {
-        let mut session = Session::open("/bin/sh", 80, 24).expect("open pty");
+        let session = Session::open("/bin/sh", 80, 24).expect("open pty");
         // 空闲时前台是 shell 自己，页面上应当显示「空闲」。
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && session.foreground().is_some() {
@@ -704,6 +781,6 @@ mod tests {
         let seen = read_until(&mut session, b"\x04", Duration::from_secs(5));
         // Either the shell closed the pty (EOF) or it printed nothing more;
         // both mean the session ended rather than hanging.
-        assert!(session.exited() || !seen.is_empty());
+        assert!(session.exited().is_some() || !seen.is_empty());
     }
 }
