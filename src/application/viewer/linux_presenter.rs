@@ -5144,7 +5144,7 @@ fn upload_player_frame(
     };
     let upload = Instant::now();
     if drawing {
-        match &mut frame.surface {
+        let uploaded = match &mut frame.surface {
             // 零拷贝：整个 dma-buf（连同解码 surface 的租约）交给视频层持有，
             // 直到这一帧被下一帧换掉。
             RenderSurface::DmaBuf {
@@ -5152,16 +5152,19 @@ fn upload_player_frame(
                 color,
             } => {
                 let dmabuf = dmabuf.take().context("零拷贝帧已经被取走")?;
-                presenter.upload_video_dmabuf(dmabuf, color.transform(8))?;
+                presenter.upload_video_dmabuf(dmabuf, color.transform(8))?
             }
             RenderSurface::CpuNv12 { data, color } => {
-                presenter.upload_video_nv12(frame.width, frame.height, data, color.transform(8))?;
+                presenter.upload_video_nv12(frame.width, frame.height, data, color.transform(8))?
             }
             RenderSurface::CpuRgba8(pixels) => {
-                presenter.upload_video(frame.width, frame.height, bytemuck::cast_slice(pixels))?;
+                presenter.upload_video(frame.width, frame.height, bytemuck::cast_slice(pixels))?
             }
             // The D3D11 surface type is uninhabited off Windows.
             RenderSurface::D3D11(surface) => match *surface {},
+        };
+        if !uploaded {
+            return Ok(());
         }
         player.unpresented_video = Some((screen_id, frame.received_at));
     }

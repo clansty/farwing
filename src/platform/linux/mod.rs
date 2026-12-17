@@ -16,6 +16,7 @@ pub(crate) mod ffmpeg;
 pub(crate) mod file_locations;
 pub(crate) mod gamepad;
 pub(crate) mod gamescope;
+pub(crate) mod gpu_report;
 pub(crate) mod graphics;
 pub(crate) mod host_service;
 pub(crate) mod input;
