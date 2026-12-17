@@ -574,6 +574,20 @@ impl ThreadedWindowsApp {
                         .set_performance_mode(self.performance_mode);
                 }
             }
+            ViewerShortcut::PrevScreen | ViewerShortcut::NextScreen => {
+                let delta = if shortcut == ViewerShortcut::PrevScreen {
+                    -1
+                } else {
+                    1
+                };
+                if self.screen_tabs.select_relative(delta) {
+                    self.cancel_active_touches(window);
+                    self.screen_tabs.cancel_drag();
+                    self.stream_control_ui.open = false;
+                    self.privacy_panel.open = false;
+                    self.plugin_menu_open = false;
+                }
+            }
         }
         window.request_redraw();
         Ok(())

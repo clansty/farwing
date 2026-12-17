@@ -315,6 +315,12 @@ fn build_drm_outputs(raw: Vec<openuuyc_kms::drm::ConnectorInfo>) -> Vec<DrmOutpu
         .collect()
 }
 
+/// Linux 无 Win32 `ERROR_GEN_FAILURE` 熄屏错误，始终返回 false。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn is_gen_failure(_error: &anyhow::Error) -> bool {
+    false
+}
+
 impl Topology {
     /// Whether the X server is Xwayland rather than a real X server (or read-only DRM).
     ///
@@ -331,6 +337,11 @@ impl Topology {
                 .is_some_and(|reply| reply.present),
             Backend::Drm { .. } => true,
         }
+    }
+
+    /// Linux 与 Windows 接口对齐：Linux 下无 `ERROR_GEN_FAILURE` 熄屏空拓扑特例，直接查活动路径。
+    pub(crate) fn query_active_or_empty() -> Result<Self> {
+        Self::query(true)
     }
 
     pub(crate) fn query(active_only: bool) -> Result<Self> {

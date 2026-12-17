@@ -4515,6 +4515,28 @@ impl Player {
             ViewerShortcut::Performance => {
                 self.set_performance_mode(self.performance_mode.next());
             }
+            ViewerShortcut::PrevScreen | ViewerShortcut::NextScreen => {
+                if self.pending.is_none() && self.tabs.len() > 1 {
+                    let delta: isize = if action == ViewerShortcut::PrevScreen {
+                        -1
+                    } else {
+                        1
+                    };
+                    let current_id = self.session.screen_id();
+                    let len = self.tabs.len() as isize;
+                    let current = self
+                        .tabs
+                        .iter()
+                        .position(|id| *id == current_id)
+                        .unwrap_or(0) as isize;
+                    let next_id = self.tabs[(current + delta).rem_euclid(len) as usize];
+                    if next_id != current_id {
+                        let _ = self.select(next_id, window);
+                        self.stream_control_ui.open = false;
+                        self.privacy_panel.open = false;
+                    }
+                }
+            }
         }
     }
 
