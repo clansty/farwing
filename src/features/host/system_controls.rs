@@ -515,7 +515,10 @@ fn apply_disconnect_controls(restore_mute: Option<bool>, should_lock: bool) {
             }
         }
         #[cfg(not(windows))]
-        tracing::debug!("host disconnect auto-lock is not implemented on this platform");
+        {
+            tracing::info!("host locking session after remote session disconnect");
+            crate::platform::privacy_screen::lock_workstation();
+        }
     }
 }
 
@@ -546,6 +549,51 @@ fn set_default_endpoint_mute(mute: bool) -> Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn set_default_endpoint_mute(_mute: bool) -> Result<bool> {
-    anyhow::bail!("当前平台暂不支持远程控制本机扬声器静音")
+fn set_default_endpoint_mute(mute: bool) -> Result<bool> {
+    use anyhow::{Context, bail};
+    use std::process::Command;
+
+    if let Ok(out) = Command::new("pactl")
+        .args(["get-sink-mute", "@DEFAULT_SINK@"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let previous = text.to_ascii_lowercase().contains("yes");
+        let status = Command::new("pactl")
+            .args([
+                "set-sink-mute",
+                "@DEFAULT_SINK@",
+                if mute { "1" } else { "0" },
+            ])
+            .status()
+            .context("执行 pactl 设置静音失败")?;
+        if !status.success() {
+            bail!("pactl 设置默认输出静音失败（退出码 {:?}）", status.code());
+        }
+        return Ok(previous);
+    }
+
+    if let Ok(out) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let previous = text.contains("[MUTED]");
+        let status = Command::new("wpctl")
+            .args([
+                "set-mute",
+                "@DEFAULT_AUDIO_SINK@",
+                if mute { "1" } else { "0" },
+            ])
+            .status()
+            .context("执行 wpctl 设置静音失败")?;
+        if !status.success() {
+            bail!("wpctl 设置默认输出静音失败（退出码 {:?}）", status.code());
+        }
+        return Ok(previous);
+    }
+
+    bail!("未找到可用的音频静音控制命令（pactl / wpctl）")
 }
