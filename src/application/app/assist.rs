@@ -15,6 +15,7 @@ pub(super) struct AssistUi {
     pub loading: bool,
     pub busy: bool,
     pub querying: bool,
+    pub query_generation: u64,
     pub sequence: u64,
     pub message: String,
     pub message_until: Option<Instant>,
@@ -37,6 +38,7 @@ pub(super) struct FavoriteEditor {
     pub editing: bool,
     pub code: String,
     pub code_changed: bool,
+    pub focus: bool,
 }
 pub(super) enum DeletePrompt {
     Device(SavedKind, SavedDevice),
@@ -238,6 +240,9 @@ impl DeviceCenterApp {
         let state = self.edition_mut(edition);
         state.assist.sequence = state.assist.sequence.wrapping_add(1);
         state.assist.querying = operation.is_query();
+        if state.assist.querying {
+            state.assist.query_generation = state.login_generation;
+        }
         state.assist.message = if state.assist.querying {
             "正在检查对端验证方式…"
         } else {

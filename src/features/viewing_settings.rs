@@ -17,14 +17,6 @@ pub(crate) enum PerformancePanelMode {
     Compact,
     Detailed,
 }
-impl PerformancePanelMode {
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Compact => Self::Detailed,
-            Self::Detailed => Self::Compact,
-        }
-    }
-}
 
 pub(crate) const MIN_VIEWER_WINDOW_WIDTH: u32 = 760;
 pub(crate) const MIN_VIEWER_WINDOW_HEIGHT: u32 = 520;

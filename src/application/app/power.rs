@@ -12,6 +12,8 @@ pub(super) struct PowerProgress {
     pub action: PowerAction,
     pub message: String,
     pub waiting: bool,
+    pub hidden: bool,
+    pub generation: u64,
     /// 用户勾了「上线后自动连接」，观察到重新上线就要替他发起远程连接。
     auto_connect: bool,
     started: Instant,
@@ -112,6 +114,8 @@ impl DeviceCenterApp {
                 action: accepted.action,
                 message,
                 waiting: true,
+                hidden: false,
+                generation: self.edition_state(edition).login_generation,
                 auto_connect,
                 started: Instant::now(),
                 saw_offline,

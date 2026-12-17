@@ -282,11 +282,17 @@ impl ConnectionTabs {
                             ConnectionTabState::Ready => tab.alias.clone(),
                             ConnectionTabState::Failed { .. } => format!("{} · !", tab.alias),
                         };
+                        let tab_tooltip = match &tab.state {
+                            ConnectionTabState::Connecting { detail }
+                            | ConnectionTabState::Failed { detail } => detail.as_str(),
+                            ConnectionTabState::Ready => "切换到此设备会话；拖出可独立开窗",
+                        };
                         let (response, close_clicked) = ui
                             .push_id(("connection-tab", tab.key.as_str()), |ui| {
                                 crate::ui::controls::screen_tab(
                                     ui,
                                     &label,
+                                    tab_tooltip,
                                     selected,
                                     pending,
                                     detachable,
@@ -318,11 +324,6 @@ impl ConnectionTabs {
                         } else if detachable {
                             self.handle_tab_drag(ui, &response, &tab.key, window, bar);
                         }
-                        response.on_hover_text(match &tab.state {
-                            ConnectionTabState::Connecting { detail } => detail.as_str(),
-                            ConnectionTabState::Ready => "切换到此设备会话",
-                            ConnectionTabState::Failed { detail } => detail.as_str(),
-                        });
                     }
                 });
             });

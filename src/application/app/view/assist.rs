@@ -120,6 +120,7 @@ impl DeviceCenterApp {
                             editing: false,
                             code: String::new(),
                             code_changed: false,
+                            focus: true,
                         });
                     }
                 }
@@ -254,8 +255,13 @@ impl DeviceCenterApp {
                 if ui
                     .add_enabled(
                         available && !items.is_empty(),
-                        login_button("清空记录").frame(false),
+                        crate::ui::controls::quiet_button("清空记录"),
                     )
+                    .on_disabled_hover_text(if items.is_empty() {
+                        "暂无可清空的连接记录"
+                    } else {
+                        "正在处理协助操作，请稍候"
+                    })
                     .clicked()
                 {
                     self.edition_mut(edition).assist.delete_prompt = Some(DeletePrompt::Recent);
@@ -287,6 +293,7 @@ impl DeviceCenterApp {
                         editing: false,
                         code: item.saved_code.clone(),
                         code_changed: false,
+                        focus: true,
                     })
                 }
             }
@@ -363,17 +370,23 @@ impl DeviceCenterApp {
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                     let valid = item.validate().is_ok();
+                                    let invalid_hint = if !valid {
+                                        "此记录的设备 ID 格式无效"
+                                    } else {
+                                        "正在处理协助操作，请稍候"
+                                    };
                                     if ui
                                         .add_enabled(
                                             available && valid,
-                                            login_button("连接")
+                                            crate::ui::controls::centered_primary("连接")
                                                 .min_size(vec2(78.0, theme::CONTROL_HEIGHT)),
                                         )
+                                        .on_disabled_hover_text(invalid_hint)
                                         .clicked()
                                     {
                                         connect = Some((item.connect_id.clone(), String::new()));
                                     }
-                                    ui.add_enabled_ui(available && valid, |ui| {
+                                    ui.add_enabled_ui(available, |ui| {
                                         if assist_components::glyph(
                                             ui,
                                             Icon::Close,
@@ -388,10 +401,13 @@ impl DeviceCenterApp {
                                                     item.clone(),
                                                 ));
                                         }
-                                        if assist_components::glyph(
+                                    });
+                                    ui.add_enabled_ui(available && valid, |ui| {
+                                        if assist_components::glyph_with_disabled_hint(
                                             ui,
                                             Icon::Edit,
                                             "编辑收藏",
+                                            invalid_hint,
                                             MUTED,
                                         )
                                         .clicked()
@@ -403,6 +419,7 @@ impl DeviceCenterApp {
                                                     editing: true,
                                                     code: item.saved_code.clone(),
                                                     code_changed: false,
+                                                    focus: true,
                                                 });
                                         }
                                     });
@@ -441,11 +458,18 @@ impl DeviceCenterApp {
             crate::ui::controls::DialogIcon::Warning,
             connect_err.as_deref(),
         );
-        if self.edition_state(edition).assist.querying {
+        let (querying, query_generation, logout_pending) = {
+            let state = self.edition_state(edition);
+            (state.assist.querying, state.assist.query_generation, state.logout_pending)
+        };
+        if querying
+            && !logout_pending
+            && query_generation == self.edition_state(edition).login_generation
+        {
             let msg = self.edition_state(edition).assist.message.clone();
             if crate::ui::controls::observe_notice_action(
                 ui.ctx(),
-                ("assist-query", edition),
+                ("assist-query", edition, query_generation),
                 "检查对端设备",
                 crate::ui::controls::DialogIcon::Waiting,
                 Some(&msg),
@@ -456,7 +480,10 @@ impl DeviceCenterApp {
                 self.cancel_assist_check(edition);
             }
         } else {
-            crate::ui::controls::clear_notice(ui.ctx(), ("assist-query", edition));
+            crate::ui::controls::clear_notice(
+                ui.ctx(),
+                ("assist-query", edition, query_generation),
+            );
             let assist = &mut self.edition_mut(edition).assist;
             if !assist.busy && !assist.message.is_empty() {
                 let msg = std::mem::take(&mut assist.message);
@@ -531,7 +558,7 @@ impl DeviceCenterApp {
                         pending.focus = false;
                     }
                     let has_code = !code.is_empty();
-                    if input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && has_code
+                    if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && has_code
                     {
                         submit = true;
                     }
@@ -570,22 +597,29 @@ impl DeviceCenterApp {
                         crate::ui::controls::DialogIcon::Edit,
                         true,
                     );
+                    let id_valid = normalize_connect_id(&edit.id).is_ok();
+                    let can_save = id_valid && !busy;
                     ui.label(RichText::new("设备 ID").color(MUTED));
-                    ui.add_enabled_ui(!edit.editing, |ui| {
-                        if ui
-                            .add_sized(
+                    let id_input = ui
+                        .add_enabled_ui(!edit.editing, |ui| {
+                            ui.add_sized(
                                 [380.0, theme::CONTROL_HEIGHT],
-                                singleline_input(&mut edit.id).char_limit(24),
+                                singleline_input(&mut edit.id)
+                                    .hint_text("输入9位设备 ID")
+                                    .char_limit(24),
                             )
-                            .changed()
-                        {
-                            edit.code.clear();
-                            edit.code_changed = false;
-                        }
-                    });
+                        })
+                        .inner;
+                    if id_input.changed() {
+                        edit.code.clear();
+                        edit.code_changed = false;
+                    }
+                    if !edit.id.trim().is_empty() && !id_valid {
+                        ui.colored_label(AMBER, "请输入有效的 9 位数字设备 ID");
+                    }
                     ui.add_space(10.0);
                     ui.label(RichText::new("备注").color(MUTED));
-                    ui.add_sized(
+                    let remark_input = ui.add_sized(
                         [380.0, theme::CONTROL_HEIGHT],
                         singleline_input(&mut edit.remark)
                             .hint_text("可选")
@@ -593,23 +627,43 @@ impl DeviceCenterApp {
                     );
                     ui.add_space(10.0);
                     ui.label(RichText::new("设备验证码").color(MUTED));
-                    edit.code_changed |= ui
-                        .add_sized(
-                            [380.0, theme::CONTROL_HEIGHT],
-                            singleline_input(&mut edit.code)
-                                .hint_text("可选，仅保存在本机")
-                                .char_limit(256),
-                        )
-                        .changed();
-                    let (accept, dismiss) =
-                        crate::ui::controls::dialog_actions(
-                            ui,
-                            Some(crate::ui::controls::DialogAction::new("保存").enabled(
-                                normalize_connect_id(&edit.id).is_ok() && !busy,
-                            )),
-                            Some("取消"),
-                        );
-                    submit = accept;
+                    let code_input = ui.add_sized(
+                        [380.0, theme::CONTROL_HEIGHT],
+                        singleline_input(&mut edit.code)
+                            .hint_text("可选，仅保存在本机")
+                            .char_limit(256),
+                    );
+                    edit.code_changed |= code_input.changed();
+                    if edit.focus {
+                        if edit.editing {
+                            remark_input.request_focus();
+                        } else {
+                            id_input.request_focus();
+                        }
+                        edit.focus = false;
+                    }
+                    if can_save
+                        && (id_input.lost_focus()
+                            || remark_input.lost_focus()
+                            || code_input.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        submit = true;
+                    }
+                    let (accept, dismiss) = crate::ui::controls::dialog_actions(
+                        ui,
+                        Some(
+                            crate::ui::controls::DialogAction::new("保存")
+                                .enabled(can_save)
+                                .disabled_hint(if busy {
+                                    "正在处理协助操作，请稍候"
+                                } else {
+                                    "请输入有效的 9 位数字设备 ID"
+                                }),
+                        ),
+                        Some("取消"),
+                    );
+                    submit |= accept;
                     cancel |= dismiss;
                 });
             if submit {

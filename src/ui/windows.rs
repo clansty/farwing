@@ -753,6 +753,20 @@ impl DesktopWindow {
     /// 令牌，而 winit 的 `focus_window` 在 Wayland 上是空操作，所以自己走
     /// xdg_activation / `_NET_ACTIVE_WINDOW`。
     fn show_and_focus(&mut self) {
+        #[cfg(windows)]
+        if !self.presenter.is_attached() {
+            self.show_after_present = true;
+            self.focus_after_present = true;
+            self.window.set_minimized(false);
+            self.schedule(Instant::now());
+            self.context.request_repaint();
+            return;
+        }
+        #[cfg(windows)]
+        {
+            self.show_after_present = false;
+            self.focus_after_present = false;
+        }
         self.window.set_visible(true);
         self.window.set_minimized(false);
         #[cfg(target_os = "linux")]
@@ -760,7 +774,10 @@ impl DesktopWindow {
             tracing::debug!(error = %format!("{error:#}"), "无法主动聚焦控制中心");
         }
         #[cfg(not(target_os = "linux"))]
-        self.window.focus_window();
+        {
+            self.window.focus_window();
+            self.schedule(Instant::now());
+        }
         self.context.request_repaint();
     }
 

@@ -143,7 +143,11 @@ impl DeviceCenterApp {
         let back = crate::ui::controls::back_button(ui, "返回关于").clicked();
         ui.add_space(12.0);
         ui.label(RichText::new(title).size(theme::DIALOG_TITLE).strong());
-        if back || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        let can_escape = ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ui.ctx());
+        if back
+            || (can_escape
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
         {
             self.center_ui.legal_document = None;
             ui.ctx().request_repaint();

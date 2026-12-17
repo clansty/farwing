@@ -8,6 +8,7 @@ pub(super) struct PasswordEditor {
     code: String,
     confirmation: String,
     visible: bool,
+    focus: bool,
 }
 
 struct CardAction {
@@ -244,6 +245,7 @@ impl DeviceCenterApp {
             code: String::new(),
             confirmation: String::new(),
             visible: false,
+            focus: true,
         });
     }
     fn host_assist_action(&mut self, edition: Edition, action: Action) {
@@ -324,17 +326,17 @@ impl DeviceCenterApp {
                     crate::ui::controls::DialogIcon::Edit,
                     true,
                 );
-                ui.label("8至16位字母和数字，必须同时包含两者");
+                ui.label(RichText::new("8至16位字母和数字，必须同时包含两者").color(MUTED));
                 ui.add_space(12.0);
-                ui.label("新密码");
-                ui.add_sized(
+                ui.label(RichText::new("新密码").color(MUTED));
+                let code_input = ui.add_sized(
                     [ui.available_width(), theme::CONTROL_HEIGHT],
                     singleline_input(&mut editor.code)
                         .password(!editor.visible)
                         .char_limit(128),
                 );
-                ui.label("再次输入");
-                ui.add_sized(
+                ui.label(RichText::new("再次输入").color(MUTED));
+                let confirm_input = ui.add_sized(
                     [ui.available_width(), theme::CONTROL_HEIGHT],
                     singleline_input(&mut editor.confirmation)
                         .password(!editor.visible)
@@ -343,20 +345,39 @@ impl DeviceCenterApp {
                 ui.checkbox(&mut editor.visible, "显示密码");
                 let valid = Settings::valid_custom_code(&editor.code);
                 let matching = editor.code == editor.confirmation;
+                let can_save = valid && matching && !host.status().saving;
+                if editor.focus {
+                    code_input.request_focus();
+                    editor.focus = false;
+                }
+                if can_save
+                    && (code_input.lost_focus() || confirm_input.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    save = true;
+                }
                 if !editor.code.is_empty() && !valid {
                     ui.colored_label(AMBER, "密码不符合格式要求");
                 } else if !editor.confirmation.is_empty() && !matching {
                     ui.colored_label(AMBER, "两次输入的密码不一致");
                 }
+                let disabled_hint = if host.status().saving {
+                    "正在保存设置，请稍候"
+                } else if !valid {
+                    "请输入 8至16位且同时包含字母和数字的密码"
+                } else {
+                    "请再次输入相同的密码"
+                };
                 let (accept, dismiss) = crate::ui::controls::dialog_actions(
                     ui,
                     Some(
                         crate::ui::controls::DialogAction::new("保存并应用")
-                            .enabled(valid && matching && !host.status().saving),
+                            .enabled(can_save)
+                            .disabled_hint(disabled_hint),
                     ),
                     Some("取消"),
                 );
-                save = accept;
+                save |= accept;
                 cancel |= dismiss;
             });
         if save {
@@ -466,20 +487,27 @@ impl DeviceCenterApp {
                             });
                         });
                     }
-                });
-                if host.is_guest() {
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.label("允许剪贴板同步");
-                        crate::ui::controls::switch(ui, &mut clipboard.enabled);
-                    });
-                    ui.add_enabled_ui(clipboard.enabled, |ui| {
+                    if host.is_guest() {
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label("允许文件复制");
-                            crate::ui::controls::switch(ui, &mut clipboard.files);
+                            ui.label("剪贴板同步");
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                crate::ui::controls::switch(ui, &mut clipboard.enabled);
+                            });
                         });
-                    });
-                }
+                        ui.add_enabled_ui(clipboard.enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("文件复制粘贴");
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    crate::ui::controls::switch(ui, &mut clipboard.files)
+                                        .on_disabled_hover_text("请先开启剪贴板同步");
+                                });
+                            });
+                        });
+                    }
+                });
                 close |= crate::ui::controls::dialog_actions(
                     ui,
                     Some(crate::ui::controls::DialogAction::new("完成")),

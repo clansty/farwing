@@ -3429,7 +3429,7 @@ impl Player {
                 .mouse()
                 .send_ctrl_alt_del(self.owner);
         }
-        super::show_performance_overlay(
+        if let Some(perf_action) = super::show_performance_overlay(
             ui.ctx(),
             &self.session.performance,
             &self.session.stream_control.audio(),
@@ -3438,7 +3438,16 @@ impl Player {
             self.video_rect
                 .unwrap_or_else(|| ui.available_rect_before_wrap()),
             "linux-player",
-        );
+        ) {
+            match perf_action {
+                super::hud::PerformanceOverlayAction::Close => {
+                    self.session.stream_control.set_performance_always_visible(false);
+                }
+                super::hud::PerformanceOverlayAction::Compact => {
+                    self.set_performance_mode(super::PerformancePanelMode::Compact);
+                }
+            }
+        }
         if self.focused && !self.stream_control_ui.open && !self.privacy_panel.open {
             super::polling_warning::show(
                 ui.ctx(),
@@ -4003,6 +4012,7 @@ impl Player {
                                 crate::ui::controls::screen_tab(
                                     ui,
                                     &name,
+                                    &name,
                                     selected == id,
                                     pending == Some(id) || control.display_change_pending(id),
                                     true,
@@ -4010,7 +4020,6 @@ impl Player {
                                 )
                             })
                             .inner;
-                        let response = response.on_hover_text(&name);
                         if close_clicked {
                             super::stream_menu::topology_menu::request(
                                 ui.ctx(),
@@ -4513,7 +4522,20 @@ impl Player {
                 self.request_close(window);
             }
             ViewerShortcut::Performance => {
-                self.set_performance_mode(self.performance_mode.next());
+                let prefs = self.session.stream_control.device_preferences();
+                if !prefs.performance_always_visible {
+                    self.set_performance_mode(PerformancePanelMode::Compact);
+                    self.session
+                        .stream_control
+                        .set_performance_always_visible(true);
+                } else if self.performance_mode == PerformancePanelMode::Compact {
+                    self.set_performance_mode(PerformancePanelMode::Detailed);
+                } else {
+                    self.set_performance_mode(PerformancePanelMode::Compact);
+                    self.session
+                        .stream_control
+                        .set_performance_always_visible(false);
+                }
             }
             ViewerShortcut::PrevScreen | ViewerShortcut::NextScreen => {
                 if self.pending.is_none() && self.tabs.len() > 1 {

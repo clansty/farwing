@@ -402,7 +402,7 @@ impl DeviceCenterApp {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let response = ui.add_enabled(
                     !refresh_pending && !any_logout_pending,
-                    egui::Button::new(if refresh_pending {
+                    crate::ui::controls::secondary(if refresh_pending {
                         "刷新中…"
                     } else {
                         "刷新设备"
@@ -428,11 +428,15 @@ impl DeviceCenterApp {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 182.0).max(140.0);
             ui.add_sized(
-                [width, 36.0],
+                [width, theme::CONTROL_HEIGHT],
                 singleline_input(&mut state.search).hint_text("搜索设备名称、ID、系统或版本"),
             );
             if ui
-                .add_enabled(!state.search.is_empty(), egui::Button::new("清除"))
+                .add_enabled(
+                    !state.search.is_empty(),
+                    crate::ui::controls::quiet_button("清除")
+                        .min_size(vec2(56.0, theme::CONTROL_HEIGHT)),
+                )
                 .clicked()
             {
                 state.search.clear();
@@ -712,19 +716,27 @@ fn row(
     if !ui.is_rect_visible(rect) {
         return None;
     }
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("查看 {} 详情", display_alias(device)),
+        )
+    });
     let texture = wallpapers.texture(ui.ctx(), &entry.tag_key(), &device.wallpaper_url);
     let fill = if selected {
         crate::ui::theme::SELECTED
-    } else if response.hovered() {
+    } else if response.hovered() || response.contains_pointer() {
         crate::ui::theme::HOVER
     } else {
         SURFACE
     };
     let p = ui.painter();
-    p.rect_filled(rect, 8.0, fill);
+    p.rect_filled(rect, theme::PANEL_RADIUS, fill);
     p.rect_stroke(
         rect,
-        8.0,
+        theme::PANEL_RADIUS,
         Stroke::new(
             1.0,
             if selected {
@@ -739,7 +751,7 @@ fn row(
     device_visuals::wallpaper(ui, preview, texture.as_ref(), device.platform);
     let icon =
         egui::Rect::from_min_size(preview.right_bottom() - vec2(29.0, 29.0), vec2(26.0, 26.0));
-    ui.painter().rect_filled(icon, 5.0, BG);
+    ui.painter().rect_filled(icon, theme::CONTROL_RADIUS, BG);
     device_visuals::system_icon(ui.painter(), icon.shrink(3.0), device.platform);
     let actions_x = rect.right() - if entry.viewing { 168.0 } else { 92.0 };
     let status_x = if wide {
@@ -768,8 +780,7 @@ fn row(
                 .strong(),
         )
         .truncate(),
-    )
-    .on_hover_text(display_alias(device));
+    );
     // 标签跟着 ID 一行显示，不额外占高度；太长的部分由 truncate 截掉。
     let mut id_line = format!(
         "{}{}",
@@ -807,7 +818,8 @@ fn row(
                             .size(crate::ui::theme::TINY)
                             .color(MUTED),
                     )
-                    .truncate(),
+                    .truncate()
+                    .show_tooltip_when_elided(false),
                 )
                 .on_hover_text(id_line);
             });
@@ -819,7 +831,8 @@ fn row(
                     .size(crate::ui::theme::TINY)
                     .color(MUTED),
             )
-            .truncate(),
+            .truncate()
+            .show_tooltip_when_elided(false),
         )
         .on_hover_text(id_line);
     }
@@ -907,7 +920,7 @@ fn row(
         }
     }
     if entry.has_menu() {
-        let menu_button = buttons.button("操作");
+        let menu_button = buttons.add(crate::ui::controls::secondary("操作"));
         egui::Popup::from_toggle_button_response(&menu_button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {

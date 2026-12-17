@@ -96,7 +96,7 @@ pub(crate) fn confirmation(
 
             let (accept, cancel) = crate::ui::controls::dialog_actions(
                 ui,
-                Some(crate::ui::controls::DialogAction::new("强制接管")),
+                Some(crate::ui::controls::DialogAction::new("强制接管").danger(true)),
                 Some("取消"),
             );
             if accept {

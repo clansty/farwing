@@ -521,7 +521,7 @@ impl DeviceCenterApp {
         }
         if !enabled {
             self.viewers.stop_edition(edition);
-            self.clear_edition_catalog(edition);
+            self.clear_edition_catalog(edition, None, true);
             self.edition_mut(edition).reset_disabled();
             if self.login_modal_edition == Some(edition) {
                 self.login_modal_edition = None;
@@ -574,7 +574,7 @@ impl DeviceCenterApp {
                     for edition in Edition::ALL {
                         if !settings.is_enabled(edition) {
                             self.viewers.stop_edition(edition);
-                            self.clear_edition_catalog(edition);
+                            self.clear_edition_catalog(edition, Some(ctx), true);
                             self.edition_mut(edition).reset_disabled();
                             if self.login_modal_edition == Some(edition) {
                                 self.login_modal_edition = None;
@@ -844,7 +844,7 @@ impl DeviceCenterApp {
                     }
                 }
                 GuiEvent::SessionUnavailable(edition, message) => {
-                    self.clear_edition_catalog(edition);
+                    self.clear_edition_catalog(edition, Some(ctx), true);
                     self.status = StatusMessage::warning(message);
                     let status_text = self.status.text.clone();
                     let state = self.edition_mut(edition);
@@ -857,7 +857,7 @@ impl DeviceCenterApp {
                     self.normalize_selection();
                 }
                 GuiEvent::SignedOut(edition) => {
-                    self.clear_edition_catalog(edition);
+                    self.clear_edition_catalog(edition, Some(ctx), true);
                     let state = self.edition_mut(edition);
                     state.devices = None;
                     state.refresh_pending = false;
@@ -1066,7 +1066,7 @@ impl DeviceCenterApp {
                 }
                 GuiEvent::AccountEnded(edition, message) => {
                     self.cancel_login(edition);
-                    self.clear_edition_catalog(edition);
+                    self.clear_edition_catalog(edition, Some(ctx), true);
                     for session in &mut self.viewers.active {
                         if session.edition == edition {
                             session.closing = true;
@@ -1088,7 +1088,7 @@ impl DeviceCenterApp {
                     self.status = StatusMessage::warning(message);
                 }
                 GuiEvent::LoggedOut(edition, outcome) => {
-                    self.clear_edition_catalog(edition);
+                    self.clear_edition_catalog(edition, Some(ctx), true);
                     let status = match (outcome.remote_error, outcome.local_error) {
                         (_, Some(error)) => StatusMessage::error(format!(
                             "{}会话已停止，但本地凭据删除失败：{error}",
@@ -1328,7 +1328,7 @@ impl DeviceCenterApp {
         }
     }
 
-    fn begin_login(&mut self, edition: Edition) {
+    fn begin_login(&mut self, edition: Edition, ctx: &egui::Context) {
         if self.maintenance_busy()
             || self.edition_state(edition).logout_pending
             || self.has_viewers_for(edition)
@@ -1336,7 +1336,15 @@ impl DeviceCenterApp {
         {
             return;
         }
-        self.clear_edition_catalog(edition);
+        let preserved_assist = {
+            let state = self.edition_mut(edition);
+            (state.devices.is_none() && state.catalog.is_none())
+                .then(|| std::mem::take(&mut state.assist))
+        };
+        self.clear_edition_catalog(edition, Some(ctx), preserved_assist.is_none());
+        if let Some(assist) = preserved_assist {
+            self.edition_mut(edition).assist = assist;
+        }
         let (generation, attempt) = {
             let state = self.edition_mut(edition);
             state.devices = None;
@@ -1500,7 +1508,33 @@ impl DeviceCenterApp {
             .map(|device| (key.clone(), device))
     }
 
-    fn clear_edition_catalog(&mut self, edition: Edition) {
+    pub(super) fn clear_edition_catalog(
+        &mut self,
+        edition: Edition,
+        ctx: Option<&egui::Context>,
+        clear_assist: bool,
+    ) {
+        if let Some(ctx) = ctx {
+            for (key, progress) in &self.power_progress {
+                if key.edition != edition {
+                    continue;
+                }
+                crate::ui::controls::clear_notice(
+                    ctx,
+                    ("device-power-waiting", progress.generation, key.edition, key.id.as_str()),
+                );
+                crate::ui::controls::clear_notice(
+                    ctx,
+                    ("device-power-done", progress.generation, key.edition, key.id.as_str()),
+                );
+            }
+            if clear_assist {
+                crate::ui::controls::clear_notice(
+                    ctx,
+                    ("assist-query", edition, self.edition_state(edition).assist.query_generation),
+                );
+            }
+        }
         if self
             .takeover_confirmation
             .as_ref()

@@ -214,7 +214,7 @@ impl DeviceCenterApp {
                 return;
             }
         }
-        self.clear_edition_catalog(Edition::International);
+        self.clear_edition_catalog(Edition::International, None, true);
         let (generation, attempt) = {
             let state = self.edition_mut(Edition::International);
             state.devices = None;
