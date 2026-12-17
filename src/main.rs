@@ -129,6 +129,9 @@ enum Commands {
     GreeterGrant,
     #[command(hide = true)]
     DisplayRecovery { token: String },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    PrivacyRecovery,
     /// 对比直连与 SOCKS5 的上传速度（使用 --socks5 或 network.json 里的代理）
     NetTest {
         /// 接收 POST 的测速地址
@@ -340,6 +343,10 @@ fn main() -> Result<()> {
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
     }
+    #[cfg(target_os = "linux")]
+    if matches!(&command, Commands::PrivacyRecovery) {
+        return openuuyc::application::privacy_recovery();
+    }
     #[cfg(windows)]
     if let Commands::ProbeEncoders {
         adapter,
@@ -495,6 +502,10 @@ fn main() -> Result<()> {
             openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
         }
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
+        #[cfg(target_os = "linux")]
+        Commands::PrivacyRecovery => {
+            unreachable!("privacy recovery watchdog is handled before application startup")
+        }
         Commands::Terminal {
             edition,
             session,
@@ -692,7 +703,7 @@ fn internal_role(command: &Commands) -> bool {
         | Commands::PluginVideoHost
         | Commands::DisplayRecovery { .. } => true,
         #[cfg(target_os = "linux")]
-        Commands::Service { .. } | Commands::GreeterGrant => true,
+        Commands::Service { .. } | Commands::GreeterGrant | Commands::PrivacyRecovery => true,
         #[cfg(windows)]
         Commands::Notification { .. }
         | Commands::ProbeEncoders { .. }

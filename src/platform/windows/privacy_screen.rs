@@ -301,6 +301,10 @@ pub(crate) fn is_rdp_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
+pub(crate) fn advertised_level() -> i32 {
+    2
+}
+
 /// Generation-tagged registry of active privacy overlay HWNDs by monitor device name (`\\.\DISPLAY1`),
 /// used by `platform::windows::annotation` to keep annotation layers immediately below the overlay.
 struct OverlayRegistry {

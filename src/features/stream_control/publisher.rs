@@ -452,7 +452,7 @@ fn flags() -> PbFeatureFlag {
         capture_setting: capture_setting(),
         simple_action: 3,
         system_metrics: 3,
-        private_screen: 2,
+        private_screen: crate::platform::privacy_screen::advertised_level(),
         update_acquire: 1,
         clipboard: 3,
         file_transfer_ftp: 2,
