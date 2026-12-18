@@ -15,7 +15,25 @@
 # 能力名。上游 DoyoDia/openuuyc-linux 的 AUR 包（openuuyc-bin / openuuyc-git）装的
 # 是同一套文件，和本包不能共存，因此三者 provides 同一个名字、再互相 conflicts。
 _pkgname=openuuyc
-pkgname=$_pkgname-clansty
+_base_pkgname="${_pkgname}-clansty"
+# 非 tag 构建切换为 -git 包名；显式变量优先，其次依据本地工作树是否处于精确 tag 判断
+if [[ -n ${OPENUUYC_GIT_PKG:-} ]]; then
+  _is_git=$OPENUUYC_GIT_PKG
+elif [[ -n ${OPENUUYC_LOCAL_SRC:-} ]] && command -v git >/dev/null 2>&1; then
+  if git -C "${OPENUUYC_LOCAL_SRC%/}" describe --exact-match --tags HEAD >/dev/null 2>&1; then
+    _is_git=0
+  else
+    _is_git=1
+  fi
+else
+  _is_git=0
+fi
+
+if [[ $_is_git == 1 ]]; then
+  pkgname="${_base_pkgname}-git"
+else
+  pkgname="${_base_pkgname}"
+fi
 # 基准版本来自 Cargo.toml 的 [package].version，pkgver() 会再读一次：正好在 tag 上就是
 # 这个版本号，tag 之后再提交才追加 .r<提交数>.g<hash>（数的是离最近那个 tag 的提交数）。
 # 版本号里的 `-`（-clansty 这种预发布后缀）要换成 `.`：pacman 的 pkgver 里不能有连字符。
@@ -75,13 +93,15 @@ optdepends=(
   'librsvg: 拼接拖放预览图'
 )
 
-# 带上版本是为了让「依赖 openuuyc>=x」的包能对上；不带也不影响互斥。
-provides=("$_pkgname=$pkgver")
-# 自己的 provides 名也列进 conflicts：pacman 只拿 conflicts 去比对「别的」包，
-# 所以这不会自冲突，却正好把上游那两个 provides openuuyc 的包一并挡掉。
-# 显式点名是因为它们有可能被改得不 provides 这个名字（pacman -Si 也看得更明白）。
-conflicts=("$_pkgname" "${_pkgname}-bin" "${_pkgname}-git")
-install="$pkgname.install"
+# 带上版本是为了让「依赖 openuuyc>=x」的包能对上；正式版与 -git 版互斥并提供共同能力名。
+if [[ $_is_git == 1 ]]; then
+  provides=("$_pkgname" "$_base_pkgname")
+  conflicts=("$_pkgname" "${_pkgname}-bin" "${_pkgname}-git" "$_base_pkgname")
+else
+  provides=("$_pkgname=$pkgver")
+  conflicts=("$_pkgname" "${_pkgname}-bin" "${_pkgname}-git" "${_base_pkgname}-git")
+fi
+install="${_base_pkgname}.install"
 # 关闭 makepkg 的 LTO：Cargo.toml 的 release profile 已经调好 lto/codegen-units，
 # 混入 makepkg 的 -flto 只会让 NetEq 的 C++ 对象与 rustc 链接参数打起来。
 # 同时跳过 debug 分包：release profile 的 strip="debuginfo" 之后二进制里已无 .debug_* 段，
@@ -147,6 +167,12 @@ build() {
 
 package() {
   cd "$(_src_dir)"
+  # 在 pkgver() 算出实际版本后再覆写 provides，确保携带最终版本号
+  if [[ $_is_git == 1 ]]; then
+    provides=("$_pkgname=$pkgver" "$_base_pkgname=$pkgver")
+  else
+    provides=("$_pkgname=$pkgver")
+  fi
   local target_dir=${CARGO_TARGET_DIR:-target}
 
   install -Dm755 "$target_dir/release/OpenUUYC" "$pkgdir/usr/bin/OpenUUYC"

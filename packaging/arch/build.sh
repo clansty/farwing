@@ -112,8 +112,21 @@ $isolated && info "isolated：全量编译到 ${CARGO_TARGET_DIR}，第一次会
 makepkg --force "${makepkg_flags[@]}"
 
 # 产物名里的 .r<提交数>.g<hash> 要等 makepkg 建好 $srcdir 才对得出 pkgver()，
-# 所以事前算不准，直接取刚写进去的那个（mtime 最新）。
-pkg="$(ls -t "$PKGDEST"/openuuyc-clansty-*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
+# 所以事前算不准，按是否为 -git 变体精确匹配刚写进去的那个（mtime 最新）。
+is_git=0
+if [[ -n ${OPENUUYC_GIT_PKG:-} ]]; then
+  is_git=$OPENUUYC_GIT_PKG
+elif command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+  if ! git -C "$ROOT" describe --exact-match --tags HEAD >/dev/null 2>&1; then
+    is_git=1
+  fi
+fi
+
+if [[ $is_git == 1 ]]; then
+  pkg="$(ls -t "$PKGDEST"/openuuyc-clansty-git-*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
+else
+  pkg="$(ls -t "$PKGDEST"/openuuyc-clansty-[0-9]*.pkg.tar.zst 2>/dev/null | head -n1 || true)"
+fi
 [[ -n $pkg && -f $pkg ]] || die "makepkg 跑完了，却没在 ${PKGDEST} 里找到包"
 # .gnogit 说明工作树不是 git 仓库（CI 里 checkout 退化成源码压缩包就是这样），
 # 这种包名跟 PKGBUILD 的版本对不上，装完 pacman 查到的版本也是错的。
