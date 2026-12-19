@@ -1337,6 +1337,14 @@ fn poll_local(state: &mut State) -> Result<()> {
     }
     let ids = state.local.format_ids();
     for session in sessions(state) {
+        if session.outbound_blocked() {
+            state.published.remove(&session.id);
+            tracing::debug!(
+                session = session.id,
+                "skipping outbound clipboard publish from protected process"
+            );
+            continue;
+        }
         let links = formats::outgoing(
             &ids,
             session.platform.load(Ordering::Acquire),
@@ -1475,6 +1483,7 @@ fn serve(
     match kind {
         ClipboardRequestKind::FormatDataAsk(ask) => {
             let result = (|| -> Result<Vec<u8>> {
+                ensure!(!session.outbound_blocked(), "受保护窗口剪贴板已拦截");
                 let formats = state.published.get(&session.id).context("原剪贴板已失效")?;
                 let format = formats
                     .iter()
@@ -1540,6 +1549,7 @@ fn serve(
                     return Ok(files);
                 }
                 ensure!(session.file_offers.is_none(), "拖放文件提议已失效");
+                ensure!(!session.outbound_blocked(), "受保护窗口文件剪贴板已拦截");
                 ensure!(
                     state.published.contains_key(&session.id),
                     "原文件剪贴板已失效"
@@ -1615,15 +1625,20 @@ fn serve(
             session.enqueue(Outbound::Packets(epoch, messages))
         }
         ClipboardRequestKind::FileContentsRequest(ask) => {
-            let result = if session.file_allowed() {
+            let result = if !session.file_allowed() {
+                Err(anyhow!("文件剪贴板已关闭"))
+            } else if let Some(files) = state.tasks.get(&(session.id, ask.task_id)) {
+                if session.outbound_blocked() {
+                    Err(anyhow!("受保护窗口文件剪贴板已拦截"))
+                } else {
+                    files.read(&ask)
+                }
+            } else {
                 state
-                    .tasks
+                    .drag_tasks
                     .get(&(session.id, ask.task_id))
-                    .or_else(|| state.drag_tasks.get(&(session.id, ask.task_id)))
                     .context("文件任务已失效")
                     .and_then(|files| files.read(&ask))
-            } else {
-                Err(anyhow!("文件剪贴板已关闭"))
             };
             let (err, data) = match result {
                 Ok(data) => (1, data),
