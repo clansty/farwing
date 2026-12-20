@@ -41,8 +41,7 @@
 
 use crate::features::terminal::protocol::{
     ExitPayload, Frame, FrameType, KillSessionPayload, NativeMessage, NativeSessionMeta,
-    OPTION_CLI_MUX, OpenPayload, Packet, SCTP_CHUNK_MAX, TerminalPb, extract_latest_osc_title,
-    zeroize_bytes,
+    OpenPayload, Packet, SCTP_CHUNK_MAX, TerminalPb, extract_latest_osc_title, zeroize_bytes,
 };
 #[cfg(not(windows))]
 use crate::features::terminal::protocol::{is_native_frame, is_terminal_frame};
@@ -2299,14 +2298,13 @@ async fn handle_windows_packet(
                         }
                     }
                 };
-                if !payload.option.trim().is_empty() && payload.option.trim() != OPTION_CLI_MUX {
-                    let err = Frame::json(
-                        FrameType::Error,
-                        frame.session,
-                        &CodeMessagePayload::new(1004, "client_version_too_low"),
-                    )?;
-                    return send_packet_channel(channel, &Packet::Frame(err)).await;
-                }
+                // 不按 option 白名单拒绝主控端，兼容不同版本官方客户端。
+                tracing::debug!(
+                    session = frame.session,
+                    option = payload.option.as_str(),
+                    shell = payload.shell.as_deref().unwrap_or(""),
+                    "windows host terminal open"
+                );
                 let b = match ensure_win_backend(backend, events_rx) {
                     Ok(b) => b,
                     Err(error) => {
@@ -2650,27 +2648,7 @@ async fn handle_frame(
             }
             FrameType::Open => {
                 let parsed = serde_json::from_slice::<OpenPayload>(&frame.payload).ok();
-                if let Some(ref open_payload) = parsed {
-                    let opt = open_payload.option.trim();
-                    if !opt.is_empty() && opt != OPTION_CLI_MUX {
-                        outgoing.push((
-                            FrameType::Error,
-                            frame.session,
-                            reply(1004, "client_version_too_low", frame.session),
-                        ));
-                        for (kind, handle, payload) in outgoing {
-                            if stop.is_cancelled() {
-                                return;
-                            }
-                            let _ = send_packet_channel(
-                                channel,
-                                &Packet::Frame(Frame::new(kind, handle, payload)),
-                            )
-                            .await;
-                        }
-                        return;
-                    }
-                }
+                // 不按 option 白名单拒绝主控端，兼容不同版本官方客户端。
                 let (cols, rows) = geometry(&frame.payload);
                 let shell = match parsed
                     .as_ref()
@@ -2680,7 +2658,12 @@ async fn handle_frame(
                     Some(requested) => resolve_shell(requested),
                     None => Sessions::default_shell(),
                 };
-                tracing::info!(requested = shell, "host terminal shell selected");
+                tracing::info!(
+                    session = frame.session,
+                    option = parsed.as_ref().map(|p| p.option.as_str()).unwrap_or(""),
+                    requested = shell,
+                    "host terminal shell selected"
+                );
                 let name = parsed.as_ref().and_then(|p| p.name.clone());
                 let result = lock_table(&table).open_with_replay(
                     owner,

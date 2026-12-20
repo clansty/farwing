@@ -229,13 +229,26 @@ impl NativeMessage {
 
 // --- `TERM` 帧 JSON 载荷 ---
 
+/// 兼容不同版本官方客户端在 `option` 字段上的格式变化，避免解析失败导致丢参数或误拒绝。
+fn deserialize_lossy_option<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(other) => other.to_string(),
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct OpenPayload {
     #[serde(default)]
     pub(crate) cols: u32,
     #[serde(default)]
     pub(crate) rows: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_option")]
     pub(crate) option: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shell: Option<String>,
@@ -810,5 +823,58 @@ mod tests {
             extract_latest_osc_title(data).as_deref(),
             Some("second title")
         );
+    }
+
+    #[test]
+    fn open_payload_deserializes_lossy_option() {
+        let cases = [
+            (
+                r#"{"cols":80,"rows":24,"shell":"zsh","name":"s1"}"#,
+                "",
+            ),
+            (
+                r#"{"cols":80,"rows":24,"option":null,"shell":"zsh","name":"s1"}"#,
+                "",
+            ),
+            (
+                r#"{"cols":80,"rows":24,"option":"cli_mux","shell":"zsh","name":"s1"}"#,
+                "cli_mux",
+            ),
+            (
+                r#"{"cols":80,"rows":24,"option":"mobile_v2","shell":"zsh","name":"s1"}"#,
+                "mobile_v2",
+            ),
+            (
+                r#"{"cols":80,"rows":24,"option":123,"shell":"zsh","name":"s1"}"#,
+                "123",
+            ),
+            (
+                r#"{"cols":80,"rows":24,"option":{"mux":true},"shell":"zsh","name":"s1"}"#,
+                r#"{"mux":true}"#,
+            ),
+        ];
+        for (raw, expected_option) in cases {
+            let parsed: OpenPayload = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed.cols, 80, "{raw}");
+            assert_eq!(parsed.rows, 24, "{raw}");
+            assert_eq!(parsed.option, expected_option, "{raw}");
+            assert_eq!(parsed.shell.as_deref(), Some("zsh"), "{raw}");
+            assert_eq!(parsed.name.as_deref(), Some("s1"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn open_payload_serializes_cli_mux_and_omits_none_fields() {
+        let payload = OpenPayload {
+            cols: 120,
+            rows: 40,
+            option: OPTION_CLI_MUX.to_owned(),
+            shell: None,
+            name: None,
+        };
+        let encoded = serde_json::to_string(&payload).unwrap();
+        assert!(encoded.contains(r#""option":"cli_mux""#), "{encoded}");
+        assert!(!encoded.contains("shell"), "{encoded}");
+        assert!(!encoded.contains("name"), "{encoded}");
     }
 }
