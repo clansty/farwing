@@ -819,7 +819,7 @@ impl EditionWorker {
                 }
             }
             GuiCommand::Refresh(_) => {
-                self.device_sync.refresh(false);
+                self.device_sync.manual_refresh();
                 self.allow_load = true;
             }
             GuiCommand::Login {
@@ -1346,7 +1346,7 @@ impl EditionWorker {
                 }));
                 self.next_assist_refresh = None;
             }
-            if let Some(error) = self
+            if let Some((error, user_visible)) = self
                 .device_sync
                 .poll(active_client, &self.events, self.catalog_generation)
                 .await
@@ -1366,10 +1366,18 @@ impl EditionWorker {
                     stop_active_signal(&mut self.host_signal).await;
                     return;
                 }
-                let _ = self.events.send(GuiEvent::Warning(format!(
-                    "{}设备同步失败：{error:#}；可手动刷新重试",
-                    edition.label()
-                )));
+                if user_visible {
+                    let _ = self.events.send(GuiEvent::Warning(format!(
+                        "{}设备同步失败：{error:#}；可手动刷新重试",
+                        edition.label()
+                    )));
+                } else {
+                    tracing::warn!(
+                        ?edition,
+                        error = %format!("{error:#}"),
+                        "后台设备同步失败"
+                    );
+                }
             }
             if self.host_signal.is_none() && !self.presence_stopped {
                 let _ = self.events.send(GuiEvent::Host(
@@ -1590,7 +1598,7 @@ pub(super) async fn gui_worker_loop(
                 }
                 GuiCommand::Refresh(None) => {
                     for worker in workers.iter_mut().flatten() {
-                        worker.device_sync.refresh(false);
+                        worker.device_sync.manual_refresh();
                         worker.allow_load = true;
                     }
                 }

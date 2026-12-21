@@ -8,12 +8,20 @@ use std::sync::Arc;
 pub(crate) enum Event {
     SystemPower,
     Change,
+    RetryEnable,
     Candidate(RTCIceCandidateInit),
     TerminalCandidate(RTCIceCandidateInit),
     Poll,
     Prepared(Result<PreparedPeer>),
     TerminalPrepared(Result<PreparedPeer>),
     Power(crate::features::host::power::Event),
+}
+
+const ENABLE_RETRY_DELAYS_SECS: [u64; 6] = [1, 2, 4, 8, 15, 30];
+
+fn enable_retry_delay(attempt: u32) -> Duration {
+    let idx = (attempt as usize).min(ENABLE_RETRY_DELAYS_SECS.len() - 1);
+    Duration::from_secs(ENABLE_RETRY_DELAYS_SECS[idx])
 }
 pub(crate) struct PreparedPeer {
     preferred_codec: Option<i32>,
@@ -99,6 +107,8 @@ pub(crate) struct Session {
     capabilities: Vec<crate::features::host::format::Capability>,
     active_encoder: Option<Vec<(usize, i32, (u32, u32), String)>>,
     terminal: TerminalSlot,
+    enable_retry_at: Option<tokio::time::Instant>,
+    enable_retry_attempt: u32,
 }
 impl Session {
     pub(crate) fn new(client: crate::session::host_client::HostClient) -> Result<Self> {
@@ -122,6 +132,8 @@ impl Session {
             capabilities: Vec::new(),
             active_encoder: None,
             terminal: TerminalSlot::default(),
+            enable_retry_at: None,
+            enable_retry_attempt: 0,
         })
     }
     pub(crate) async fn next(&mut self) -> Event {
@@ -134,6 +146,12 @@ impl Session {
             _=self.system_power.changed()=>Event::SystemPower,
             event=self.power.next()=>Event::Power(event),
             _=self.desired.changed()=>Event::Change,
+            _=async {
+                match self.enable_retry_at {
+                    Some(deadline)=>tokio::time::sleep_until(deadline).await,
+                    None=>pending().await,
+                }
+            }=>Event::RetryEnable,
             result=async { match &mut self.preparing { Some(p)=>(&mut p.task).await, None=>pending().await } }=>Event::Prepared(result.context("被控准备任务中断").and_then(|r|r)),
             result=async { match &mut self.terminal.preparing { Some(p)=>(&mut p.task).await, None=>pending().await } }=>Event::TerminalPrepared(result.context("被控终端准备任务中断").and_then(|r|r)),
             candidate=async {match &mut self.peer {Some(peer)=>peer.candidates.recv().await,None=>pending().await}}=>{
@@ -270,38 +288,18 @@ impl Session {
             Event::Change => {
                 let started = std::time::Instant::now();
                 let request = self.desired.borrow_and_update().clone();
+                self.enable_retry_at = None;
+                self.enable_retry_attempt = 0;
                 self.active_displays = None;
                 self.authorization = None;
                 self.end_control(signal).await;
                 if crate::platform::suspend::state().suspended {
+                    // 休眠冻结前不再发送网络请求，避免唤醒后超时污染路由。
                     self.client.host.update(false, false, "系统休眠，暂停接入");
-                    let _ = self.client.set_controllable(false).await;
                     return Ok(());
                 }
                 if let Some(request) = request {
-                    let lease = self.client.host.lease(&request);
-                    if !lease.permitted() {
-                        return Ok(());
-                    }
-                    lease.update(false, false, "正在启用被控…");
-                    match self.client.set_controllable(true).await {
-                        Ok(()) if lease.permitted() && self.client.is_active() => {
-                            lease.update(true, false, "等待连接");
-                            self.authorization = Some(lease);
-                            tracing::info!(
-                                elapsed_ms = started.elapsed().as_millis(),
-                                "host access enabled"
-                            );
-                        }
-                        Ok(()) => {
-                            let _ = self.client.set_controllable(false).await;
-                        }
-                        Err(error) => {
-                            let _ = self.client.set_controllable(false).await;
-                            lease.update(false, false, "被控服务暂不可用");
-                            lease.fail(format!("无法启用被控：{error:#}"));
-                        }
-                    }
+                    self.enable_host(request, started).await;
                 } else {
                     self.client.host.update(false, false, "已禁止被控");
                     if let Err(error) = self.client.set_controllable(false).await {
@@ -317,6 +315,16 @@ impl Session {
                         elapsed_ms = started.elapsed().as_millis(),
                         "host access disabled"
                     );
+                }
+            }
+            Event::RetryEnable => {
+                self.enable_retry_at = None;
+                if self.authorization.is_some() || crate::platform::suspend::state().suspended {
+                    return Ok(());
+                }
+                let request = self.desired.borrow_and_update().clone();
+                if let Some(request) = request {
+                    self.enable_host(request, std::time::Instant::now()).await;
                 }
             }
             Event::Candidate(candidate) => {
@@ -1033,6 +1041,61 @@ impl Session {
             .await?;
         Ok(())
     }
+    async fn enable_host(
+        &mut self,
+        request: crate::features::host::AccessRequest,
+        started: std::time::Instant,
+    ) {
+        let lease = self.client.host.lease(&request);
+        if !lease.permitted() {
+            return;
+        }
+        lease.update(false, false, "正在启用被控…");
+        match self.client.set_controllable(true).await {
+            Ok(()) if lease.permitted() && self.client.is_active() => {
+                self.enable_retry_at = None;
+                self.enable_retry_attempt = 0;
+                lease.update(true, false, "等待连接");
+                self.authorization = Some(lease);
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "host access enabled"
+                );
+            }
+            Ok(()) => {
+                if !crate::platform::suspend::state().suspended && !self.client.host.requested() {
+                    let _ = self.client.set_controllable(false).await;
+                }
+            }
+            Err(error) => {
+                if crate::platform::suspend::state().suspended
+                    || !lease.permitted()
+                    || !self.client.is_active()
+                {
+                    return;
+                }
+                let terminal = error
+                    .downcast_ref::<crate::account::api::ApiFailure>()
+                    .is_some_and(|failure| failure.code == 1120 || failure.invalid_saved_credentials());
+                if terminal {
+                    self.enable_retry_at = None;
+                    lease.update(false, false, "被控服务暂不可用");
+                    lease.fail(format!("无法启用被控：{error:#}"));
+                } else {
+                    let delay = enable_retry_delay(self.enable_retry_attempt);
+                    self.enable_retry_attempt = self.enable_retry_attempt.saturating_add(1);
+                    self.enable_retry_at = Some(tokio::time::Instant::now() + delay);
+                    tracing::warn!(
+                        attempt = self.enable_retry_attempt,
+                        delay_s = delay.as_secs(),
+                        error = %format!("{error:#}"),
+                        "启用被控失败，将在退避后自动重试"
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) async fn close(mut self) {
         self.terminal.close_peer().await;
         self.cancel_preparation().await;
@@ -1041,5 +1104,21 @@ impl Session {
             peer.close().await;
         }
         self.client.host.room_closed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enable_retry_delay_follows_bounded_backoff() {
+        assert_eq!(enable_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(enable_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(enable_retry_delay(2), Duration::from_secs(4));
+        assert_eq!(enable_retry_delay(3), Duration::from_secs(8));
+        assert_eq!(enable_retry_delay(4), Duration::from_secs(15));
+        assert_eq!(enable_retry_delay(5), Duration::from_secs(30));
+        assert_eq!(enable_retry_delay(99), Duration::from_secs(30));
     }
 }

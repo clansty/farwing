@@ -204,7 +204,8 @@ pub const DEVICE_CONTROLLABLE: Contract = Contract {
     method: Method::Post,
     path: "/api/v1/device/controllable",
     identity: IdentityScope::AccountDevice,
-    timeout: Duration::from_secs(2),
+    // 避免多路由预算折半和跨国 RTT 导致唤醒或网络抖动时误超时。
+    timeout: Duration::from_secs(10),
     json_content_type: true,
 };
 

@@ -7,7 +7,7 @@ use super::host_client::HostClient;
 use crate::account::api::ApiFailure;
 use crate::account::device_change::{ChangeKind, DeviceChange};
 use crate::transport::signal::{
-    SignalFailure, SignalPushHandler, SignalRole, SignalSession, SocketState,
+    HostShutdown, SignalFailure, SignalPushHandler, SignalRole, SignalSession, SocketState,
 };
 use anyhow::Result;
 use std::{
@@ -92,11 +92,52 @@ impl ActivePresence {
     }
 }
 
+async fn wait_power_interrupted(
+    power: &mut tokio::sync::watch::Receiver<crate::platform::suspend::State>,
+    active_epoch: u64,
+) {
+    loop {
+        let now = crate::platform::suspend::state();
+        if now.suspended || now.epoch != active_epoch {
+            return;
+        }
+        if power.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn wait_until_awake(
+    client: &HostClient,
+    events: &Sender<PresenceEvent>,
+    power: &mut tokio::sync::watch::Receiver<crate::platform::suspend::State>,
+    task_cancel: &CancellationToken,
+) -> bool {
+    if !crate::platform::suspend::state().suspended {
+        return true;
+    }
+    client.host.update(false, false, "系统休眠，暂停接入");
+    let _ = events.send(PresenceEvent::State(PresenceState::Offline));
+    while crate::platform::suspend::state().suspended {
+        tokio::select! {
+            biased;
+            _ = task_cancel.cancelled() => return false,
+            changed = power.changed() => {
+                if changed.is_err() {
+                    return !crate::platform::suspend::state().suspended;
+                }
+            }
+        }
+    }
+    true
+}
+
 async fn run_presence(
     client: HostClient,
     events: Sender<PresenceEvent>,
     task_cancel: CancellationToken,
 ) -> Result<()> {
+    let mut power = crate::platform::suspend::subscribe()?;
     // Reservation lifetime (not mutex thread ownership) spans the whole room.
     // During installation the new background waits for the portable room's
     // normal close; two account owners must never kick each other off the server.
@@ -118,12 +159,23 @@ async fn run_presence(
         if task_cancel.is_cancelled() {
             return Ok(());
         }
+        if crate::platform::suspend::state().suspended {
+            if !wait_until_awake(&client, &events, &mut power, &task_cancel).await {
+                return Ok(());
+            }
+            policy = HostRoomRetry::default();
+            initial_requests = 0;
+            backoff = false;
+            continue;
+        }
         if client.is_guest() {
             let mut desired = client.host.subscribe();
             while !client.host.requested() {
                 tokio::select! { _ = task_cancel.cancelled() => return Ok(()), result = desired.changed() => { result?; } }
             }
         }
+        let active_epoch = crate::platform::suspend::state().epoch;
+        let _ = power.borrow_and_update();
         let _ = events.send(PresenceEvent::State(if backoff {
             PresenceState::Reconnecting
         } else {
@@ -131,7 +183,14 @@ async fn run_presence(
         }));
         // 39C5B0: a device that has never been controlled sends -1.
         let request = tokio::select! {
+            biased;
             _ = task_cancel.cancelled() => return Ok(()),
+            _ = wait_power_interrupted(&mut power, active_epoch) => {
+                policy = HostRoomRetry::default();
+                initial_requests = 0;
+                backoff = false;
+                continue;
+            }
             result = client.create_host_room(client.host.last_controlled_interval()) => result,
         };
         let room = match request {
@@ -146,6 +205,13 @@ async fn run_presence(
                 {
                     return Err(error);
                 }
+                let now_power = crate::platform::suspend::state();
+                if now_power.suspended || now_power.epoch != active_epoch {
+                    policy = HostRoomRetry::default();
+                    initial_requests = 0;
+                    backoff = false;
+                    continue;
+                }
                 let delay = if backoff {
                     policy.failed_backoff_request()
                 } else {
@@ -157,11 +223,22 @@ async fn run_presence(
                         Duration::from_millis(500)
                     }
                 };
-                let _ = events.send(PresenceEvent::Warning(format!(
-                    "在线房间请求失败：{error:#}；{} ms 后重试",
-                    delay.as_millis()
-                )));
-                tokio::select! { _ = task_cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(delay) => {} }
+                tracing::warn!(
+                    edition = ?client.edition(),
+                    delay_ms = delay.as_millis(),
+                    error = %format!("{error:#}"),
+                    "在线房间请求失败，将在退避后重试"
+                );
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => return Ok(()),
+                    _ = wait_power_interrupted(&mut power, active_epoch) => {
+                        policy = HostRoomRetry::default();
+                        initial_requests = 0;
+                        backoff = false;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
                 continue;
             }
         };
@@ -208,9 +285,19 @@ async fn run_presence(
                 let _ = push_events.send(PresenceEvent::DeviceChanged(change));
             }
         });
+        let power_cancel = match crate::platform::suspend::Cancellation::new(&room_cancel) {
+            Ok(guard) => guard,
+            Err(_) => {
+                policy = HostRoomRetry::default();
+                initial_requests = 0;
+                backoff = false;
+                continue;
+            }
+        };
         let session =
             SignalSession::connect_observed(room, SignalRole::Host, &room_cancel, Some(observer))
                 .await;
+        drop(power_cancel);
         let result = match session {
             Ok(session) => {
                 client.host.wol.online(true);
@@ -222,8 +309,21 @@ async fn run_presence(
                 tokio::pin!(alive);
                 loop {
                     tokio::select! {
+                        biased;
                         result = &mut alive => break result,
-                        _ = task_cancel.cancelled() => { let _ = shutdown.send(()); break alive.await; }
+                        _ = task_cancel.cancelled() => {
+                            let _ = shutdown.send(HostShutdown::Graceful);
+                            break alive.await;
+                        }
+                        _ = wait_power_interrupted(&mut power, active_epoch) => {
+                            tracing::info!(
+                                edition = ?client.edition(),
+                                active_epoch,
+                                "系统电源期次变化，中止旧信令房间以便唤醒后立即重连"
+                            );
+                            let _ = shutdown.send(HostShutdown::Suspend);
+                            break alive.await;
+                        }
                         state = socket_state.changed(), if state_open => {
                             if state.is_err() { state_open = false; continue; }
                             let socket=*socket_state.borrow_and_update();
@@ -254,16 +354,34 @@ async fn run_presence(
         ) {
             return result;
         }
+        let now_power = crate::platform::suspend::state();
+        if now_power.suspended || now_power.epoch != active_epoch {
+            policy = HostRoomRetry::default();
+            initial_requests = 0;
+            backoff = false;
+            continue;
+        }
         let delay = policy.lost_room();
         backoff = true;
         initial_requests = 0;
         if let Err(error) = result {
-            let _ = events.send(PresenceEvent::Warning(format!(
-                "在线房间失联：{error:#}；{} 秒后重建",
-                delay.as_secs()
-            )));
+            tracing::warn!(
+                edition = ?client.edition(),
+                delay_s = delay.as_secs(),
+                error = %format!("{error:#}"),
+                "在线房间失联，将自动重建"
+            );
         }
-        tokio::select! { _ = task_cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(delay) => {} }
+        tokio::select! {
+            biased;
+            _ = task_cancel.cancelled() => return Ok(()),
+            _ = wait_power_interrupted(&mut power, active_epoch) => {
+                policy = HostRoomRetry::default();
+                initial_requests = 0;
+                backoff = false;
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
 }
 

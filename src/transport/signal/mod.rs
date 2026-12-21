@@ -211,6 +211,12 @@ fn handle_device_capability(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostShutdown {
+    Graceful,
+    Suspend,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignalRole {
     Host,
     Controller,
@@ -259,7 +265,11 @@ impl SignalSession {
             } => result,
         };
         if let Err(error) = result {
-            let _ = session.graceful_close().await;
+            if crate::platform::suspend::state().suspended {
+                let _ = session.transport.abort().await;
+            } else {
+                let _ = session.graceful_close().await;
+            }
             return Err(error);
         }
         tracing::debug!(?role, "signaling room login complete");
@@ -1359,19 +1369,22 @@ impl SignalSession {
         peer: Option<std::sync::Arc<NativePeer>>,
         control: Option<ControlSessionInfo>,
     ) -> Result<()> {
-        self.keep_alive_inner(shutdown, peer, control, None).await
+        self.keep_alive_inner(
+            async move { shutdown.await.map(|()| HostShutdown::Graceful) },
+            peer,
+            control,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn keep_alive_host(
         self,
-        shutdown: oneshot::Receiver<()>,
+        shutdown: oneshot::Receiver<HostShutdown>,
         client: crate::session::host_client::HostClient,
     ) -> Result<()> {
         self.keep_alive_inner(
-            async {
-                let _ = shutdown.await;
-                Ok(())
-            },
+            async { Ok(shutdown.await.unwrap_or(HostShutdown::Graceful)) },
             None,
             None,
             Some(host::Session::new(client)?),
@@ -1381,7 +1394,7 @@ impl SignalSession {
 
     async fn keep_alive_inner(
         mut self,
-        shutdown: impl Future<Output = Result<()>>,
+        shutdown: impl Future<Output = Result<HostShutdown>>,
         peer: Option<std::sync::Arc<NativePeer>>,
         control: Option<ControlSessionInfo>,
         mut host: Option<host::Session>,
@@ -1402,9 +1415,16 @@ impl SignalSession {
             Duration::from_secs(1),
         );
         network_switch_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut suspend_shutdown = false;
         let signal_result = tokio::select! {
             biased;
-            result = shutdown => result,
+            result = shutdown => match result {
+                Ok(mode) => {
+                    suspend_shutdown = matches!(mode, HostShutdown::Suspend);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
             result = async {
             if peer.is_some() != control.is_some() { bail!("controller signaling lifecycle is incomplete"); }
             loop {
@@ -1731,7 +1751,11 @@ impl SignalSession {
             peer.stream_control_handle().mouse().close().await;
         }
         self.transport.set_controlling(false);
-        let socket_result = self.graceful_close().await;
+        let socket_result = if suspend_shutdown || crate::platform::suspend::state().suspended {
+            self.transport.abort().await
+        } else {
+            self.graceful_close().await
+        };
         let peer_result = match peer {
             Some(peer) => peer.close().await,
             None => Ok(()),

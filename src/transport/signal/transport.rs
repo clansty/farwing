@@ -68,6 +68,7 @@ enum Command {
     Controlling(bool),
     ReconnectKey(Option<String>),
     Close,
+    Abort,
 }
 
 pub(super) struct SignalTransport {
@@ -149,6 +150,14 @@ impl SignalTransport {
         }
         Ok(())
     }
+
+    pub(super) async fn abort(&mut self) -> Result<()> {
+        let _ = self.commands.send(Command::Abort);
+        if let Some(task) = self.task.take() {
+            task.await.context("join aborted signaling transport")?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for SignalTransport {
@@ -177,6 +186,7 @@ struct Worker {
     queued: VecDeque<Vec<Message>>,
     pending_acks: BTreeSet<u64>,
     stop: bool,
+    abort: bool,
 }
 
 enum SocketEnd {
@@ -214,6 +224,7 @@ impl Worker {
             queued: VecDeque::new(),
             pending_acks: BTreeSet::new(),
             stop: false,
+            abort: false,
         }
     }
 
@@ -252,6 +263,10 @@ impl Worker {
             Some(Command::Controlling(_) | Command::ReconnectKey(_)) => {
                 // BC3F40 rejects header updates while the socket is closed.
                 tracing::debug!("ignored signaling header update while socket is closed");
+            }
+            Some(Command::Abort) => {
+                self.stop = true;
+                self.abort = true;
             }
             Some(Command::Close) | None => self.stop = true,
         }
@@ -374,7 +389,10 @@ impl Worker {
         let result = self
             .read_connected(&mut reader, &writer_tx, &mut writer_result)
             .await;
-        if matches!(result, Ok(SocketEnd::Terminal(_) | SocketEnd::Stopped)) {
+        if matches!(result, Ok(SocketEnd::Terminal(_) | SocketEnd::Stopped))
+            && !self.abort
+            && !crate::platform::suspend::state().suspended
+        {
             // A leave event can itself request an ACK. Do not discard that
             // queued response by aborting the writer in the same poll.
             drop(writer_tx);
@@ -404,7 +422,9 @@ impl Worker {
         let mut binary = None::<PendingBinaryEvent>;
         loop {
             if self.stop {
-                self.close_socket(reader, writer, namespace_connected).await;
+                if !self.abort && !crate::platform::suspend::state().suspended {
+                    self.close_socket(reader, writer, namespace_connected).await;
+                }
                 return Ok(SocketEnd::Stopped);
             }
             if namespace_connected {

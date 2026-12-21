@@ -58,6 +58,7 @@ pub(super) fn transition(suspended: bool) {
             Err(current) => old = current,
         }
     }
+    tracing::info!(suspended, epoch = state().epoch, "系统电源状态已切换");
     if let Some(changes) = CHANGES.get() {
         // 消费方同时比对 epoch 与当前状态：极快的休眠/唤醒不能因 watch 合并而丢失。
         changes.send_if_modified(|published| {

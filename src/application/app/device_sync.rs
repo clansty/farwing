@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 struct Read<T> {
     task: JoinHandle<Result<T>>,
     changes: HashMap<String, DeviceChange>,
+    manual: bool,
 }
 
 impl<T> Read<T> {
@@ -43,6 +44,7 @@ pub(super) struct DeviceSync {
     group_read: Option<Read<DeviceGroups>>,
     detail_read: Option<DetailRead>,
     list_requested: bool,
+    manual_refresh: bool,
     groups_requested: bool,
     details: VecDeque<String>,
     unresolved: HashSet<String>,
@@ -57,6 +59,7 @@ impl DeviceSync {
             group_read: None,
             detail_read: None,
             list_requested: true,
+            manual_refresh: false,
             groups_requested: true,
             details: VecDeque::new(),
             unresolved: HashSet::new(),
@@ -80,6 +83,10 @@ impl DeviceSync {
     pub fn refresh(&mut self, reconnect: bool) {
         self.list_requested |= reconnect || self.list_read.is_none();
         self.groups_requested |= reconnect || self.group_read.is_none();
+    }
+    pub fn manual_refresh(&mut self) {
+        self.manual_refresh = true;
+        self.refresh(false);
     }
     pub fn resynchronize(&mut self) {
         // An HTTP read from before an event gap must not overwrite the new
@@ -168,7 +175,7 @@ impl DeviceSync {
         name: &str,
         suggested: &str,
         features: crate::account::feature_ability::FeatureCatalog,
-    ) -> Option<anyhow::Error> {
+    ) -> Option<(anyhow::Error, bool)> {
         let mut failure = None;
         let mut list_changed = false;
         let mut catalog_changed = false;
@@ -186,7 +193,10 @@ impl DeviceSync {
                     self.list = Some(list);
                     list_changed = true;
                 }
-                Err(error) => failure = Some(error),
+                Err(error) => {
+                    let user_visible = read.manual || self.list.is_none();
+                    failure = Some((error, user_visible));
+                }
             }
         }
         if self
@@ -276,7 +286,7 @@ impl DeviceSync {
         client: &Arc<AuthenticatedClient>,
         events: &Sender<GuiEvent>,
         generation: u64,
-    ) -> Option<anyhow::Error> {
+    ) -> Option<(anyhow::Error, bool)> {
         let failure = self
             .receive(
                 events,
@@ -296,11 +306,13 @@ impl DeviceSync {
     fn start_reads(&mut self, client: &Arc<AuthenticatedClient>, events: &Sender<GuiEvent>) {
         if self.list_requested && self.list_read.is_none() {
             self.list_requested = false;
+            let manual = std::mem::take(&mut self.manual_refresh);
             let client = Arc::clone(client);
             let _ = events.send(GuiEvent::Working("正在同步设备状态".into()));
             self.list_read = Some(Read {
                 task: tokio::spawn(async move { client.list_devices().await }),
                 changes: HashMap::new(),
+                manual,
             });
         }
         if self.groups_requested && self.group_read.is_none() {
@@ -309,6 +321,7 @@ impl DeviceSync {
             self.group_read = Some(Read {
                 task: tokio::spawn(async move { client.device_groups().await }),
                 changes: HashMap::new(),
+                manual: false,
             });
         }
         if self.detail_read.is_none() {
@@ -327,5 +340,28 @@ impl DeviceSync {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_refresh_sets_flag_and_requests_reads() {
+        let mut sync = DeviceSync::for_edition(Edition::Domestic);
+        sync.list_requested = false;
+        sync.groups_requested = false;
+        sync.refresh(false);
+        assert!(!sync.manual_refresh);
+        assert!(sync.list_requested);
+        assert!(sync.groups_requested);
+
+        sync.list_requested = false;
+        sync.groups_requested = false;
+        sync.manual_refresh();
+        assert!(sync.manual_refresh);
+        assert!(sync.list_requested);
+        assert!(sync.groups_requested);
     }
 }
