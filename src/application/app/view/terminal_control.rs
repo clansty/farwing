@@ -63,6 +63,8 @@ impl super::DeviceCenterApp {
         }
         if let Err(error) = crate::features::terminal::launch::open(args) {
             self.status = super::StatusMessage::error(format!("{error:#}"));
+        } else {
+            self.record_device_connected(&crate::account::edition::DeviceKey::new(edition, target));
         }
     }
 }

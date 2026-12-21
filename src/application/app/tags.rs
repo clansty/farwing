@@ -1,12 +1,13 @@
-//! 设备标签：本机一份，同步目录里每个安装身份一份。
+//! 设备标签与最后连接时间：本机一份，同步目录里每个安装身份一份。
 //!
-//! 同一台设备只认最后写的那一份，所以删掉一个标签就是少了它，不需要墓碑。
+//! 同一台设备的标签只认最后写的那一份，所以删掉一个标签就是少了它，不需要墓碑；
+//! 最后连接时间独立按最大值合并，避免只连接过该设备的机器覆盖另一端的标签改动。
 //! 文件名按安装身份分开，同步工具（网盘、Syncthing、git）面对不同文件不会
 //! 产生冲突副本，也就没有「保哪一份」要问用户。
 //!
 //! 不收账号作用域：设备 ID 本身就是全局唯一的设备身份，而别的账号的设备根本
 //! 不会出现在本账号的设备清单里，回收站里多几条也用不上。用昵称做主键反而会
-//! 在改名后把已有标签挡在外面。
+//! 在改名后把已有数据挡在外面。
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,9 +24,17 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Entry {
+    #[serde(default)]
     ts: u64,
     #[serde(default)]
     tags: Vec<String>,
+    /// UTC 毫秒时间戳，`0` 表示尚未记录；独立于标签 `ts` 按最大值合并。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    last_connected_at: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -115,6 +124,12 @@ impl Store {
             .map_or(&[], |entry| entry.tags.as_slice())
     }
 
+    pub fn last_connected_at(&self, device_key: &str) -> u64 {
+        self.devices
+            .get(device_key)
+            .map_or(0, |entry| entry.last_connected_at)
+    }
+
     pub fn report(&self) -> &Report {
         &self.report
     }
@@ -149,12 +164,24 @@ impl Store {
     pub fn set(&mut self, device_key: &str, tags: Vec<String>) -> Result<()> {
         let raw_id = device_key.strip_prefix("intl:").unwrap_or(device_key);
         crate::account::api::validate_device_id(raw_id)?;
-        let entry = Entry {
-            ts: self.next_ts(),
-            tags,
-        };
+        let ts = self.next_ts();
         // 空集合也要留一条记录：不然别的机器上的旧标签下次同步就复活了。
-        self.devices.insert(device_key.to_owned(), entry);
+        // 仅更新 ts/tags，保留已有的 last_connected_at。
+        let entry = self.devices.entry(device_key.to_owned()).or_default();
+        entry.ts = ts;
+        entry.tags = tags;
+        self.flush()
+    }
+
+    /// 记录一次设备连接时间，不改动标签与 `ts`，避免覆盖另一端刚编辑的标签。
+    pub fn record_connected(&mut self, device_key: &str) -> Result<()> {
+        let raw_id = device_key.strip_prefix("intl:").unwrap_or(device_key);
+        crate::account::api::validate_device_id(raw_id)?;
+        let at = self.next_connected_at();
+        self.devices
+            .entry(device_key.to_owned())
+            .or_default()
+            .last_connected_at = at;
         self.flush()
     }
 
@@ -199,6 +226,17 @@ impl Store {
             .devices
             .values()
             .map(|entry| entry.ts)
+            .max()
+            .unwrap_or(0);
+        now_ms().max(seen + 1)
+    }
+
+    fn next_connected_at(&self) -> u64 {
+        // 混合逻辑时钟：本机时钟偏慢时也能让刚连接的设备排在最前。
+        let seen = self
+            .devices
+            .values()
+            .map(|entry| entry.last_connected_at)
             .max()
             .unwrap_or(0);
         now_ms().max(seen + 1)
@@ -268,17 +306,23 @@ fn read_file(path: &Path) -> Option<WriterFile> {
 fn merge(into: &mut BTreeMap<String, Entry>, from: BTreeMap<String, Entry>) {
     for (id, entry) in from {
         match into.get_mut(&id) {
-            Some(current) if current.ts > entry.ts => {}
-            Some(current) if current.ts == entry.ts => {
-                // 罕见的同毫秒并发：并集即可，结果与读取顺序无关。
-                for tag in entry.tags {
-                    if !current.tags.contains(&tag) {
-                        current.tags.push(tag);
+            None => {
+                into.insert(id, entry);
+            }
+            Some(current) => {
+                if entry.ts > current.ts {
+                    current.ts = entry.ts;
+                    current.tags = entry.tags;
+                } else if entry.ts == current.ts {
+                    // 罕见的同毫秒并发：并集即可，结果与读取顺序无关。
+                    for tag in entry.tags {
+                        if !current.tags.contains(&tag) {
+                            current.tags.push(tag);
+                        }
                     }
                 }
-            }
-            _ => {
-                into.insert(id, entry);
+                current.last_connected_at =
+                    current.last_connected_at.max(entry.last_connected_at);
             }
         }
     }
@@ -339,6 +383,15 @@ mod tests {
         Entry {
             ts,
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            last_connected_at: 0,
+        }
+    }
+
+    fn entry_with_connected(ts: u64, tags: &[&str], last_connected_at: u64) -> Entry {
+        Entry {
+            ts,
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            last_connected_at,
         }
     }
 
@@ -484,6 +537,114 @@ mod tests {
         assert_eq!(store.report().skipped, 1);
         assert!(store.report().error.is_none());
         assert_eq!(store.tags(&device_id(1)), ["家里".to_owned()]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn merge_keeps_tags_and_last_connected_independent() {
+        let id = device_id(1);
+        let one = BTreeMap::from([(id.clone(), entry_with_connected(10, &["主力机"], 100))]);
+        let two = BTreeMap::from([(id.clone(), entry_with_connected(5, &["旧标签"], 500))]);
+        let mut forward = BTreeMap::new();
+        merge(&mut forward, one.clone());
+        merge(&mut forward, two.clone());
+        let mut backward = BTreeMap::new();
+        merge(&mut backward, two);
+        merge(&mut backward, one);
+        assert_eq!(forward, backward);
+        assert_eq!(forward[&id].ts, 10);
+        assert_eq!(forward[&id].tags, vec!["主力机".to_owned()]);
+        assert_eq!(forward[&id].last_connected_at, 500);
+    }
+
+    #[test]
+    fn set_and_record_connected_preserve_each_other() {
+        let base = scratch("independent");
+        let mut store = Store::with(
+            base.clone(),
+            Settings {
+                writer: "local".to_owned(),
+                sync_dir: None,
+            },
+        )
+        .unwrap();
+        let id = device_id(1);
+
+        store.record_connected(&id).unwrap();
+        let first_connected = store.last_connected_at(&id);
+        assert!(first_connected > 0);
+        assert_eq!(store.devices[&id].ts, 0, "记录连接不能抬高标签 ts");
+        assert!(store.tags(&id).is_empty());
+
+        store.set(&id, vec!["家里".to_owned()]).unwrap();
+        let tag_ts = store.devices[&id].ts;
+        assert!(tag_ts > 0);
+        assert_eq!(store.last_connected_at(&id), first_connected);
+
+        store.record_connected(&id).unwrap();
+        assert_eq!(store.devices[&id].ts, tag_ts, "再次记录连接不能改变 ts");
+        assert_eq!(store.tags(&id), ["家里".to_owned()]);
+        assert!(store.last_connected_at(&id) > first_connected);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn entry_json_is_backward_compatible() {
+        let old: Entry = serde_json::from_str(r#"{"ts":7,"tags":["办公"]}"#).unwrap();
+        assert_eq!(old.last_connected_at, 0);
+        let serialized = serde_json::to_string(&old).unwrap();
+        assert!(!serialized.contains("last_connected_at"));
+
+        let with_time = entry_with_connected(7, &["办公"], 12345);
+        let serialized = serde_json::to_string(&with_time).unwrap();
+        assert!(serialized.contains("last_connected_at"));
+        let decoded: Entry = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decoded, with_time);
+    }
+
+    #[test]
+    fn two_writers_converge_tags_and_last_connected() {
+        let base = scratch("converge-connected");
+        let shared = base.join("share");
+        std::fs::create_dir_all(&shared).unwrap();
+        let machine = |name: &str| {
+            Store::with(
+                base.join(name),
+                Settings {
+                    writer: name.to_owned(),
+                    sync_dir: Some(shared.clone()),
+                },
+            )
+            .unwrap()
+        };
+        let first = device_id(1);
+
+        let mut left = machine("left");
+        left.set(&first, vec!["家里".to_owned()]).unwrap();
+        let left_tag_ts = left.devices[&first].ts;
+
+        let mut right = machine("right");
+        right.record_connected(&first).unwrap();
+        let right_connected = right.last_connected_at(&first);
+        assert_eq!(right.tags(&first), ["家里".to_owned()]);
+
+        // 左端先同步看到右端记录后再次连接，右端同时改标签。合并后应同时保留新标签与最大连接时间。
+        right.set(&first, vec!["主力机".to_owned()]).unwrap();
+        assert!(right.devices[&first].ts > left_tag_ts);
+        left.reload();
+        left.record_connected(&first).unwrap();
+        let left_connected = left.last_connected_at(&first);
+        assert!(left_connected > right_connected);
+
+        left.reload();
+        assert_eq!(left.tags(&first), ["主力机".to_owned()]);
+        assert_eq!(left.last_connected_at(&first), left_connected);
+
+        right.reload();
+        assert_eq!(right.tags(&first), ["主力机".to_owned()]);
+        assert_eq!(right.last_connected_at(&first), left_connected);
+
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

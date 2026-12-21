@@ -9,20 +9,129 @@ enum Filter {
     Offline,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Sort {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Sort {
     #[default]
-    Status,
     Name,
+    Recent,
 }
 
 impl Sort {
     fn label(self) -> &'static str {
         match self {
-            Self::Status => "在线优先",
             Self::Name => "名称排序",
+            Self::Recent => "最近连接",
         }
     }
+}
+
+fn default_online_first() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct SortConfig {
+    pub(super) sort: Sort,
+    #[serde(default = "default_online_first")]
+    pub(super) online_first: bool,
+}
+
+impl Default for SortConfig {
+    fn default() -> Self {
+        Self {
+            sort: Sort::Name,
+            online_first: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SavedSortConfig {
+    mine: SortConfig,
+    management: SortConfig,
+}
+
+fn sort_config_path() -> anyhow::Result<std::path::PathBuf> {
+    Ok(crate::platform::paths::require_local_app_data()?
+        .join("OpenUUYC")
+        .join("device-list-preferences.json"))
+}
+
+pub(super) fn load_sort_configs() -> [SortConfig; 2] {
+    let path = match sort_config_path() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(?error, "无法确定设备列表偏好路径");
+            return [SortConfig::default(); 2];
+        }
+    };
+    match load_sort_configs_from(&path) {
+        Ok(configs) => configs,
+        Err(error) => {
+            tracing::warn!(?error, path = %path.display(), "读取设备列表偏好失败，使用默认排序");
+            [SortConfig::default(); 2]
+        }
+    }
+}
+
+fn load_sort_configs_from(path: &std::path::Path) -> anyhow::Result<[SortConfig; 2]> {
+    use anyhow::Context;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok([SortConfig::default(); 2]);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let saved: SavedSortConfig =
+        serde_json::from_slice(&bytes).context("读取设备列表排序设置失败")?;
+    Ok([saved.mine, saved.management])
+}
+
+fn save_sort_configs(configs: [SortConfig; 2]) {
+    let path = match sort_config_path() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(?error, "无法确定设备列表偏好路径");
+            return;
+        }
+    };
+    if let Err(error) = save_sort_configs_to(&path, configs) {
+        tracing::warn!(?error, path = %path.display(), "保存设备列表排序设置失败");
+    }
+}
+
+fn save_sort_configs_to(path: &std::path::Path, configs: [SortConfig; 2]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    let parent = path.parent().context("设备列表排序设置目录无效")?;
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(
+        ".device-list-preferences-{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    let payload = SavedSortConfig {
+        mine: configs[0],
+        management: configs[1],
+    };
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        file.write_all(&serde_json::to_vec_pretty(&payload)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.context("保存设备列表排序设置失败")
 }
 
 #[derive(Default)]
@@ -30,12 +139,19 @@ pub(super) struct ListUi {
     search: String,
     filter: Filter,
     edition: Option<Edition>,
-    sort: Sort,
+    sort: SortConfig,
     /// 选中的标签，全部命中才显示；一个都没选就是不过滤。
     tags: Vec<String>,
 }
 
 impl ListUi {
+    pub(super) fn with_sort(sort: SortConfig) -> Self {
+        Self {
+            sort,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn clear_tags(&mut self) {
         self.tags.clear();
     }
@@ -82,6 +198,7 @@ struct Entry {
     app_windows_active: bool,
     power_items: Vec<(crate::account::power::PowerAction, Option<String>)>,
     status: crate::application::app::device_status::DeviceStatus,
+    last_connected_at: u64,
 }
 
 impl Entry {
@@ -178,6 +295,11 @@ impl DeviceCenterApp {
     }
 
     pub(super) fn open_tag_sync(&mut self) {
+        if let Some(store) = self.tags.as_mut()
+            && store.sync_dir().is_some()
+        {
+            store.reload();
+        }
         let draft = self
             .tags
             .as_ref()
@@ -314,6 +436,11 @@ impl DeviceCenterApp {
                     } else {
                         Vec::new()
                     };
+                    let tag_key = edition.tag_key(id);
+                    let last_connected_at = self
+                        .tags
+                        .as_ref()
+                        .map_or(0, |store| store.last_connected_at(&tag_key));
                     Entry {
                         edition,
                         device: device.clone(),
@@ -332,6 +459,7 @@ impl DeviceCenterApp {
                         app_windows_active,
                         power_items,
                         status: self.device_status(&key, device),
+                        last_connected_at,
                     }
                 })
                 .collect(),
@@ -415,7 +543,7 @@ impl DeviceCenterApp {
                     response
                         .on_hover_text(format!("上次状态更新于 {} 秒前", at.elapsed().as_secs()));
                 }
-                if ui.button("标签同步").clicked() {
+                if ui.button("数据同步").clicked() {
                     self.open_tag_sync();
                 }
                 if !management {
@@ -425,8 +553,9 @@ impl DeviceCenterApp {
         });
         ui.add_space(20.0);
         let state = &mut self.center_ui.device_lists[index];
+        let sort_before = state.sort;
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 182.0).max(140.0);
+            let width = (ui.available_width() - 284.0).max(140.0);
             ui.add_sized(
                 [width, theme::CONTROL_HEIGHT],
                 singleline_input(&mut state.search).hint_text("搜索设备名称、ID、系统或版本"),
@@ -443,13 +572,21 @@ impl DeviceCenterApp {
             }
             egui::ComboBox::from_id_salt(("device-sort", index))
                 .width(108.0)
-                .selected_text(state.sort.label())
+                .selected_text(state.sort.sort.label())
                 .show_ui(ui, |ui| {
-                    for sort in [Sort::Status, Sort::Name] {
-                        ui.selectable_value(&mut state.sort, sort, sort.label());
+                    for sort in [Sort::Name, Sort::Recent] {
+                        ui.selectable_value(&mut state.sort.sort, sort, sort.label());
                     }
                 });
+            ui.checkbox(&mut state.sort.online_first, "在线优先");
         });
+        if state.sort != sort_before {
+            let configs = [
+                self.center_ui.device_lists[0].sort,
+                self.center_ui.device_lists[1].sort,
+            ];
+            save_sort_configs(configs);
+        }
         ui.add_space(8.0);
         // 状态、版本与标签同一行；标签多的账号这里会自然折到第二行。
         let active_tags = self.center_ui.device_lists[index].tags.clone();
@@ -548,24 +685,7 @@ impl DeviceCenterApp {
                     .any(|value| value.to_lowercase().contains(&query))
                     || tags.iter().any(|tag| tag.to_lowercase().contains(&query)))
         });
-        rows.sort_by(|a, b| {
-            a.group
-                .cmp(&b.group)
-                .then_with(|| {
-                    if sort == Sort::Status {
-                        b.device.is_connected().cmp(&a.device.is_connected())
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| {
-                    display_alias(&a.device)
-                        .to_lowercase()
-                        .cmp(&display_alias(&b.device).to_lowercase())
-                })
-                .then_with(|| a.edition.cmp(&b.edition))
-                .then_with(|| a.device.device_id.cmp(&b.device.device_id))
-        });
+        rows.sort_by(|a, b| compare_entries(a, b, sort));
         if rows.is_empty() {
             let clear_filters = self.empty_state(
                 ui,
@@ -991,4 +1111,201 @@ fn row(
     }
     // 刚点开或点掉别的弹窗时不把行点击当成进入详情页，避免误触。
     action.or_else(|| (!popup_open_before && response.clicked()).then_some(Action::Details))
+}
+
+fn compare_entries(a: &Entry, b: &Entry, sort: SortConfig) -> std::cmp::Ordering {
+    compare_key(
+        a.group,
+        a.device.is_connected(),
+        a.last_connected_at,
+        display_alias(&a.device),
+        a.edition,
+        &a.device.device_id,
+        b.group,
+        b.device.is_connected(),
+        b.last_connected_at,
+        display_alias(&b.device),
+        b.edition,
+        &b.device.device_id,
+        sort,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_key(
+    a_group: usize,
+    a_online: bool,
+    a_last_connected: u64,
+    a_alias: &str,
+    a_edition: Edition,
+    a_id: &str,
+    b_group: usize,
+    b_online: bool,
+    b_last_connected: u64,
+    b_alias: &str,
+    b_edition: Edition,
+    b_id: &str,
+    sort: SortConfig,
+) -> std::cmp::Ordering {
+    a_group
+        .cmp(&b_group)
+        .then_with(|| {
+            if sort.online_first {
+                b_online.cmp(&a_online)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| {
+            if sort.sort == Sort::Recent {
+                b_last_connected.cmp(&a_last_connected)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| a_alias.to_lowercase().cmp(&b_alias.to_lowercase()))
+        .then_with(|| a_edition.cmp(&b_edition))
+        .then_with(|| a_id.cmp(b_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sorted_ids<'a>(items: &'a [(usize, bool, u64, &'a str, Edition, &'a str)], sort: SortConfig) -> Vec<&'a str> {
+        let mut indices: Vec<usize> = (0..items.len()).collect();
+        indices.sort_by(|&i, &j| {
+            let a = items[i];
+            let b = items[j];
+            compare_key(
+                a.0, a.1, a.2, a.3, a.4, a.5, b.0, b.1, b.2, b.3, b.4, b.5, sort,
+            )
+        });
+        indices.into_iter().map(|i| items[i].5).collect()
+    }
+
+    #[test]
+    fn sort_combinations_and_tie_breakers() {
+        let items = [
+            // (group, online, last_connected_at, alias, edition, id)
+            (0, false, 300, "Alpha", Edition::Domestic, "a"),
+            (0, true, 250, "Charlie", Edition::Domestic, "b"),
+            (0, true, 100, "Bravo", Edition::Domestic, "c"),
+            (0, false, 0, "Delta", Edition::Domestic, "d"),
+            (1, true, 999, "AAA-Mobile", Edition::Domestic, "e"),
+        ];
+
+        // 名称 + 在线优先（默认）：在线按名称 Bravo(c), Charlie(b)，离线 Alpha(a), Delta(d)，最后组 1(e)
+        assert_eq!(
+            sorted_ids(
+                &items,
+                SortConfig {
+                    sort: Sort::Name,
+                    online_first: true,
+                }
+            ),
+            vec!["c", "b", "a", "d", "e"]
+        );
+
+        // 名称 + 不区分在线：Alpha(a), Bravo(c), Charlie(b), Delta(d), 组 1(e)
+        assert_eq!(
+            sorted_ids(
+                &items,
+                SortConfig {
+                    sort: Sort::Name,
+                    online_first: false,
+                }
+            ),
+            vec!["a", "c", "b", "d", "e"]
+        );
+
+        // 最近连接 + 在线优先：在线按时间 Charlie(b,250), Bravo(c,100)，离线 Alpha(a,300), Delta(d,0)，最后组 1(e)
+        assert_eq!(
+            sorted_ids(
+                &items,
+                SortConfig {
+                    sort: Sort::Recent,
+                    online_first: true,
+                }
+            ),
+            vec!["b", "c", "a", "d", "e"]
+        );
+
+        // 最近连接 + 不区分在线：Alpha(a,300), Charlie(b,250), Bravo(c,100), Delta(d,0), 组 1(e)
+        assert_eq!(
+            sorted_ids(
+                &items,
+                SortConfig {
+                    sort: Sort::Recent,
+                    online_first: false,
+                }
+            ),
+            vec!["a", "b", "c", "d", "e"]
+        );
+    }
+
+    #[test]
+    fn recent_sort_never_connected_falls_back_to_name() {
+        let items = [
+            (0, true, 0, "zeta", Edition::Domestic, "a"),
+            (0, true, 0, "alpha", Edition::Domestic, "b"),
+            (0, true, 50, "mid", Edition::Domestic, "c"),
+        ];
+        assert_eq!(
+            sorted_ids(
+                &items,
+                SortConfig {
+                    sort: Sort::Recent,
+                    online_first: false,
+                }
+            ),
+            vec!["c", "b", "a"]
+        );
+    }
+
+    #[test]
+    fn sort_config_round_trip_and_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "openuuyc-sort-pref-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("device-list-preferences.json");
+
+        assert_eq!(
+            load_sort_configs_from(&path).unwrap(),
+            [SortConfig::default(); 2]
+        );
+        assert!(SortConfig::default().online_first);
+        assert_eq!(SortConfig::default().sort, Sort::Name);
+
+        let saved = [
+            SortConfig {
+                sort: Sort::Recent,
+                online_first: false,
+            },
+            SortConfig {
+                sort: Sort::Name,
+                online_first: true,
+            },
+        ];
+        save_sort_configs_to(&path, saved).unwrap();
+        assert_eq!(load_sort_configs_from(&path).unwrap(), saved);
+
+        // 缺少字段时默认回退为 Name + online_first=true。
+        std::fs::write(&path, br#"{"mine":{"sort":"recent"}}"#).unwrap();
+        assert_eq!(
+            load_sort_configs_from(&path).unwrap(),
+            [
+                SortConfig {
+                    sort: Sort::Recent,
+                    online_first: true,
+                },
+                SortConfig::default(),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

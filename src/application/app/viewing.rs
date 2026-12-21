@@ -129,22 +129,28 @@ impl Registry {
     }
     pub fn finished(
         &mut self,
-    ) -> Vec<(
-        Edition,
-        u64,
-        String,
-        std::result::Result<crate::session::controller::windows::ViewerEnd, String>,
-    )> {
+    ) -> (
+        Vec<(
+            Edition,
+            u64,
+            String,
+            std::result::Result<crate::session::controller::windows::ViewerEnd, String>,
+        )>,
+        Vec<DeviceKey>,
+    ) {
         let mut finished = Vec::new();
+        let mut switched_devices = Vec::new();
         self.active.retain_mut(|session| {
             if let Some(target) = session.handle.info().and_then(|info| info.target) {
                 let device_key = DeviceKey::new(session.edition, target.device_id.clone());
-                if matches!(session.key, Key::Device(_))
-                    || session
-                        .device_id
-                        .as_ref()
-                        .is_some_and(|old| *old != target.device_id)
-                {
+                let switched = session
+                    .device_id
+                    .as_deref()
+                    .is_some_and(|old| old != target.device_id);
+                if switched {
+                    switched_devices.push(device_key.clone());
+                }
+                if matches!(session.key, Key::Device(_)) || switched {
                     session.key = Key::Device(device_key);
                 }
                 session.device_id = Some(target.device_id);
@@ -162,7 +168,7 @@ impl Registry {
                 true
             }
         });
-        finished
+        (finished, switched_devices)
     }
 }
 impl Key {

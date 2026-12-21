@@ -138,6 +138,17 @@ pub(super) struct TagDraft {
 }
 
 impl CenterUi {
+    pub(super) fn new() -> Self {
+        let [mine, management] = devices::load_sort_configs();
+        Self {
+            device_lists: [
+                devices::ListUi::with_sort(mine),
+                devices::ListUi::with_sort(management),
+            ],
+            ..Self::default()
+        }
+    }
+
     pub(super) fn set_active_edition(&mut self, edition: Edition) {
         self.settings_edition = edition;
         self.assist_edition = edition;
@@ -2131,14 +2142,14 @@ impl DeviceCenterApp {
                 ui.set_width(520.0);
                 close = crate::ui::controls::dialog_header(
                     ui,
-                    "标签同步",
+                    "数据同步",
                     crate::ui::controls::DialogIcon::Info,
                     true,
                 );
                 ui.add(
                     egui::Label::new(
-                        "把同步目录指到网盘、Syncthing 或 git 仓库里的同一个文件夹：每台机器只写自己的一份文件，\
-                         读取时按设备取最后写入的那份，不需要人工合并，也不会产生冲突副本。",
+                        "同步设备标签与最近连接时间。把同步目录指到网盘、Syncthing 或 git 仓库里的同一个文件夹：\
+                         每台机器只写自己的一份文件，读取时按设备合并最新记录，不需要人工合并，也不会产生冲突副本。",
                     )
                     .wrap(),
                 );
@@ -2204,14 +2215,14 @@ impl DeviceCenterApp {
                         .as_ref()
                         .and_then(|store| store.report().error.clone());
                     self.status = match failure {
-                        Some(error) => StatusMessage::error(format!("标签同步失败：{error}")),
-                        None => StatusMessage::success("标签已同步"),
+                        Some(error) => StatusMessage::error(format!("数据同步失败：{error}")),
+                        None => StatusMessage::success("数据已同步"),
                     };
                 }
                 Some(Err(error)) => {
                     self.status = StatusMessage::error(format!("保存同步目录失败：{error:#}"))
                 }
-                None => self.status = StatusMessage::error("标签存储不可用"),
+                None => self.status = StatusMessage::error("数据存储不可用"),
             }
         } else if !close && !response.should_close() {
             self.tag_sync = Some(draft);

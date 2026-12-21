@@ -26,6 +26,8 @@ impl DeviceCenterApp {
             .is_err()
         {
             self.status = StatusMessage::error("设备后台服务已停止");
+        } else {
+            self.record_device_connected(&key);
         }
     }
     /// 用 FUSE 把远端文件系统挂到本地临时目录（仅 Linux）。
@@ -58,6 +60,8 @@ impl DeviceCenterApp {
         {
             self.fuse_busy = false;
             self.status = StatusMessage::error("设备后台服务已停止");
+        } else {
+            self.record_device_connected(&key);
         }
     }
     /// 结束当前的 FUSE 挂载（仅 Linux）。非模态：点了就直接卸。
@@ -104,6 +108,8 @@ impl DeviceCenterApp {
             .is_err()
         {
             self.status = StatusMessage::error("设备后台服务已停止");
+        } else {
+            self.record_device_connected(&key);
         }
     }
 }

@@ -410,7 +410,7 @@ impl DeviceCenterApp {
         Self {
             brand_texture: crate::ui::branding::load_texture(ctx),
             updates: updates::UpdateCheck::start(ctx),
-            center_ui: CenterUi::default(),
+            center_ui: CenterUi::new(),
             viewers: Default::default(),
             worker: GuiWorker::spawn(resume_resident),
             editions: [
@@ -608,6 +608,7 @@ impl DeviceCenterApp {
                                 || state.logout_pending
                                 || self.exit_requested
                                 || !pending;
+                            let connected_device = (!closing).then(|| key.device().cloned()).flatten();
                             if closing {
                                 handle.request_close();
                             }
@@ -620,6 +621,9 @@ impl DeviceCenterApp {
                                 handle,
                                 closing,
                             });
+                            if let Some(device_key) = connected_device {
+                                self.record_device_connected(&device_key);
+                            }
                         }
                         Err(error)
                             if pending
@@ -702,6 +706,7 @@ impl DeviceCenterApp {
                     if ignore {
                         continue;
                     }
+                    self.ensure_tags_open();
                     let back_online = self.observe_power(edition, &devices);
                     {
                         let state = self.edition_mut(edition);
@@ -727,19 +732,7 @@ impl DeviceCenterApp {
                     if ignore {
                         continue;
                     }
-                    // 标签按版本命名空间隔离键名，双版共用同一份本机与同步目录存储。
-                    if self.tags.is_none() {
-                        self.tag_draft = None;
-                        self.tag_sync = None;
-                        match tags::Store::open() {
-                            Ok(store) => self.tags = Some(store),
-                            Err(error) => {
-                                self.tags = None;
-                                self.status =
-                                    StatusMessage::error(format!("标签存储不可用：{error:#}"));
-                            }
-                        }
-                    }
+                    self.ensure_tags_open();
                     {
                         let state = self.edition_mut(edition);
                         state.account_name = account_name;
@@ -1233,7 +1226,11 @@ impl DeviceCenterApp {
             }
         }
 
-        for (edition, generation, alias, result) in self.viewers.finished() {
+        let (finished_viewers, switched_devices) = self.viewers.finished();
+        for device_key in switched_devices {
+            self.record_device_connected(&device_key);
+        }
+        for (edition, generation, alias, result) in finished_viewers {
             tracing::info!(?edition, device = %alias, outcome = ?result, "viewing window ended");
             if generation != self.edition_state(edition).login_generation {
                 continue;
@@ -1684,7 +1681,37 @@ impl DeviceCenterApp {
         }
     }
 
+    fn ensure_tags_open(&mut self) {
+        // 标签与最后连接时间按版本命名空间隔离键名，双版共用同一份本机与同步目录存储。
+        if self.tags.is_none() {
+            self.tag_draft = None;
+            self.tag_sync = None;
+            match tags::Store::open() {
+                Ok(store) => self.tags = Some(store),
+                Err(error) => {
+                    self.tags = None;
+                    self.status = StatusMessage::error(format!("数据存储不可用：{error:#}"));
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_device_connected(&mut self, key: &DeviceKey) {
+        self.ensure_tags_open();
+        let Some(store) = self.tags.as_mut() else {
+            return;
+        };
+        if let Err(error) = store.record_connected(&key.edition.tag_key(&key.id)) {
+            tracing::warn!(?error, device = %key.id, "记录最后连接时间失败");
+        }
+    }
+
     fn request_refresh(&mut self, target: Option<Edition>) {
+        if let Some(store) = self.tags.as_mut()
+            && store.sync_dir().is_some()
+        {
+            store.reload();
+        }
         if self
             .worker
             .commands
@@ -1798,6 +1825,7 @@ impl DeviceCenterApp {
             return;
         }
         let generation = self.edition_state(edition).login_generation;
+        let device_id = device.device_id.clone();
         if self
             .worker
             .commands
@@ -1811,6 +1839,8 @@ impl DeviceCenterApp {
             .is_err()
         {
             self.status = StatusMessage::error("设备后台服务已停止");
+        } else {
+            self.record_device_connected(&DeviceKey::new(edition, &device_id));
         }
     }
 
