@@ -21,9 +21,11 @@ use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 
 pub(crate) mod host;
+#[cfg(not(target_os = "android"))]
 pub(crate) mod service;
 pub(crate) mod store;
 mod udp;
+#[cfg(not(target_os = "android"))]
 pub(crate) mod ui;
 
 const CHUNK: usize = 524_160;

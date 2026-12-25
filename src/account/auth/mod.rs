@@ -7,13 +7,13 @@
 use std::fmt;
 
 use anyhow::{Context, Result, bail};
-use keyring::{Entry, Error as KeyringError};
+use self::secret::{Entry, Error as KeyringError};
 use crate::account::edition::Edition;
 mod generation;
-mod secret;
+pub(crate) mod secret;
 #[cfg(target_os = "linux")]
 pub(crate) mod unattended;
-pub(crate) use secret::SecretEntry;
+pub(crate) use secret::{Error as SecretError, SecretEntry};
 
 pub(crate) fn enroll_resident() -> Result<()> {
     use crate::platform::host_service::vault;

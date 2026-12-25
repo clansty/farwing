@@ -301,6 +301,11 @@ pub(super) fn receive(
                         DragDropAutoSaveComplete{total_count:count,success_count:saved,first_file_name:first})))?;
                     run?;
                 }
+                #[cfg(target_os = "android")]
+                ClipboardFormatListRequestKind::OleDrop(_) => {
+                    anyhow::bail!("Android 暂不支持文件拖放");
+                }
+                #[cfg(not(target_os = "android"))]
                 ClipboardFormatListRequestKind::OleDrop(action)=>{
                     let point=Point{screen:action.screen_id,x:action.target_x,y:action.target_y};
                     ensure!(point.valid(),"拖放落点无效");

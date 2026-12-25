@@ -5,22 +5,7 @@ pub(crate) mod neteq;
 pub(crate) mod sender;
 pub(crate) mod waveform;
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-use anyhow::{Context, Result, anyhow, ensure};
-use bytes::Bytes;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_queue::ArrayQueue;
-use opusic_c::SampleRate;
-
-const RATE: u32 = 48_000;
 const BLOCK: usize = 480;
-const MAX_SAMPLES: usize = 5_760;
-const MAX_PACKET: usize = 65_535;
 pub(crate) const MAX_VOLUME: u8 = 200;
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AudioSettings {
@@ -36,6 +21,25 @@ pub(crate) struct AudioSnapshot {
     pub notice_error: Option<String>,
     pub receiving: bool,
 }
+
+#[cfg(not(target_os = "android"))]
+mod desktop_playback {
+    use super::{AudioSettings, AudioSnapshot, BLOCK, MAX_VOLUME, dsp, neteq, waveform};
+    use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use bytes::Bytes;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crossbeam_queue::ArrayQueue;
+use opusic_c::SampleRate;
+
+const RATE: u32 = 48_000;
+const MAX_SAMPLES: usize = 5_760;
+const MAX_PACKET: usize = 65_535;
 
 #[derive(Default)]
 struct OutputStatus {
@@ -980,4 +984,67 @@ fn output_worker(shared: Arc<Shared>) {
         peak = f32::from_bits(shared.peak.load(Ordering::Relaxed)),
         "native audio output closed"
     );
+}
+}
+#[cfg(not(target_os = "android"))]
+pub(crate) use desktop_playback::{AudioPlayback, OutputDevice, OutputDevices};
+
+/// Android 被控端不接收远端音频播放，仅保留最小桩类型供共享控制状态复用。
+#[cfg(target_os = "android")]
+#[derive(Clone)]
+pub(crate) struct AudioPlayback {
+    settings: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    preference_updates: tokio::sync::watch::Sender<Option<AudioSettings>>,
+}
+
+#[cfg(target_os = "android")]
+impl AudioPlayback {
+    pub fn new() -> Self {
+        Self {
+            settings: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(100)),
+            preference_updates: tokio::sync::watch::channel(None).0,
+        }
+    }
+    pub fn settings(&self) -> AudioSettings {
+        let bits = self.settings.load(std::sync::atomic::Ordering::Relaxed);
+        AudioSettings {
+            volume: (bits & 255) as u8,
+            muted: bits & 256 != 0,
+        }
+    }
+    pub fn set_settings(&self, settings: AudioSettings) {
+        let settings = AudioSettings {
+            volume: settings.volume.min(MAX_VOLUME),
+            ..settings
+        };
+        let bits = u32::from(settings.volume) | (u32::from(settings.muted) << 8);
+        let prev = self
+            .settings
+            .swap(bits, std::sync::atomic::Ordering::Relaxed);
+        if prev != bits {
+            self.preference_updates.send_replace(Some(settings));
+        }
+    }
+    pub(crate) fn preference_updates(&self) -> tokio::sync::watch::Receiver<Option<AudioSettings>> {
+        self.preference_updates.subscribe()
+    }
+    pub fn snapshot(&self) -> AudioSnapshot {
+        AudioSnapshot::default()
+    }
+    pub fn select_source(&self, _codec: &str, _rate: u32, _channels: u16) -> Option<u64> {
+        None
+    }
+    pub fn receive(
+        &self,
+        _generation: u64,
+        _data: bytes::Bytes,
+        _timestamp: u32,
+        _sequence: u16,
+    ) {
+    }
+    pub fn start(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    pub async fn close(&self) {}
+    pub(crate) fn suspend(&self) {}
 }

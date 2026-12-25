@@ -42,6 +42,25 @@ pub(crate) fn valid(epoch: u64) -> bool {
     !now.suspended && now.epoch == epoch
 }
 
+/// 网络切换或路由变更时递增期次（保持非休眠态），复用 `wait_power_interrupted`
+/// 立即中止可能已半开的旧信令连接并跳过退避重连。
+#[cfg(target_os = "android")]
+pub(crate) fn bump_epoch(reason: &str) {
+    let next = VALUE.fetch_add(2, Ordering::AcqRel).wrapping_add(2) & !1;
+    let epoch = next >> 1;
+    tracing::info!(reason, epoch, "Android 网络期次变化，触发信令立即重建");
+    if let Some(changes) = CHANGES.get() {
+        changes.send_if_modified(|published| {
+            let now = state();
+            if *published == now {
+                return false;
+            }
+            *published = now;
+            true
+        });
+    }
+}
+
 pub(super) fn transition(suspended: bool) {
     let mut old = VALUE.load(Ordering::Acquire);
     loop {

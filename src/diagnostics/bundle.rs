@@ -77,9 +77,15 @@ impl Drop for Task {
     }
 }
 impl Task {
+    #[cfg(not(target_os = "android"))]
     pub fn start(input: Input, ctx: egui::Context) -> Result<Self> {
         Self::spawn(input, Some(ctx), false)
     }
+    #[cfg(target_os = "android")]
+    pub fn remote(_input: Input) -> Result<Self> {
+        anyhow::bail!("Android 模块暂不支持远程诊断包导出")
+    }
+    #[cfg(not(target_os = "android"))]
     pub fn remote(input: Input) -> Result<Self> {
         Self::spawn(input, None, true)
     }
@@ -89,6 +95,7 @@ impl Task {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+    #[cfg(not(target_os = "android"))]
     fn spawn(input: Input, ctx: Option<egui::Context>, ephemeral: bool) -> Result<Self> {
         let permit = if ephemeral {
             ensure!(

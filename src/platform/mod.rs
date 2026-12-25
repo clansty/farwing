@@ -18,12 +18,34 @@ pub(crate) use linux::{
     power_request, privacy_screen, surface, system_power, terminal, transfer, virtual_audio,
     virtual_display, wol,
 };
+#[cfg(target_os = "android")]
+pub(crate) mod android;
+#[cfg(target_os = "android")]
+pub(crate) use android::{
+    audio_thread, capture, cursor_shape, deadline, device_profile, display, display_hdr, encoder,
+    file_locations, host_service, loopback, notifications, power_request, privacy_screen,
+    system_power, terminal, transfer, virtual_audio, virtual_display, wol,
+};
+#[cfg(target_os = "android")]
+pub(crate) mod drag_drop {
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Position {
+        pub x: i32,
+        pub y: i32,
+    }
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Files;
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Event {
+        Released,
+    }
+}
 // The pty half of the terminal is identical on both, so it lives in one place
 // and each platform re-exports it. The rest of the macOS platform does not
 // exist yet, which is why only `terminal` is selected here.
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 pub(crate) mod posix;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::terminal;
@@ -94,7 +116,7 @@ impl CompositorLayout {
 pub(crate) mod paths;
 #[cfg(windows)]
 pub(crate) use windows::privacy_screen;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 pub(crate) mod privacy_screen {
     use anyhow::Result;
     use std::sync::Arc;

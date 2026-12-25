@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>OpenUUYC Android 被控端</title>
+<style>
+  :root{--bg:#0f1115;--card:#171a21;--bd:#262b36;--fg:#eef1f6;--muted:#8d96a8;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--accent:#3b82f6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);font-size:14px;line-height:1.45}
+  .wrap{max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:14px 16px}
+  h1{font-size:18px;margin:0 0 2px;display:flex;align-items:center;justify-content:space-between}
+  h2{font-size:13px;color:var(--muted);margin:0 0 10px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+  .sub{color:var(--muted);font-size:12px}
+  .badge{font-size:11px;padding:3px 9px;border-radius:999px;font-weight:600;background:#232833;color:var(--muted)}
+  .badge.ok{background:rgba(34,197,94,.16);color:#4ade80}
+  .badge.warn{background:rgba(245,158,11,.16);color:#fbbf24}
+  .row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.04)}
+  .row:last-child{border-bottom:none}
+  .k{color:var(--muted)}
+  .v{font-weight:500;text-align:right;word-break:break-all}
+  .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+  button{background:#232836;color:var(--fg);border:1px solid var(--bd);border-radius:10px;padding:9px 14px;font-size:13px;font-weight:500;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.danger{background:rgba(239,68,68,.15);border-color:rgba(239,68,68,.35);color:#f87171}
+  input[type="text"],input[type="tel"]{background:#0d0f13;color:var(--fg);border:1px solid var(--bd);border-radius:10px;padding:9px 11px;font-size:14px;width:100%}
+  .switch{position:relative;display:inline-block;width:44px;height:24px}
+  .switch input{opacity:0;width:0;height:0}
+  .slider{position:absolute;inset:0;background:#2b3140;border-radius:24px;transition:.2s;cursor:pointer}
+  .slider:before{content:"";position:absolute;height:18px;width:18px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+  input:checked+.slider{background:var(--ok)}
+  input:checked+.slider:before{transform:translateX(20px)}
+  .qr{background:#fff;border-radius:12px;padding:12px;display:inline-block;margin:10px auto}
+  pre{margin:0;background:#0b0d11;border:1px solid var(--bd);border-radius:10px;padding:10px;font-size:11px;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:#cbd5e1}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>OpenUUYC Android <span id="onlineBadge" class="badge">连接中…</span></h1>
+    <div id="subInfo" class="sub">Root 模块 · 锁屏长保活</div>
+  </div>
+
+  <div class="card" id="loginCard" style="display:none">
+    <h2>登录 UU 账号</h2>
+    <div class="btns">
+      <button class="primary" onclick="startQr()">扫码登录</button>
+    </div>
+    <div id="qrBox" style="text-align:center;display:none">
+      <div class="qr" id="qrSvg"></div>
+      <div id="qrStatus" class="sub"></div>
+    </div>
+    <div style="margin-top:14px;border-top:1px solid var(--bd);padding-top:12px">
+      <div class="grid2">
+        <input id="mobile" type="tel" placeholder="11位手机号">
+        <input id="smsCode" type="text" placeholder="6位验证码">
+      </div>
+      <div class="btns">
+        <button onclick="sendSms()">获取验证码</button>
+        <button class="primary" onclick="verifySms()">短信登录</button>
+      </div>
+      <div id="smsMsg" class="sub" style="margin-top:6px"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>运行状态</h2>
+    <div class="row"><span class="k">账号</span><span class="v" id="stAccount">-</span></div>
+    <div class="row"><span class="k">设备 ID</span><span class="v" id="stDevId">-</span></div>
+    <div class="row"><span class="k">采集代理</span><span class="v" id="stAgent">-</span></div>
+    <div class="row"><span class="k">屏幕</span><span class="v" id="stScreen">-</span></div>
+    <div class="row"><span class="k">内核 WakeLock</span><span class="v" id="stWake">-</span></div>
+    <div class="row"><span class="k">网络监听 (Netlink)</span><span class="v" id="stNetlink">-</span></div>
+    <div class="row"><span class="k">帧计数</span><span class="v" id="stFrames">-</span></div>
+    <div id="stWarn" class="sub" style="color:var(--warn);margin-top:6px"></div>
+  </div>
+
+  <div class="card">
+    <h2>开关设置</h2>
+    <div class="row"><span>允许远程控制</span><label class="switch"><input id="swAllow" type="checkbox" onchange="saveSetting('allow_control',this.checked)"><span class="slider"></span></label></div>
+    <div class="row"><span>锁屏强保活 (WakeLock + WifiLock)</span><label class="switch"><input id="swKeep" type="checkbox" onchange="saveSetting('keep_awake',this.checked)"><span class="slider"></span></label></div>
+    <div class="row"><span>系统音频采集</span><label class="switch"><input id="swAudio" type="checkbox" onchange="saveSetting('audio_enabled',this.checked)"><span class="slider"></span></label></div>
+    <div class="row"><span>剪贴板同步</span><label class="switch"><input id="swClip" type="checkbox" onchange="saveSetting('clipboard_enabled',this.checked)"><span class="slider"></span></label></div>
+    <div class="row"><span>远程终端</span><label class="switch"><input id="swTerm" type="checkbox" onchange="saveSetting('terminal_enabled',this.checked)"><span class="slider"></span></label></div>
+  </div>
+
+  <div class="card">
+    <h2>快捷操作</h2>
+    <div class="btns">
+      <button onclick="doAction('reconnect')">立即重连</button>
+      <button onclick="doAction('restart_agent')">重启采集代理</button>
+      <button onclick="doAction('screen_off')">关闭物理屏</button>
+      <button onclick="doAction('screen_on')">点亮物理屏</button>
+      <button onclick="doAction('disconnect')">断开当前控制</button>
+      <button class="danger" onclick="logout()" id="btnLogout" style="display:none">退出登录</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>运行日志 <button style="float:right;padding:3px 9px;font-size:11px" onclick="loadLogs()">刷新</button></h2>
+    <pre id="logs">加载中…</pre>
+  </div>
+</div>
+<script>
+const API = location.protocol.startsWith('http') && location.host ? '' : 'http://127.0.0.1:18765';
+let qrTimer = null;
+
+async function req(path, opts) {
+  const r = await fetch(API + path, opts);
+  return r.json();
+}
+
+async function refresh() {
+  try {
+    const s = await req('/api/status');
+    document.getElementById('subInfo').textContent = 'v' + s.version + ' · Root 模块 · 锁屏长保活';
+    const b = document.getElementById('onlineBadge');
+    b.textContent = s.online || '离线';
+    b.className = 'badge ' + (s.online === '在线' ? 'ok' : (s.online && s.online.includes('重连') ? 'warn' : ''));
+    document.getElementById('loginCard').style.display = s.logged_in ? 'none' : 'block';
+    document.getElementById('btnLogout').style.display = s.logged_in ? 'inline-block' : 'none';
+    document.getElementById('stAccount').textContent = s.account_name || '未登录';
+    document.getElementById('stDevId').textContent = s.device_id || '-';
+    const ag = s.agent || {};
+    document.getElementById('stAgent').textContent = ag.connected ? ('已连接 (uid=' + ag.uid + ', pid=' + ag.pid + ')') : ('未连接' + (ag.last_error ? ' · ' + ag.last_error : ''));
+    const d = ag.display || {};
+    document.getElementById('stScreen').textContent = d.width + '×' + d.height + ' @' + d.fps + 'Hz' + (ag.screen_off ? ' (物理屏已关)' : '');
+    const k = s.keepalive || {};
+    document.getElementById('stWake').textContent = k.kernel_wakelock_held ? '已持有' : (k.kernel_wakelock_supported ? '未持有' : '内核不支持(仅框架锁)');
+    document.getElementById('stNetlink').textContent = k.netlink_active ? ('运行中 (事件 ' + k.netlink_events + ')') : '未启动';
+    document.getElementById('stFrames').textContent = '视频 ' + (ag.video_frames || 0) + ' / 音频 ' + (ag.audio_blocks || 0) + ' / 重启 ' + (ag.restarts || 0);
+    document.getElementById('stWarn').textContent = s.warning || '';
+    const c = s.config || {};
+    document.getElementById('swAllow').checked = !!c.allow_control;
+    document.getElementById('swKeep').checked = !!c.keep_awake;
+    document.getElementById('swAudio').checked = !!c.audio_enabled;
+    document.getElementById('swClip').checked = !!c.clipboard_enabled;
+    document.getElementById('swTerm').checked = !!c.terminal_enabled;
+  } catch (e) {
+    document.getElementById('onlineBadge').textContent = '服务未响应';
+    document.getElementById('onlineBadge').className = 'badge warn';
+  }
+}
+
+async function saveSetting(key, val) {
+  await req('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ [key]: val }) });
+  refresh();
+}
+
+async function doAction(action) {
+  await req('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) });
+  setTimeout(refresh, 400);
+}
+
+async function startQr() {
+  await req('/api/login/qr/start', { method: 'POST' });
+  document.getElementById('qrBox').style.display = 'block';
+  if (qrTimer) clearInterval(qrTimer);
+  qrTimer = setInterval(async () => {
+    const q = await req('/api/login/qr/status');
+    document.getElementById('qrStatus').textContent = q.error ? q.error : q.status;
+    if (q.svg) document.getElementById('qrSvg').innerHTML = q.svg;
+    if (!q.active) {
+      clearInterval(qrTimer);
+      qrTimer = null;
+      refresh();
+    }
+  }, 1000);
+}
+
+async function sendSms() {
+  const mobile = document.getElementById('mobile').value.trim();
+  const r = await req('/api/login/sms/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ country: '86', mobile }) });
+  document.getElementById('smsMsg').textContent = r.ok ? '验证码已发送' : (r.error || '发送失败');
+}
+
+async function verifySms() {
+  const mobile = document.getElementById('mobile').value.trim();
+  const code = document.getElementById('smsCode').value.trim();
+  const r = await req('/api/login/sms/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ country: '86', mobile, code }) });
+  document.getElementById('smsMsg').textContent = r.ok ? '登录成功' : (r.error || '登录失败');
+  refresh();
+}
+
+async function logout() {
+  await req('/api/logout', { method: 'POST' });
+  refresh();
+}
+
+async function loadLogs() {
+  try {
+    const r = await req('/api/logs');
+    const el = document.getElementById('logs');
+    el.textContent = (r.lines || []).slice(-200).join('\n') || '暂无日志';
+    el.scrollTop = el.scrollHeight;
+  } catch {}
+}
+
+refresh();
+loadLogs();
+setInterval(refresh, 3000);
+setInterval(loadLogs, 6000);
+</script>
+</body>
+</html>

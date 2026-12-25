@@ -277,7 +277,10 @@ fn decode_settings(bytes: Option<&[u8]>) -> Result<Settings> {
 pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
     let (config_directory, default_directory) = files::directories()?;
     std::fs::create_dir_all(&config_directory).context("创建日志设置目录")?;
+    #[cfg(not(target_os = "android"))]
     let config = dunce::canonicalize(&config_directory)?.join("logging.json");
+    #[cfg(target_os = "android")]
+    let config = std::fs::canonicalize(&config_directory)?.join("logging.json");
     let (observed, settings, error) = match read_settings(&config) {
         Ok(bytes) => match decode_settings(bytes.as_deref()) {
             Ok(settings) => (bytes, settings, None),
@@ -312,7 +315,10 @@ pub fn init(level: Option<&str>, path: Option<&Path>) -> Result<LoggingGuard> {
         .unwrap_or(default_directory);
     std::fs::create_dir_all(&directory).context("创建日志目录")?;
     // Resolve MSIX/AppData virtualization and shell-incompatible verbatim prefixes.
+    #[cfg(not(target_os = "android"))]
     let directory = dunce::canonicalize(&directory).context("解析实际日志目录")?;
+    #[cfg(target_os = "android")]
+    let directory = std::fs::canonicalize(&directory).context("解析实际日志目录")?;
     let explicit_file = explicit_file.map(|path| directory.join(path.file_name().unwrap()));
     let session = std::env::var("OPENUUYC_LOG_SESSION")
         .ok()

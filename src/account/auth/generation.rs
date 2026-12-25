@@ -2,7 +2,7 @@
 use super::{SecretEntry, credential_store_lock, identity_account_name, session_account_name};
 use crate::account::edition::Edition;
 use anyhow::{Context, Result};
-use keyring::Error;
+use super::secret::Error;
 use std::sync::{LazyLock, Mutex};
 
 const SERVICE: &str = super::SERVICE;

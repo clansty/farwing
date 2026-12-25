@@ -590,10 +590,13 @@ pub(super) fn ensure(
     }
     // 合成器接不住就别去惊动内核（见 `compositor::ensure_available`）。
     crate::platform::display::compositor::ensure_available()?;
+    #[cfg(target_os = "linux")]
     ensure!(
         openuuyc_vkms::installed(),
         "没有安装虚拟显示器辅助程序（openuuyc-vkms）"
     );
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("当前平台不支持虚拟显示器兜底屏");
     let record = store::read::<Record>(&path()?)?.unwrap_or(Record {
         width: width.clamp(2, 16384),
         height: height.clamp(2, 16384),

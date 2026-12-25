@@ -244,5 +244,6 @@ pub(crate) struct FrameTiming {
     pub encode_finished: std::time::Instant,
 }
 
+#[cfg(not(target_os = "android"))]
 pub(crate) mod nvenc;
 pub(crate) mod rate;

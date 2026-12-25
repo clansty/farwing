@@ -700,6 +700,10 @@ async fn connect_socket(request: Request<()>, tls: Arc<rustls::ClientConfig>) ->
     let tcp = timeout(IO_STAGE_TIMEOUT, TcpStream::connect(addresses.as_slice()))
         .await
         .context("signaling TCP connect timed out")??;
+    // 锁屏/NAT 老化防护：开启 TCP keepalive（20s 空闲后每 10s 探测，3 次失败断连），
+    // 防止运营商或路由器静默回收半开连接导致信令长期假在线。
+    #[cfg(unix)]
+    configure_tcp_keepalive(&tcp);
     let name = rustls::pki_types::ServerName::try_from(host)
         .context("invalid signaling TLS server name")?;
     let connector = tokio_rustls::TlsConnector::from(tls);
@@ -716,4 +720,33 @@ async fn connect_socket(request: Request<()>, tls: Arc<rustls::ClientConfig>) ->
         "signaling WebSocket handshake completed"
     );
     Ok(socket)
+}
+
+#[cfg(unix)]
+fn configure_tcp_keepalive(stream: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let one: libc::c_int = 1;
+    let idle: libc::c_int = 20;
+    let intvl: libc::c_int = 10;
+    let cnt: libc::c_int = 3;
+    let set = |level: libc::c_int, opt: libc::c_int, val: &libc::c_int| unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            (val as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    };
+    set(libc::IPPROTO_TCP, libc::TCP_NODELAY, &one);
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, &one);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle);
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &intvl);
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &cnt);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = (idle, intvl, cnt);
 }

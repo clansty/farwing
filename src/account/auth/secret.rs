@@ -1,9 +1,47 @@
 //! Shared account records in portable and explicitly installed modes.
 use crate::platform::host_service::vault;
-use keyring::{Entry, Error};
+#[cfg(not(target_os = "android"))]
+pub(crate) use keyring::{Entry, Error};
+
+/// Android 被控端无桌面钥匙环，全部凭据直接落在 root 私有保管库目录（0700/0600）。
+#[cfg(target_os = "android")]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("credential entry not found")]
+    NoEntry,
+    #[error("no default credential store")]
+    NoDefaultStore,
+    #[error("credential store error: {0}")]
+    PlatformFailure(Box<dyn std::error::Error + Send + Sync>),
+}
+
+#[cfg(target_os = "android")]
+pub(crate) struct Entry {
+    key: String,
+}
+
+#[cfg(target_os = "android")]
+impl Entry {
+    pub fn new(service: &str, account: &str) -> Result<Self, Error> {
+        Ok(Self {
+            key: vault::key(service, account),
+        })
+    }
+    pub fn get_secret(&self) -> Result<Vec<u8>, Error> {
+        vault::read(&self.key)
+            .map_err(failure)?
+            .ok_or(Error::NoEntry)
+    }
+    pub fn set_secret(&self, bytes: &[u8]) -> Result<(), Error> {
+        vault::write(&self.key, Some(bytes)).map_err(failure)
+    }
+    pub fn delete_credential(&self) -> Result<(), Error> {
+        vault::write(&self.key, None).map_err(failure)
+    }
+}
 
 pub(crate) struct SecretEntry {
-    /// 用户钥匙环条目；Linux 登录界面服务没有用户会话总线，不打开钥匙环。
+    /// 用户钥匙环条目；Linux 登录界面服务与 Android 被控端没有用户会话总线，不打开钥匙环。
     local: Option<Entry>,
     key: String,
 }
@@ -12,7 +50,8 @@ fn failure(error: anyhow::Error) -> Error {
 }
 impl SecretEntry {
     pub fn new(service: &str, account: &str) -> Result<Self, Error> {
-        let keyring = !cfg!(target_os = "linux") || !vault::applies().map_err(failure)?;
+        let keyring = !cfg!(target_os = "android")
+            && (!cfg!(target_os = "linux") || !vault::applies().map_err(failure)?);
         Ok(Self {
             local: keyring.then(|| Entry::new(service, account)).transpose()?,
             key: vault::key(service, account),

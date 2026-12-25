@@ -1,0 +1,23 @@
+//! Android Root 被控端平台后端（Magisk / KernelSU / APatch 模块 + capture-agent.dex）。
+pub(crate) mod agent;
+pub(crate) mod audio_thread;
+pub(crate) mod capture;
+pub(crate) mod cursor_shape;
+pub(crate) mod deadline;
+pub(crate) mod device_profile;
+pub(crate) mod display;
+pub(crate) mod display_hdr;
+pub(crate) mod encoder;
+pub(crate) mod file_locations;
+pub(crate) mod host_service;
+pub(crate) mod keepalive;
+pub(crate) mod loopback;
+pub(crate) mod notifications;
+pub(crate) mod power_request;
+pub(crate) mod privacy_screen;
+pub(crate) mod system_power;
+pub(crate) mod terminal;
+pub(crate) mod transfer;
+pub(crate) mod virtual_audio;
+pub(crate) mod virtual_display;
+pub(crate) mod wol;

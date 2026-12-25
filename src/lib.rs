@@ -4,6 +4,9 @@ pub const APP_NAME: &str = "OpenUUYC";
 pub(crate) const VIEWER_TITLE_PREFIX: &str = "OpenUUYC — ";
 
 pub mod account;
+#[cfg(target_os = "android")]
+pub mod android_daemon;
+#[cfg(not(target_os = "android"))]
 pub mod application;
 pub mod diagnostics;
 pub mod features;
@@ -13,10 +16,13 @@ pub mod protocol;
 pub mod session;
 pub mod transport;
 
+#[cfg(not(target_os = "android"))]
 pub mod plugins;
+#[cfg(not(target_os = "android"))]
 mod ui;
 
 /// 本机自测用：同一进程里既开观看又开终端，验证两者共用一条房间 socket。
+#[cfg(not(target_os = "android"))]
 pub async fn debug_dual_probe(
     edition: account::edition::Edition,
     alias: &str,

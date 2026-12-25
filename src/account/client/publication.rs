@@ -269,7 +269,7 @@ async fn synchronize(
     let receipt = tokio::task::spawn_blocking(move || -> Result<Option<Receipt>> {
         match reader.get_secret() {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(crate::account::auth::SecretError::NoEntry) => Ok(None),
             Err(_) => bail!("wallpaper receipt could not be read"),
         }
     })

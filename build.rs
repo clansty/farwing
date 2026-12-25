@@ -1,10 +1,15 @@
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let windows = target_os == "windows";
+    let android = target_os == "android";
     assert!(
-        windows || target_os == "linux",
-        "OpenUUYC supports Windows and Linux; {target_os} has no platform backend"
+        windows || target_os == "linux" || android,
+        "OpenUUYC supports Windows, Linux and Android; {target_os} has no platform backend"
     );
+    if android {
+        // Android 被控端不使用 NetEq 音频解码播放和桌面字体。
+        return;
+    }
     if windows {
         println!("cargo:rerun-if-changed=assets/windows.rc");
         println!("cargo:rerun-if-changed=assets/windows.manifest");

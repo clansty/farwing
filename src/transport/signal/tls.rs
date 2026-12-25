@@ -76,12 +76,20 @@ impl ServerCertVerifier for RoomServiceVerifier {
 }
 
 pub(super) fn client_config(endpoints: &[String]) -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    #[cfg(target_os = "android")]
+    {
+        for der in crate::transport::load_android_ca_ders() {
+            let _ = roots.add(CertificateDer::from(der));
+        }
+    }
     let certificates = rustls_native_certs::load_native_certs();
-    if certificates.certs.is_empty() {
+    if !certificates.certs.is_empty() {
+        roots.add_parsable_certificates(certificates.certs);
+    }
+    if roots.is_empty() {
         bail!("no native TLS root certificates: {:?}", certificates.errors);
     }
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(certificates.certs);
     let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
         .build()
         .context("create signaling certificate verifier")?;

@@ -39,13 +39,17 @@ use std::time::{Duration, Instant};
 /// the permission is even considered. The check sits here rather than in
 /// [`Session::open`] so the pty itself stays usable by tests that run as root.
 pub(crate) fn unavailable() -> Option<&'static str> {
+    if cfg!(target_os = "android") {
+        // Android Root 模块本就以 UID 0 守护运行。
+        return None;
+    }
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     (unsafe { libc::geteuid() } == 0).then_some("以 root 运行时不提供终端")
 }
 
-/// 能不能报出前台命令。只有 Linux 的 `/proc/<pid>/stat` 给了前台进程组。
+/// 能不能报出前台命令。只有 Linux/Android 的 `/proc/<pid>/stat` 给了前台进程组。
 pub(crate) fn foreground_supported() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "android"))
 }
 
 /// The shell a terminal emulator would start on this system.
@@ -59,6 +63,8 @@ pub(crate) fn default_shell() -> String {
 /// `$SHELL` is usually set, but a service environment need not have it.
 #[cfg(target_os = "linux")]
 const DEFAULT_SHELL: &str = "/bin/bash";
+#[cfg(target_os = "android")]
+const DEFAULT_SHELL: &str = "/system/bin/sh";
 /// macOS has defaulted to zsh for the interactive shell since Catalina.
 #[cfg(target_os = "macos")]
 const DEFAULT_SHELL: &str = "/bin/zsh";
@@ -166,7 +172,7 @@ impl Session {
         };
         let (master, slave) = open_pair()?;
         // SAFETY: the descriptor is open and `size` is a live winsize.
-        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as libc::c_ulong, &size) } != 0
+        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) } != 0
         {
             return Err(std::io::Error::last_os_error()).context("设置 pty 尺寸失败");
         }
@@ -205,7 +211,7 @@ impl Session {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::ioctl(slave_raw, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 for fd in 0..3 {
@@ -340,7 +346,7 @@ impl Session {
         let applied = unsafe {
             libc::ioctl(
                 self.master.as_raw_fd(),
-                libc::TIOCSWINSZ as libc::c_ulong,
+                libc::TIOCSWINSZ as _,
                 &size,
             )
         };
@@ -556,7 +562,7 @@ fn open_pair() -> Result<(OwnedFd, OwnedFd)> {
 /// Linux offers the reentrant `ptsname_r`; macOS only has `ptsname`, which
 /// writes a static buffer. The macOS branch copies out of that buffer under a
 /// mutex so two sessions opening at once cannot read each other's name.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn slave_path(master: RawFd) -> Result<std::ffi::CString> {
     let mut name = [0 as libc::c_char; 128];
     // SAFETY: `name` is writable for its full length, which is what we pass,

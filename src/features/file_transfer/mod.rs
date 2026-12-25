@@ -8,8 +8,147 @@ pub(crate) mod import;
 pub(crate) mod paths;
 mod storage;
 pub(crate) use storage::Store;
+#[cfg(not(target_os = "android"))]
 pub(crate) mod service;
+#[cfg(target_os = "android")]
+pub(crate) mod service {
+    use super::protocol::{FileEntry, FileInfo};
+    use anyhow::Result;
+    use serde::{Deserialize, Serialize};
+    use std::path::PathBuf;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) enum Direction {
+        Upload,
+        Download,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(crate) enum TaskState {
+        Queued,
+        Running,
+        Paused,
+        Failed,
+        Done,
+        Cancelled,
+        Skipped,
+    }
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(crate) struct PartialFile {
+        pub info: FileInfo,
+        pub target: String,
+        pub done: bool,
+        pub skipped: bool,
+    }
+    #[derive(Clone, Serialize, Deserialize)]
+    pub(crate) struct Record {
+        pub key: String,
+        pub direction: Direction,
+        pub source: String,
+        pub destination: String,
+        pub policy: i32,
+        pub state: TaskState,
+        pub error: Option<String>,
+        pub total: u64,
+        #[serde(default)]
+        pub confirmed: u64,
+        pub folder: String,
+        pub files: Vec<FileInfo>,
+        pub partial: Vec<PartialFile>,
+        pub local_root: Option<PathBuf>,
+        pub initialized: bool,
+        pub started: bool,
+    }
+    impl Record {
+        pub(super) fn completed_bytes(&self) -> u64 {
+            if self.state == TaskState::Done {
+                self.total
+            } else {
+                self.partial
+                    .iter()
+                    .filter(|p| p.done || p.skipped)
+                    .map(|p| p.info.size)
+                    .sum()
+            }
+        }
+    }
+    #[derive(Clone, Default)]
+    pub(crate) struct Repository;
+    impl Repository {
+        pub fn save(&self, _record: &Record) -> Result<()> {
+            Ok(())
+        }
+        pub fn report(&self, _error: String) {}
+        pub fn transferred(&self, _key: &str) -> u64 {
+            0
+        }
+        pub fn progress(&self, _key: &str, _bytes: u64, _finished: bool) {}
+    }
+    pub(crate) fn join_remote(parent: &str, name: &str) -> String {
+        let base = parent.trim_end_matches(['/', '\\']);
+        if base.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{base}/{name}")
+        }
+    }
+    pub(super) fn local_list(path: &str) -> Result<Vec<FileEntry>> {
+        if path == ":/" {
+            let mut entries = vec![FileEntry {
+                entry_type: 3,
+                name: "文件系统 (/)".into(),
+                full_path: "/".into(),
+                icon_type: "disk".into(),
+                ..Default::default()
+            }];
+            entries.extend(
+                crate::platform::file_locations::known_folders()
+                    .into_iter()
+                    .map(|(path, name, icon)| FileEntry {
+                        entry_type: 0,
+                        name: name.into(),
+                        full_path: path.to_string_lossy().into_owned(),
+                        icon_type: icon.into(),
+                        ..Default::default()
+                    }),
+            );
+            return Ok(entries);
+        }
+        let root = super::storage::canonical_dir(std::path::Path::new(path))?;
+        let mut entries = vec![];
+        for e in std::fs::read_dir(root)? {
+            let e = e?;
+            let m = std::fs::symlink_metadata(e.path())?;
+            let link = super::storage::is_link(&m);
+            let icon_type = if m.is_dir() {
+                String::new()
+            } else {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| format!(".{s}"))
+                    .unwrap_or_default()
+            };
+            entries.push(FileEntry {
+                entry_type: if m.is_dir() {
+                    if link { 2 } else { 0 }
+                } else if link {
+                    5
+                } else {
+                    4
+                },
+                name: e.file_name().to_string_lossy().into_owned(),
+                size: m.len(),
+                modified_time: super::storage::modified(&m),
+                full_path: e.path().to_string_lossy().into_owned(),
+                icon_type,
+                ..Default::default()
+            });
+        }
+        Ok(entries)
+    }
+}
 mod tasks;
+#[cfg(not(target_os = "android"))]
 pub(crate) mod ui;
 /// 把远端文件系统挂成本地卷（FUSE），只有 Linux 有实现，Windows 目标不编译。
 #[cfg(target_os = "linux")]

@@ -1,12 +1,40 @@
 //! Native diagnostic transfer over the existing low-priority BINARY channel.
 //! No remote paths or arbitrary file requests are accepted.
+#[cfg(not(target_os = "android"))]
 mod controller;
 mod host;
+#[cfg(not(target_os = "android"))]
 pub(crate) mod service;
 use super::bundle;
 use anyhow::{Result, ensure};
 use bytes::Bytes;
+#[cfg(not(target_os = "android"))]
 pub(crate) use controller::{Controller, Phase, Snapshot};
+#[cfg(target_os = "android")]
+#[derive(Clone, Default)]
+pub(crate) struct ChannelSink;
+#[cfg(target_os = "android")]
+impl ChannelSink {
+    pub(crate) fn handle_message(&self, _data: &[u8]) {}
+    pub(crate) fn handle_close(&self) {}
+}
+#[cfg(target_os = "android")]
+#[derive(Clone, Default)]
+pub(crate) struct Controller;
+#[cfg(target_os = "android")]
+impl Controller {
+    pub(crate) fn attach(
+        &self,
+        _channel: &std::sync::Arc<webrtc::data_channel::RTCDataChannel>,
+    ) -> ChannelSink {
+        ChannelSink
+    }
+    pub(crate) fn bind(&self, _channel: &std::sync::Arc<webrtc::data_channel::RTCDataChannel>) {}
+    pub(crate) fn receive(&self, _bytes: &[u8]) -> bool {
+        false
+    }
+    pub(crate) fn close(&self) {}
+}
 pub(crate) use host::attach as attach_host;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, MutexGuard};

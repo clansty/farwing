@@ -12,6 +12,10 @@ autobins = false
 name = "OpenUUYC"
 path = "src/main.rs"
 
+[[bin]]
+name = "openuuyc-android"
+path = "src/bin/openuuyc_android.rs"
+
 # `cargo deb` (Linux only): the .deb the Linux workflow builds.
 [package.metadata.deb]
 name = "openuuyc"
@@ -76,18 +80,12 @@ crossbeam-queue = "0.3.14"
 cpal = "0.18.2"
 clap = { version = "4.6.7", features = ["derive"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-dunce = "1.0"
-egui = { version = "0.36.1", default-features = false, features = ["bytemuck"] }
+# 桌面端独有依赖已移至 [target.'cfg(not(target_os = "android"))'.dependencies]
 flate2 = "1.1.10"
 futures-util = "0.3.34"
 goog_cc = { path = "vendor/goog_cc" }
-# NVENC hardware encoding for the host role (driver library loaded at run time).
-openuuyc-nvenc-sys = { path = "vendor/nvenc-sys" }
 hmac = "0.12.1"
 hyper = { version = "1.11.1", default-features = false }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
-keyring = "4.1.6"
-keyring-core = "=1.0.0"
 kcp = { path = "vendor/kcp" }
 opusic-c = "1.6.1"
 qrcode = { version = "0.14.1", default-features = false }
@@ -113,13 +111,7 @@ url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4", "v5"] }
 webrtc = { path = "vendor/webrtc" }
 webrtc-srtp = "0.17.2"
-yuv = "0.8.17"
-object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
-openuuyc-plugin-api = { path = "plugins/sdk" }
-libloading = "0.8.9"
 openuuyc-codec = { path = "crates/codec" }
-egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 zip = { version = "8.6.0", default-features = false, features = ["zstd"] }
 regex = "1.13.1"
 
@@ -134,6 +126,24 @@ cc = "1.2"
 embed-resource = "3.0.11"
 epaint_default_fonts = "=0.36.1"
 flate2 = "1.1.10"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.18.2"
+egui = { version = "0.36.1", default-features = false, features = ["bytemuck"] }
+egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+keyring = "4.1.6"
+keyring-core = "=1.0.0"
+openuuyc-nvenc-sys = { path = "vendor/nvenc-sys" }
+openuuyc-plugin-api = { path = "plugins/sdk" }
+object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
+libloading = "0.8.9"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
+yuv = "0.8.17"
+dunce = "1.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 openuuyc-bootstrap = { path = "crates/bootstrap" }

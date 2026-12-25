@@ -316,7 +316,11 @@ pub(super) fn local_path(value: &str) -> Result<PathBuf> {
 pub(super) fn canonical_dir(p: &Path) -> Result<PathBuf> {
     ensure!(p.is_absolute(), "请选择完整本地目录");
     ensure!(not_link(p)?.is_dir(), "本地路径不是目录");
-    Ok(dunce::canonicalize(p)?)
+    #[cfg(not(target_os = "android"))]
+    let out = dunce::canonicalize(p)?;
+    #[cfg(target_os = "android")]
+    let out = std::fs::canonicalize(p)?;
+    Ok(out)
 }
 fn underneath(path: &Path, root: &Path) -> bool {
     let a = path
@@ -348,8 +352,12 @@ fn check_handle(f: &File, root: &Path) -> Result<()> {
     #[cfg(not(windows))]
     let actual = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))
         .context("无法核对文件实际位置")?;
+    #[cfg(not(target_os = "android"))]
+    let simplified = dunce::simplified(&actual);
+    #[cfg(target_os = "android")]
+    let simplified = actual.as_path();
     ensure!(
-        underneath(dunce::simplified(&actual), root),
+        underneath(simplified, root),
         "文件实际位置超出已选择目录"
     );
     Ok(())
@@ -359,7 +367,10 @@ pub(super) fn scan(
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String, Vec<FileInfo>)> {
     let m = not_link(source)?;
+    #[cfg(not(target_os = "android"))]
     let source = dunce::canonicalize(source)?;
+    #[cfg(target_os = "android")]
+    let source = std::fs::canonicalize(source)?;
     let folder = if m.is_dir() {
         source
             .file_name()

@@ -2,7 +2,19 @@
 pub(crate) mod agent;
 #[cfg(windows)]
 mod frame;
+#[cfg(not(target_os = "android"))]
 mod send;
+#[cfg(target_os = "android")]
+mod send {
+    use anyhow::{Result, bail};
+    pub(super) struct Sender;
+    impl Sender {
+        pub(super) fn new() -> Result<Self> {
+            bail!("Android 暂不支持拖放发送")
+        }
+        pub(super) fn update(&mut self, _cb: &crate::features::clipboard::Clipboard, _enabled: bool) {}
+    }
+}
 mod wake;
 
 use crate::features::clipboard::Clipboard;

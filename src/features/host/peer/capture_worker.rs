@@ -949,7 +949,9 @@ pub(super) fn capture_loop(
             }
             size
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "android")]
+        let size = (frame.width, frame.height);
+        #[cfg(not(any(windows, target_os = "android")))]
         let size = output_size(frame.width, frame.height, wanted.quality);
         // 采集源可能刚被换掉（GDI↔DXGI 恢复），设备要按这一帧所属的采集源取。
         let (source_adapter, source_handle) = {

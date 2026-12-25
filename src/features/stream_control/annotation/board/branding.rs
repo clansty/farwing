@@ -2,7 +2,21 @@
 //! Draw RPC accepts strokes rather than text/images, so the header uses simple
 //! filled system-font lettering and the application's linked-screen logo.
 use super::*;
+#[cfg(not(target_os = "android"))]
 use crate::ui::theme;
+#[cfg(target_os = "android")]
+mod theme {
+    pub const ANNOTATION_BRAND_TILE: [u8; 3] = [16, 20, 26];
+    pub const ANNOTATION_BRAND_PADDING: f32 = 24.0;
+    pub const ANNOTATION_BRAND_LOGO_SIZE: f32 = 56.0;
+    pub const ANNOTATION_BRAND_TITLE_SIZE: f32 = 26.0;
+    pub const ANNOTATION_BRAND_INFO_SIZE: f32 = 13.0;
+    pub const ANNOTATION_BRAND_GAP: f32 = 16.0;
+    pub const ANNOTATION_BRAND_BLUE: [u8; 3] = [67, 145, 255];
+    pub const ANNOTATION_BRAND_WHITE: [u8; 3] = [231, 235, 242];
+    pub const ANNOTATION_BRAND_ON_LIGHT: [[u8; 3]; 2] = [[45, 58, 76], [104, 119, 137]];
+    pub const ANNOTATION_BRAND_ON_DARK: [[u8; 3]; 2] = [[223, 231, 241], [153, 174, 191]];
+}
 
 type Path = Vec<[f32; 2]>;
 

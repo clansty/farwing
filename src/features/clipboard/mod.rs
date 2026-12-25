@@ -1,24 +1,27 @@
 //! Device-scoped clipboard RPC with a process-wide platform adapter.
 pub(crate) mod drag;
 mod formats;
-#[cfg(not(windows))]
-#[path = "fuse_linux.rs"]
-mod fuse;
 #[cfg(windows)]
 mod native;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[path = "native_linux.rs"]
 mod native;
+#[cfg(target_os = "android")]
+#[path = "native_android.rs"]
+mod native;
 mod protocol;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[path = "watch_linux.rs"]
 mod watch;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[path = "x11_offer_linux.rs"]
 mod x11_offer;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[path = "x11_read_linux.rs"]
 mod x11_read;
+#[cfg(target_os = "linux")]
+#[path = "fuse_linux.rs"]
+mod fuse;
 use anyhow::{Result, anyhow, bail, ensure};
 pub(crate) use native::{FileOffer, FileSummary};
 use prost::Message;

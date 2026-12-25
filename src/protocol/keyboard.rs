@@ -1,8 +1,10 @@
 //! UU Windows peers consume VKs; Mac peers pass native key codes directly to CGEvent.
 use serde_json::{Value, json};
+#[cfg(not(target_os = "android"))]
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 /// 将 winit 物理按键转换为 Windows 虚拟键码（供跨平台输入转发共用）。
+#[cfg(not(target_os = "android"))]
 pub(crate) fn physical_virtual_key(key: PhysicalKey) -> Option<u16> {
     let PhysicalKey::Code(code) = key else {
         return None;
@@ -10,6 +12,7 @@ pub(crate) fn physical_virtual_key(key: PhysicalKey) -> Option<u16> {
     virtual_key(code)
 }
 
+#[cfg(not(target_os = "android"))]
 #[allow(clippy::too_many_lines, reason = "One arm per key on the keyboard.")]
 pub(crate) const fn virtual_key(code: KeyCode) -> Option<u16> {
     Some(match code {

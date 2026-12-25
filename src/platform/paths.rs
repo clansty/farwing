@@ -15,7 +15,14 @@ pub(crate) fn local_app_data() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        std::env::var_os("OPENUUYC_DATA_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| Some(PathBuf::from("/data/adb/openuuyc")))
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)

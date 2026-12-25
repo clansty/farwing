@@ -1,6 +1,6 @@
 //! Per-account, per-publisher viewing choices; never remote physical modes.
 use anyhow::{Context, Result, bail};
-use keyring::{Entry, Error};
+use crate::account::auth::secret::{Entry, Error};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

@@ -1,7 +1,11 @@
+#[cfg(not(target_os = "android"))]
 use std::ffi::c_void;
+#[cfg(not(target_os = "android"))]
 use std::ptr::NonNull;
 
-use anyhow::{Result, ensure};
+#[cfg(not(target_os = "android"))]
+use anyhow::ensure;
+use anyhow::Result;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -15,6 +19,7 @@ pub(crate) struct Statistics {
     pub target_ms: u32,
 }
 
+#[cfg(not(target_os = "android"))]
 unsafe extern "C" {
     fn ou_neteq_create() -> *mut c_void;
     fn ou_neteq_destroy(receiver: *mut c_void);
@@ -33,10 +38,13 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(not(target_os = "android"))]
 pub(crate) struct Receiver(NonNull<c_void>);
 // One owner on the audio callback thread; no pointers or sample slices escape.
+#[cfg(not(target_os = "android"))]
 unsafe impl Send for Receiver {}
 
+#[cfg(not(target_os = "android"))]
 impl Receiver {
     pub fn new() -> Result<Self> {
         NonNull::new(unsafe { ou_neteq_create() })
@@ -71,8 +79,33 @@ impl Receiver {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl Drop for Receiver {
     fn drop(&mut self) {
         unsafe { ou_neteq_destroy(self.0.as_ptr()) };
+    }
+}
+
+/// Android 被控端不链接 C++ NetEq，仅保留纯 Rust 占位实现。
+#[cfg(target_os = "android")]
+pub(crate) struct Receiver;
+
+#[cfg(target_os = "android")]
+impl Receiver {
+    pub fn new() -> Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn insert(&mut self, _data: &[u8], _timestamp: u32, _sequence: u16) -> bool {
+        false
+    }
+
+    pub fn block(
+        &mut self,
+        output: &mut [f32; super::BLOCK * 2],
+        _stats: &mut Statistics,
+    ) -> Result<()> {
+        output.fill(0.0);
+        Ok(())
     }
 }

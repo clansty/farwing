@@ -350,6 +350,7 @@ pub(super) fn convert(data: Vec<u8>, f: &Format, platform: i32, outbound: bool) 
                 result
             }
         }
+        #[cfg(not(target_os = "android"))]
         "public.tiff" => {
             let (bytes, kind) = if outbound {
                 (dib_to_bmp(&data)?, image::ImageFormat::Bmp)

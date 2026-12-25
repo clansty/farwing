@@ -1,0 +1,6 @@
+id=openuuyc_host
+name=OpenUUYC Android Host
+version=v1.2.0
+versionCode=120
+author=OpenUUYC
+description=基于 OpenUUYC 协议的 Android Root 被控守护进程，支持锁屏长保活、硬编投屏、多指触控、系统内录、远程终端与 WebUI 控制。

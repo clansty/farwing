@@ -5,8 +5,14 @@ use anyhow::{Result, ensure};
 /// The largest wallpaper file read for the card.
 pub(crate) const MAXIMUM_FILE: u64 = 64 * 1024 * 1024;
 
+#[cfg(target_os = "android")]
+pub(crate) fn card(_bytes: Vec<u8>, _logo: bool) -> Result<Vec<u8>> {
+    anyhow::bail!("Android 被控端不合成桌面壁纸卡片")
+}
+
 /// Decodes a wallpaper image and composes the 16:9 JPEG device card.
 /// `logo` 决定卡片上叠不叠程序图标，纯属本机偏好，与平台无关。
+#[cfg(not(target_os = "android"))]
 pub(crate) fn card(bytes: Vec<u8>, logo: bool) -> Result<Vec<u8>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
@@ -22,6 +28,7 @@ pub(crate) fn card(bytes: Vec<u8>, logo: bool) -> Result<Vec<u8>> {
     compose(decoded, logo)
 }
 
+#[cfg(not(target_os = "android"))]
 fn compose(decoded: image::DynamicImage, logo: bool) -> Result<Vec<u8>> {
     // Device cards use 16:9: crop centrally without stretching the source.
     // Use integer 16x9 units so both the crop and output have the exact ratio.
