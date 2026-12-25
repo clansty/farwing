@@ -791,6 +791,22 @@ pub(super) fn capture_loop(
             }
             continue;
         }
+        #[cfg(target_os = "android")]
+        {
+            let (out_w, out_h) = output_size(screen.width, screen.height, wanted.quality);
+            let target_size =
+                crate::media::geometry::fit_size(out_w, out_h, wanted.maximum);
+            desktop
+                .as_mut()
+                .context("缺少采集源")?
+                .ensure_video_started(
+                    wanted.format.codec,
+                    target_size,
+                    wanted.fps,
+                    initial_peak,
+                    keyframe_due,
+                )?;
+        }
         let captured = desktop.as_mut().context("缺少采集源")?.next(
             wait_ms,
             wanted.quality,

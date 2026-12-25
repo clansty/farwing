@@ -117,6 +117,9 @@ pub(crate) struct Desktop {
     pub cursor: Option<super::cursor_shape::Snapshot>,
     display_watch: tokio::sync::watch::Receiver<agent::DisplaySnapshot>,
     last_dims: (u32, u32, u32),
+    started_video: Option<(u8, u32, u32, u32)>,
+    last_agent_restarts: u64,
+    last_keyframe_req: Option<Instant>,
 }
 
 impl Desktop {
@@ -136,7 +139,60 @@ impl Desktop {
             cursor: None,
             display_watch: agent::subscribe_display(),
             last_dims: (snap.width, snap.height, snap.rotation),
+            started_video: None,
+            last_agent_restarts: agent::status_snapshot().restarts,
+            last_keyframe_req: None,
         })
+    }
+
+    /// 在 `next()` 取帧前由采集线程调用，避免 `Desktop` 等第一帧、`Encoder` 又等第一帧才启动编码的死锁。
+    pub(crate) fn ensure_video_started(
+        &mut self,
+        codec: crate::media::encoding::Codec,
+        size: (u32, u32),
+        fps: u32,
+        bitrate: u32,
+        keyframe_due: bool,
+    ) -> Result<()> {
+        if !agent::is_connected() {
+            return Ok(());
+        }
+        let codec_id = match codec {
+            crate::media::encoding::Codec::H265 => 2u8,
+            _ => 1u8,
+        };
+        let safe_fps = fps.clamp(15, 120);
+        let safe_bitrate = bitrate.clamp(200_000, 30_000_000);
+        let restarts = agent::status_snapshot().restarts;
+        let key = (codec_id, size.0, size.1, safe_fps);
+        if self.started_video != Some(key) || self.last_agent_restarts != restarts {
+            agent::start_video(
+                codec_id,
+                size.0 as i32,
+                size.1 as i32,
+                safe_fps as i32,
+                safe_bitrate as i32,
+            )?;
+            self.started_video = Some(key);
+            self.last_agent_restarts = restarts;
+            self.last_keyframe_req = None;
+            tracing::info!(
+                codec_id,
+                width = size.0,
+                height = size.1,
+                fps = safe_fps,
+                bitrate = safe_bitrate,
+                "已启动 Android 视频编码"
+            );
+        } else if keyframe_due
+            && self
+                .last_keyframe_req
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+        {
+            let _ = agent::request_keyframe();
+            self.last_keyframe_req = Some(Instant::now());
+        }
+        Ok(())
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -184,6 +240,7 @@ impl Desktop {
                 self.screen.height = snap.height;
                 self.screen.fps = snap.fps;
                 self.generation = self.generation.wrapping_add(1);
+                self.started_video = None;
                 tracing::info!(?dims, gen = self.generation, "Android 屏幕尺寸/旋转变化");
                 return Ok(None);
             }

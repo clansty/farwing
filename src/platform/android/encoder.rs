@@ -79,19 +79,12 @@ impl Encoder {
         rate: Rate,
         color: Color,
     ) -> Result<Self> {
-        let codec_id = match format.codec {
-            Codec::H265 => 2u8,
-            Codec::H264 => 1u8,
-            Codec::Av1 => bail!("Android 被控端暂不支持 AV1 硬件编码"),
-        };
+        if matches!(format.codec, Codec::Av1) {
+            bail!("Android 被控端暂不支持 AV1 硬件编码");
+        }
+        // 视频编码启停统一由 Desktop::ensure_video_started / Desktop::drop 管理，
+        // 避免首帧到达创建 Encoder 时误重启正在运行的 MediaCodec。
         let target_bps = rate.target.clamp(200_000, 30_000_000);
-        agent::start_video(
-            codec_id,
-            size.0 as i32,
-            size.1 as i32,
-            rate.fps.clamp(15, 120) as i32,
-            target_bps as i32,
-        )?;
         Ok(Self {
             backend,
             format,
@@ -199,11 +192,5 @@ impl Encoder {
             format,
             color: self.color.space(None),
         }])
-    }
-}
-
-impl Drop for Encoder {
-    fn drop(&mut self) {
-        let _ = agent::stop_video();
     }
 }
