@@ -14,7 +14,9 @@ pub(crate) fn probe(
     _is_active: impl Fn() -> bool,
 ) -> Result<Vec<Capability>> {
     let snap = agent::display();
-    let max_edge = snap.width.max(snap.height).max(1920);
+    let max_edge = snap.width.max(snap.height);
+    // 能力上限需覆盖 UU 协议「原画」校验的 3840x2160 档位（实际编码尺寸仍受物理分辨率限制，不会超采）。
+    let max_cap = (max_edge.max(3840), max_edge.max(2160));
     let mut caps = Vec::new();
     // 优先上报 HEVC/H.264 硬件编码；使用 Backend::Intel（codec_impl=2, hardware）以兼容官方控端。
     if (snap.hw_caps & agent::CAP_HEVC_HW) != 0 {
@@ -26,7 +28,7 @@ pub(crate) fn probe(
                 chroma: 1,
                 depth: 8,
             },
-            maximum: (max_edge, max_edge),
+            maximum: max_cap,
         });
     }
     caps.push(Capability {
@@ -37,7 +39,7 @@ pub(crate) fn probe(
             chroma: 1,
             depth: 8,
         },
-        maximum: (max_edge, max_edge),
+        maximum: max_cap,
     });
     Ok(caps)
 }
