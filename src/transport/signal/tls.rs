@@ -80,7 +80,7 @@ pub(super) fn client_config(endpoints: &[String]) -> Result<Arc<rustls::ClientCo
     #[cfg(target_os = "android")]
     {
         for der in crate::transport::load_android_ca_ders() {
-            let _ = roots.add(CertificateDer::from(der));
+            let _ = roots.add(CertificateDer::from(der.clone()));
         }
     }
     let certificates = rustls_native_certs::load_native_certs();

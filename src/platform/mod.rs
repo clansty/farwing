@@ -1,5 +1,6 @@
 //! Native OS/driver implementations. Product policy belongs to sessions/features.
 //! Select the real backend here; no placeholder implementations for future OSes.
+pub(crate) mod file_lock;
 #[cfg(windows)]
 pub(crate) mod windows;
 #[cfg(windows)]

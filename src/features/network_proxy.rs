@@ -141,7 +141,7 @@ pub async fn speed_test(url: &str, proxy: Option<&str>, megabytes: usize, rounds
     let body = vec![0x5au8; megabytes.max(1) * 1024 * 1024];
     println!("目标 {url}，每轮上传 {} MiB，共 {rounds} 轮", megabytes.max(1));
     for (label, proxied) in [("直连", false), ("SOCKS5", true)] {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = crate::transport::http_client()
             .timeout(Duration::from_secs(120))
             .no_proxy();
         if proxied {

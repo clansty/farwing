@@ -538,7 +538,8 @@ fn credential_store_lock(filename: &str) -> Result<std::fs::File> {
     let lock = options
         .open(directory.join(filename))
         .context("open session coordination lock")?;
-    lock.lock().context("lock session credential transaction")?;
+    crate::platform::file_lock::lock_exclusive(&lock)
+        .context("lock session credential transaction")?;
     Ok(lock)
 }
 

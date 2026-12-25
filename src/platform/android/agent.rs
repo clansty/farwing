@@ -449,8 +449,24 @@ fn spawn_agent_process(dex_path: &Path, uds_name: &str, as_shell_uid: bool) -> R
         .stderr(Stdio::piped());
     if as_shell_uid {
         // Android 12+ 的 REMOTE_SUBMIX 与 ClipboardManager 对 com.android.shell (UID 2000) 有专门白名单，
-        // 反而经常拒绝 UID 0；失败时外层守护循环会自动回退 UID 0。
-        cmd.gid(2000).uid(2000);
+        // 反而经常拒绝 UID 0；必须在 setgid/setuid 之前调用 setgroups（std 的 uid()/gid() 会在 pre_exec 之前执行）。
+        const SHELL_GROUPS: [libc::gid_t; 12] = [
+            2000, 1004, 1007, 1011, 1015, 1028, 3001, 3002, 3003, 3006, 3009, 3011,
+        ];
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setgroups(SHELL_GROUPS.len() as _, SHELL_GROUPS.as_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setgid(2000) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(2000) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     cmd.spawn()
         .with_context(|| format!("启动 app_process (uid={}) 失败", if as_shell_uid { 2000 } else { 0 }))
@@ -461,6 +477,23 @@ fn kill_child(h: &HubInner) {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+fn stage_dex_for_shell(src: &Path) -> Result<PathBuf> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dst = PathBuf::from("/data/local/tmp/openuuyc-capture-agent.dex");
+    let tmp = PathBuf::from("/data/local/tmp/openuuyc-capture-agent.dex.tmp");
+    std::fs::copy(src, &tmp).with_context(|| format!("复制 DEX 到 {} 失败", tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    if let Ok(c_path) = CString::new(tmp.as_os_str().as_bytes()) {
+        // 设为 shell:shell 避免 /data/adb(0700 root:root) 导致 UID 2000 读取 DEX 报 EACCES。
+        unsafe { libc::chown(c_path.as_ptr(), 2000, 2000) };
+    }
+    std::fs::rename(&tmp, &dst).with_context(|| format!("重命名 DEX 到 {} 失败", dst.display()))?;
+    Ok(dst)
 }
 
 fn supervisor_loop() {
@@ -489,20 +522,26 @@ fn supervisor_loop() {
             continue;
         }
 
-        // 确保权限允许 UID 2000 读取 DEX
-        if try_shell_uid {
-            let _ = std::process::Command::new("chmod")
-                .args(["644", &dex_path.to_string_lossy()])
-                .status();
-        }
+        // UID 2000 无法穿越 /data/adb(0700 root:root)，启动 shell Agent 前先原子复制到 /data/local/tmp。
+        let launch_dex = if try_shell_uid {
+            match stage_dex_for_shell(&dex_path) {
+                Ok(p) => p,
+                Err(error) => {
+                    tracing::warn!(%error, "复制 DEX 到 /data/local/tmp 失败，改用原路径");
+                    dex_path.clone()
+                }
+            }
+        } else {
+            dex_path.clone()
+        };
 
         tracing::info!(
-            dex = %dex_path.display(),
+            dex = %launch_dex.display(),
             uds = %uds_name,
             uid = if try_shell_uid { 2000 } else { 0 },
             "正在启动 Android 采集代理"
         );
-        let child = match spawn_agent_process(&dex_path, &uds_name, try_shell_uid) {
+        let child = match spawn_agent_process(&launch_dex, &uds_name, try_shell_uid) {
             Ok(mut c) => {
                 if let Some(stderr) = c.stderr.take() {
                     std::thread::Builder::new()
@@ -520,7 +559,7 @@ fn supervisor_loop() {
             }
             Err(error) => {
                 *lock(&h.last_error) = Some(format!("{error:#}"));
-                tracing::warn!(%error, "启动 Agent 失败");
+                tracing::warn!(error = %format!("{error:#}"), "启动 Agent 失败");
                 try_shell_uid = !try_shell_uid;
                 std::thread::sleep(Duration::from_secs(2));
                 continue;

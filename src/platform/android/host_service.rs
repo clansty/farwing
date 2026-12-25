@@ -151,7 +151,7 @@ pub(crate) fn reserve_presence(device: &str) -> Result<Option<PresenceReservatio
         .create(true)
         .truncate(false)
         .open(dir.join(name))?;
-    match file.try_lock() {
+    match crate::platform::file_lock::try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(PresenceReservation { _file: file })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),

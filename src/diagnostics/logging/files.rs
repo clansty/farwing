@@ -63,7 +63,7 @@ fn state_directory(directory: &Path) -> io::Result<PathBuf> {
 
 fn rotation_lock(directory: &Path) -> io::Result<File> {
     let file = open_lease(&directory.join(".state/rotation.lock"))?;
-    file.lock()?;
+    crate::platform::file_lock::lock_exclusive(&file)?;
     Ok(file)
 }
 
@@ -235,7 +235,7 @@ impl Writer {
         let file = create(&path, true).context("打开日志文件")?;
         let lease = if stem.is_some() {
             let lease = open_lease(&directory.join(".state").join(format!("{launch_stem}.lock")))?;
-            lease.lock_shared().context("锁定当前日志租约")?;
+            crate::platform::file_lock::lock_shared(&lease).context("锁定当前日志租约")?;
             Some(lease)
         } else {
             None
@@ -468,7 +468,7 @@ fn prune(directory: &Path) -> io::Result<()> {
         let Ok(lease) = OpenOptions::new().read(true).write(true).open(&lease_path) else {
             continue;
         };
-        let inactive = lease.try_lock().is_ok();
+        let inactive = crate::platform::file_lock::try_lock_exclusive(&lease).is_ok();
         if !inactive && segment.parse::<u32>().unwrap() == current_sequence(directory, stem)? {
             continue;
         }
