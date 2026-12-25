@@ -385,6 +385,7 @@ impl Encoder {
                 encoded.push(Encoded {
                     data,
                     keyframe: (*self.packet).flags & (ff::AV_PKT_FLAG_KEY as i32) != 0,
+                    rotation: 0,
                     timestamp_100ns,
                     is_new: true,
                     timing: None,

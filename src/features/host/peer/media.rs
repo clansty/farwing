@@ -394,6 +394,7 @@ impl Worker {
                             e.uri.as_str(),
                             "http://www.webrtc.org/experiments/rtp-hdrext/color-space"
                                 | "http://www.webrtc.org/experiments/rtp-hdrext/video-timing"
+                                | "urn:3gpp:video-orientation"
                         )
                     })
                     .cloned()
@@ -410,6 +411,7 @@ impl Worker {
                             e.uri.as_str(),
                             "http://www.webrtc.org/experiments/rtp-hdrext/color-space"
                                 | "http://www.webrtc.org/experiments/rtp-hdrext/video-timing"
+                                | "urn:3gpp:video-orientation"
                                 | crate::transport::rtc::VIDEO_CAPTURE_STALL_MS_URI
                         )
                     })
@@ -504,6 +506,7 @@ impl Worker {
                 let mut ext_is_new = None::<u8>;
                 let mut ext_playout_delay = None::<u8>;
                 let mut ext_color_space = None::<u8>;
+                let mut ext_orientation = None::<u8>;
                 for ext in &extensions {
                     let id = ext.id as u8;
                     match ext.uri.as_str() {
@@ -529,6 +532,7 @@ impl Worker {
                         "http://www.webrtc.org/experiments/rtp-hdrext/color-space" => {
                             ext_color_space = Some(id)
                         }
+                        "urn:3gpp:video-orientation" => ext_orientation = Some(id),
                         _ => {}
                     }
                 }
@@ -601,6 +605,12 @@ impl Worker {
                     }
                     if let Some(id) = ext_color_space.filter(|_| is_last) {
                         set_ext(id, color.clone());
+                    }
+                    if let Some(id) = ext_orientation.filter(|_| is_last) {
+                        // 与 official_receiver 的 UU 反向约定保持一致：
+                        // 接收端按 (360 - cvo * 90) % 360 还原主控端顺时针旋转角度。
+                        let cvo = ((360 - (frame.rotation % 360)) / 90) as u8 & 0x03;
+                        set_ext(id, Bytes::copy_from_slice(&[cvo]));
                     }
                     match tokio::select! { _=send_cancel.cancelled()=>break, result=track.write(frame.format, packet)=>result }
                     {

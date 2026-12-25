@@ -1136,6 +1136,7 @@ impl Active {
                 || (self.format.codec == Codec::Av1
                     && crate::media::av1::parameters(&self.buffer[start..end]).is_some()
                     && stream.FrameType & v::MFX_FRAMETYPE_I as u16 != 0),
+            rotation: 0,
             timestamp_100ns: output_time,
             is_new: true,
             timing: None,

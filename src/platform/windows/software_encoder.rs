@@ -128,6 +128,7 @@ impl Encoder {
             .map(|p| Encoded {
                 data: p.data,
                 keyframe: p.keyframe,
+                rotation: 0,
                 timestamp_100ns: p.timestamp_100ns,
                 is_new: true,
                 timing: None,

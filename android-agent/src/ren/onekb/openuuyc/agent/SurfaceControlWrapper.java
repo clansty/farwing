@@ -145,14 +145,16 @@ public final class SurfaceControlWrapper {
             Surface surface,
             Rect sourceRect,
             Rect destRect,
-            int layerStack
+            int layerStack,
+            int orientation
     ) throws Exception {
+        int safeOrientation = orientation & 3;
         if (useTransaction && transactionClass != null) {
             Object tx = null;
             try {
                 tx = transactionClass.getConstructor().newInstance();
                 txSetDisplaySurface.invoke(tx, displayToken, surface);
-                txSetDisplayProjection.invoke(tx, displayToken, 0, sourceRect, destRect);
+                txSetDisplayProjection.invoke(tx, displayToken, safeOrientation, sourceRect, destRect);
                 txSetDisplayLayerStack.invoke(tx, displayToken, layerStack);
                 txApply.invoke(tx);
                 return;
@@ -170,7 +172,7 @@ public final class SurfaceControlWrapper {
             scClass.getMethod("setDisplaySurface", IBinder.class, Surface.class)
                     .invoke(null, displayToken, surface);
             scClass.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class)
-                    .invoke(null, displayToken, 0, sourceRect, destRect);
+                    .invoke(null, displayToken, safeOrientation, sourceRect, destRect);
             scClass.getMethod("setDisplayLayerStack", IBinder.class, int.class)
                     .invoke(null, displayToken, layerStack);
         } finally {

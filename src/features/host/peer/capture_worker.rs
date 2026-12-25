@@ -300,6 +300,17 @@ pub(super) fn capture_loop(
             (screen.width, screen.height),
             wanted.maximum,
         );
+        #[cfg(target_os = "android")]
+        let budget_size = {
+            // Android 竖屏会经 SurfaceControl 硬件旋转 90° 以横屏分辨率编码再配合 CVO 还原，
+            // 因此码率预算也按横屏尺寸计算，避免被误砍到 608x1080 的 1/3。
+            let landscape = (
+                screen.width.max(screen.height),
+                screen.width.min(screen.height),
+            );
+            crate::media::geometry::fit_size(landscape.0, landscape.1, wanted.maximum)
+        };
+        #[cfg(not(target_os = "android"))]
         let budget_size =
             crate::media::geometry::fit_size(screen.width, screen.height, wanted.maximum);
         let automatic_mode = tier_policy.as_ref().is_some_and(|p| p.is_automatic());
@@ -793,9 +804,15 @@ pub(super) fn capture_loop(
         }
         #[cfg(target_os = "android")]
         {
-            let (out_w, out_h) = output_size(screen.width, screen.height, wanted.quality);
-            let target_size =
-                crate::media::geometry::fit_size(out_w, out_h, wanted.maximum);
+            // 竖屏屏幕通过 SurfaceControl 旋转 90° CW 编为横屏 1920x1080（或随画质降档 1280x720），
+            // 再通过 RTP CVO 通知主控端逆向旋转 270° 还原竖屏，充分利用编码器分辨率与码率预算。
+            let (enc_src, proj_orientation) = if screen.height > screen.width {
+                ((screen.height, screen.width), 1u8)
+            } else {
+                ((screen.width, screen.height), 0u8)
+            };
+            let (out_w, out_h) = output_size(enc_src.0, enc_src.1, wanted.quality);
+            let target_size = crate::media::geometry::fit_size(out_w, out_h, wanted.maximum);
             desktop
                 .as_mut()
                 .context("缺少采集源")?
@@ -804,6 +821,7 @@ pub(super) fn capture_loop(
                     target_size,
                     wanted.fps,
                     initial_peak,
+                    proj_orientation,
                     keyframe_due,
                 )?;
         }
@@ -897,9 +915,14 @@ pub(super) fn capture_loop(
         }
         let delivered_at = Instant::now();
         let frame = if let Some(frame) = uncacheable {
+            // Android 侧帧已由 MediaCodec 硬编完成（帧率已由 KEY_MAX_FPS_TO_ENCODER 控制），
+            // 不能在 cadence 层静默丢弃 P 帧导致 DPB 参考链断裂和关键帧风暴。
+            #[cfg(not(target_os = "android"))]
             if !cadence.take(delivered_at) {
                 continue;
             }
+            #[cfg(target_os = "android")]
+            let _ = cadence.take(delivered_at);
             frame
         } else {
             let Some(mut frame) = cached.clone() else {
@@ -931,12 +954,16 @@ pub(super) fn capture_loop(
         // Do not fabricate bandwidth by clamping it back to a quality floor.
         let codec_minimum = crate::features::host::parameters::MIN_ENCODER_RATE;
         if peak < codec_minimum {
+            #[cfg(target_os = "android")]
+            need_keyframe(&keyframe, "android_preencoded_drop");
             continue;
         }
         let (media_rate, discard_frame) =
             admission.next(peak, codec_minimum, transport.cwnd_ratio());
         if discard_frame {
             metrics.admission_drops += 1;
+            #[cfg(target_os = "android")]
+            need_keyframe(&keyframe, "android_preencoded_drop");
             continue;
         }
         // 发送队列满时在编码前就把这一帧丢掉，而不是编完了再丢：编完再丢会丢掉
@@ -945,6 +972,8 @@ pub(super) fn capture_loop(
         anyhow::ensure!(!sender.is_closed(), "画面发送队列已关闭");
         if sender.capacity() == 0 {
             metrics.send_drops += 1;
+            #[cfg(target_os = "android")]
+            need_keyframe(&keyframe, "android_preencoded_drop");
             continue;
         }
         // 以帧自己为准：后端重建（换屏、换光标设置）之后可能没切回来，也可能这一帧

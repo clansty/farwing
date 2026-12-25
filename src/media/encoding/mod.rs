@@ -231,6 +231,7 @@ impl Rate {
 pub(crate) struct Encoded {
     pub data: Vec<u8>,
     pub keyframe: bool,
+    pub rotation: u16,
     pub timestamp_100ns: i64,
     pub is_new: bool,
     pub timing: Option<FrameTiming>,

@@ -1367,6 +1367,7 @@ fn maximum_header(
                 "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time" => 3,
                 "urn:ietf:params:rtp-hdrext:toffset" => 3,
                 "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => 13,
+                "urn:3gpp:video-orientation" => 1,
                 crate::transport::rtc::VIDEO_CAPTURE_STALL_MS_URI => 2,
                 _ => return None,
             };

@@ -64,6 +64,7 @@ impl Default for DisplaySnapshot {
 pub(crate) struct EncodedVideoPacket {
     pub codec: u8,
     pub keyframe: bool,
+    pub rotation: u16,
     pub width: u32,
     pub height: u32,
     pub pts_us: i64,
@@ -90,6 +91,7 @@ type ClipboardCallback = Arc<dyn Fn(String) + Send + Sync>;
 struct VideoSlot {
     queue: std::collections::VecDeque<EncodedVideoPacket>,
     closed: bool,
+    waiting_keyframe: bool,
 }
 
 struct HubInner {
@@ -112,7 +114,9 @@ struct HubInner {
     stop_flag: AtomicBool,
     restart_signal: AtomicBool,
     child: Mutex<Option<Child>>,
-    active_video_cfg: Mutex<Option<(u8, i32, i32, i32, i32)>>,
+    active_video_cfg: Mutex<Option<(u8, i32, i32, i32, i32, u8)>>,
+    last_keyframe_ms: AtomicU64,
+    mono_origin: Instant,
 }
 
 static HUB: OnceLock<Arc<HubInner>> = OnceLock::new();
@@ -128,8 +132,9 @@ fn hub() -> &'static Arc<HubInner> {
             display_rx,
             video: (
                 Mutex::new(VideoSlot {
-                    queue: std::collections::VecDeque::with_capacity(8),
+                    queue: std::collections::VecDeque::with_capacity(16),
                     closed: false,
+                    waiting_keyframe: false,
                 }),
                 std::sync::Condvar::new(),
             ),
@@ -148,6 +153,8 @@ fn hub() -> &'static Arc<HubInner> {
             restart_signal: AtomicBool::new(false),
             child: Mutex::new(None),
             active_video_cfg: Mutex::new(None),
+            last_keyframe_ms: AtomicU64::new(0),
+            mono_origin: Instant::now(),
         })
     })
 }
@@ -253,7 +260,9 @@ pub(crate) fn last_clipboard() -> String {
 
 pub(crate) fn clear_video_queue() {
     let (mutex, _) = &hub().video;
-    lock(mutex).queue.clear();
+    let mut slot = lock(mutex);
+    slot.queue.clear();
+    slot.waiting_keyframe = false;
 }
 
 pub(crate) fn next_video_packet(timeout: Duration) -> Option<EncodedVideoPacket> {
@@ -292,14 +301,23 @@ fn send_frame(cmd: u8, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn start_video(codec: u8, width: i32, height: i32, fps: i32, bitrate_bps: i32) -> Result<()> {
-    *lock(&hub().active_video_cfg) = Some((codec, width, height, fps, bitrate_bps));
-    let mut buf = [0u8; 17];
+pub(crate) fn start_video(
+    codec: u8,
+    width: i32,
+    height: i32,
+    fps: i32,
+    bitrate_bps: i32,
+    proj_orientation: u8,
+) -> Result<()> {
+    let orient = proj_orientation & 3;
+    *lock(&hub().active_video_cfg) = Some((codec, width, height, fps, bitrate_bps, orient));
+    let mut buf = [0u8; 18];
     buf[0] = codec;
     buf[1..5].copy_from_slice(&width.to_be_bytes());
     buf[5..9].copy_from_slice(&height.to_be_bytes());
     buf[9..13].copy_from_slice(&fps.to_be_bytes());
     buf[13..17].copy_from_slice(&bitrate_bps.to_be_bytes());
+    buf[17] = orient;
     send_frame(CMD_START_VIDEO, &buf)
 }
 
@@ -317,6 +335,19 @@ pub(crate) fn set_bitrate(bitrate_bps: i32) -> Result<()> {
 }
 
 pub(crate) fn request_keyframe() -> Result<()> {
+    let h = hub();
+    let now_ms = h.mono_origin.elapsed().as_millis() as u64 + 1;
+    let prev = h.last_keyframe_ms.load(Ordering::Acquire);
+    // 400ms 节流，防止 IDR 尚未产出前连续轰炸关键帧请求。
+    if prev != 0 && now_ms.saturating_sub(prev) < 400 {
+        return Ok(());
+    }
+    if h.last_keyframe_ms
+        .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
     send_frame(CMD_REQUEST_KEYFRAME, &[])
 }
 
@@ -617,8 +648,8 @@ fn supervisor_loop() {
         }
         set_keep_awake(super::keepalive::is_enabled());
         // 若连接断开前已有视频采集会话，重连后自动恢复
-        if let Some((c, w, hh, fps, br)) = *lock(&h.active_video_cfg) {
-            let _ = start_video(c, w, hh, fps, br);
+        if let Some((c, w, hh, fps, br, orient)) = *lock(&h.active_video_cfg) {
+            let _ = start_video(c, w, hh, fps, br, orient);
         }
 
         let _ = read_agent_stream(h, stream);
@@ -673,7 +704,9 @@ fn read_agent_stream(h: &HubInner, mut stream: UnixStream) -> Result<()> {
             }
             EVT_VIDEO_FRAME if len > 14 => {
                 let codec = buf[0];
-                let keyframe = (buf[1] & 1) != 0;
+                let flags = buf[1];
+                let keyframe = (flags & 1) != 0;
+                let rotation = u16::from((flags >> 1) & 0x03) * 90;
                 let width = u16::from_be_bytes([buf[2], buf[3]]) as u32;
                 let height = u16::from_be_bytes([buf[4], buf[5]]) as u32;
                 let pts_us = i64::from_be_bytes(buf[6..14].try_into().unwrap());
@@ -682,6 +715,7 @@ fn read_agent_stream(h: &HubInner, mut stream: UnixStream) -> Result<()> {
                 let pkt = EncodedVideoPacket {
                     codec,
                     keyframe,
+                    rotation,
                     width,
                     height,
                     pts_us,
@@ -689,17 +723,31 @@ fn read_agent_stream(h: &HubInner, mut stream: UnixStream) -> Result<()> {
                     received_at: Instant::now(),
                 };
                 let (m, cv) = &h.video;
-                let mut slot = lock(m);
-                // 保持队列极浅以降低端到端延迟；若堆积超过 6 帧且新帧为关键帧则丢旧保新
-                if slot.queue.len() >= 6 {
+                let mut need_idr = false;
+                {
+                    let mut slot = lock(m);
                     if pkt.keyframe {
-                        slot.queue.clear();
+                        // 收到关键帧立即重置等待状态；若队列积压则只保留最新关键帧以压低延迟。
+                        if slot.queue.len() >= 16 {
+                            slot.queue.clear();
+                        }
+                        slot.waiting_keyframe = false;
+                        slot.queue.push_back(pkt);
+                        cv.notify_one();
+                    } else if slot.waiting_keyframe {
+                        // 等待关键帧期间丢弃所有依赖已失效参考链的 P 帧。
+                    } else if slot.queue.len() >= 16 {
+                        // 绝不 pop_front() 丢掉队头帧，否则队列内后继 P 帧会集体花屏。
+                        slot.waiting_keyframe = true;
+                        need_idr = true;
                     } else {
-                        slot.queue.pop_front();
+                        slot.queue.push_back(pkt);
+                        cv.notify_one();
                     }
                 }
-                slot.queue.push_back(pkt);
-                cv.notify_one();
+                if need_idr {
+                    let _ = request_keyframe();
+                }
             }
             EVT_AUDIO_PCM if len > 6 => {
                 let sr = i32::from_be_bytes(buf[0..4].try_into().unwrap()).max(8000) as u32;

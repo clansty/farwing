@@ -636,6 +636,7 @@ impl Session {
                 color: self.color.space(None),
                 data: bytes,
                 keyframe: is_idr,
+                rotation: 0,
                 is_new: true,
                 timing: None,
                 timestamp_100ns: bitstream

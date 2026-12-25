@@ -447,12 +447,13 @@ public final class AgentMain {
                         int h = bb.getInt();
                         int fps = bb.getInt();
                         int bitrate = bb.getInt();
+                        int projOrientation = (len >= 18) ? (bb.get() & 0xFF) : 0;
                         refreshDisplayInfo();
                         if (w <= 0 || h <= 0) {
                             w = displayW;
                             h = displayH;
                         }
-                        boolean started = videoEncoder.start(codecType, w, h, fps, bitrate, displayW, displayH, displayLayerStack);
+                        boolean started = videoEncoder.start(codecType, w, h, fps, bitrate, displayW, displayH, displayLayerStack, projOrientation);
                         if (started) {
                             videoStreamingActive = true;
                             if (keepAwakeEnabled) {
@@ -652,10 +653,10 @@ public final class AgentMain {
         sendFrame(EVT_DISPLAY_INFO, bb.array());
     }
 
-    private static void sendVideoFrame(int codecType, boolean keyframe, int w, int h, long ptsUs, byte[] annexB) {
+    private static void sendVideoFrame(int codecType, boolean keyframe, int viewerRotCode, int w, int h, long ptsUs, byte[] annexB) {
         ByteBuffer bb = ByteBuffer.allocate(14 + annexB.length);
         bb.put((byte) codecType);
-        bb.put((byte) (keyframe ? 1 : 0));
+        bb.put((byte) ((keyframe ? 1 : 0) | ((viewerRotCode & 0x03) << 1)));
         bb.putShort((short) w);
         bb.putShort((short) h);
         bb.putLong(ptsUs);

@@ -117,7 +117,7 @@ pub(crate) struct Desktop {
     pub cursor: Option<super::cursor_shape::Snapshot>,
     display_watch: tokio::sync::watch::Receiver<agent::DisplaySnapshot>,
     last_dims: (u32, u32, u32),
-    started_video: Option<(u8, u32, u32, u32)>,
+    started_video: Option<(u8, u32, u32, u32, u8)>,
     last_agent_restarts: u64,
     last_keyframe_req: Option<Instant>,
 }
@@ -152,6 +152,7 @@ impl Desktop {
         size: (u32, u32),
         fps: u32,
         bitrate: u32,
+        proj_orientation: u8,
         keyframe_due: bool,
     ) -> Result<()> {
         if !agent::is_connected() {
@@ -163,8 +164,9 @@ impl Desktop {
         };
         let safe_fps = fps.clamp(15, 120);
         let safe_bitrate = bitrate.clamp(200_000, 30_000_000);
+        let orient = proj_orientation & 3;
         let restarts = agent::status_snapshot().restarts;
-        let key = (codec_id, size.0, size.1, safe_fps);
+        let key = (codec_id, size.0, size.1, safe_fps, orient);
         if self.started_video != Some(key) || self.last_agent_restarts != restarts {
             agent::start_video(
                 codec_id,
@@ -172,6 +174,7 @@ impl Desktop {
                 size.1 as i32,
                 safe_fps as i32,
                 safe_bitrate as i32,
+                orient,
             )?;
             self.started_video = Some(key);
             self.last_agent_restarts = restarts;
@@ -182,6 +185,7 @@ impl Desktop {
                 height = size.1,
                 fps = safe_fps,
                 bitrate = safe_bitrate,
+                proj_rotation = u16::from(orient) * 90,
                 "已启动 Android 视频编码"
             );
         } else if keyframe_due

@@ -30,7 +30,7 @@ public final class VideoEncoder {
     private static final byte[] ANNEX_B_START = new byte[]{0, 0, 0, 1};
 
     public interface PacketListener {
-        void onPacket(int codec, boolean keyframe, int width, int height, long ptsUs, byte[] annexB);
+        void onPacket(int codec, boolean keyframe, int viewerRotCode, int width, int height, long ptsUs, byte[] annexB);
     }
 
     private final PacketListener listener;
@@ -43,7 +43,10 @@ public final class VideoEncoder {
     private volatile int activeHeight;
     private volatile int activeFps = 60;
     private volatile int activeBitrate = 4_000_000;
+    private volatile int activeProjOrientation;
+    private volatile int activeViewerRotCode;
     private final AtomicBoolean pendingSync = new AtomicBoolean(false);
+    private volatile long lastEmitNano;
 
     private IBinder displayToken;
     private MediaCodec codec;
@@ -89,12 +92,16 @@ public final class VideoEncoder {
             int bitrateBps,
             int srcWidth,
             int srcHeight,
-            int layerStack
+            int layerStack,
+            int projOrientation
     ) {
         synchronized (lifecycleLock) {
             stopLocked();
-            int alignedW = align16(Math.max(256, outWidth));
-            int alignedH = align16(Math.max(256, outHeight));
+            int safeProj = projOrientation & 3;
+            int viewerRot = (4 - safeProj) & 3;
+            // 优先按 2 对齐保留精确 1920x1080，避免无谓补边成 1088；仅在编码器要求或不支持时退回 align16。
+            int baseW = alignTo(Math.max(256, outWidth), 2);
+            int baseH = alignTo(Math.max(256, outHeight), 2);
             int safeFps = Math.max(15, Math.min(120, fps));
             int safeBitrate = Math.max(200_000, Math.min(30_000_000, bitrateBps));
 
@@ -118,54 +125,88 @@ public final class VideoEncoder {
             MediaCodec created = null;
             Surface surf = null;
             int selectedCodec = CODEC_H264;
+            int selectedW = baseW;
+            int selectedH = baseH;
             for (String mime : mimeOrder) {
                 boolean isHevc = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime);
-                List<String> candidates = findEncoderCandidates(mime, alignedW, alignedH, isHevc);
+                List<String> candidates = findEncoderCandidates(mime, baseW, baseH, isHevc);
                 for (String name : candidates) {
-                    for (boolean lowLatency : new boolean[]{true, false}) {
+                    int candW = baseW;
+                    int candH = baseH;
+                    try {
+                        MediaCodecInfo.CodecCapabilities caps = findCodecCapabilities(name, mime);
+                        if (caps != null && caps.getVideoCapabilities() != null) {
+                            MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+                            int wAlign = Math.max(2, vc.getWidthAlignment());
+                            int hAlign = Math.max(2, vc.getHeightAlignment());
+                            candW = alignTo(baseW, wAlign);
+                            candH = alignTo(baseH, hAlign);
+                            if (!vc.isSizeSupported(candW, candH)) {
+                                candW = alignTo(baseW, 16);
+                                candH = alignTo(baseH, 16);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    // 3 档低延迟降级：2=全开含 KEY_LOW_LATENCY；1=OMX 实时档（不含 KEY_LOW_LATENCY）；0=最小兼容档。
+                    // 避免老旧 OMX 编码器仅因不认 KEY_LOW_LATENCY 而连带丢掉 MAX_B_FRAMES=0 与 PRIORITY=0。
+                    for (int tier : new int[]{2, 1, 0}) {
                         MediaCodec mc = null;
                         Surface s = null;
                         try {
                             mc = (name != null)
                                     ? MediaCodec.createByCodecName(name)
                                     : MediaCodec.createEncoderByType(mime);
-                            MediaFormat fmt = MediaFormat.createVideoFormat(mime, alignedW, alignedH);
+                            MediaFormat fmt = MediaFormat.createVideoFormat(mime, candW, candH);
                             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
                             fmt.setInteger(MediaFormat.KEY_BIT_RATE, safeBitrate);
                             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, safeFps);
-                            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3);
-                            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,
-                                    Math.max(180_000L, 1_000_000L / safeFps));
+                            // 关键帧按需由 RTCP PLI 触发，避免每 3 秒定时 IDR 冲击拥塞控制。
+                            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 300);
+                            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L);
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 fmt.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, safeFps);
                             } else {
                                 fmt.setFloat("max-fps-to-encoder", safeFps);
                             }
-                            if (lowLatency) {
+                            if (tier >= 1) {
                                 fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
                                 fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, safeFps);
+                                }
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                     fmt.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1);
                                 }
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-                                }
+                            }
+                            if (tier >= 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                             }
                             mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                             s = mc.createInputSurface();
+                            // SurfaceControl.setDisplayProjection 的 destRect 在旋转 90°/270° 时处于旋转后的坐标系，
+                            // 需交换宽高传入 (candH, candW)，否则画面会横向拉伸裁切并只占半屏。
+                            boolean swapDest = (safeProj == 1 || safeProj == 3);
+                            Rect destRect = swapDest
+                                    ? new Rect(0, 0, candH, candW)
+                                    : new Rect(0, 0, candW, candH);
                             SurfaceControlWrapper.applyProjection(
                                     displayToken,
                                     s,
                                     new Rect(0, 0, srcWidth, srcHeight),
-                                    new Rect(0, 0, alignedW, alignedH),
-                                    layerStack
+                                    destRect,
+                                    layerStack,
+                                    safeProj
                             );
                             mc.start();
                             created = mc;
                             surf = s;
                             selectedCodec = isHevc ? CODEC_HEVC : CODEC_H264;
-                            AgentMain.log("编码器已启动: " + mc.getName() + " " + alignedW + "x" + alignedH
-                                    + "@" + safeFps + "fps " + (safeBitrate / 1000) + "kbps ll=" + lowLatency);
+                            selectedW = candW;
+                            selectedH = candH;
+                            AgentMain.log("编码器已启动: " + mc.getName() + " " + candW + "x" + candH
+                                    + "@" + safeFps + "fps " + (safeBitrate / 1000) + "kbps tier=" + tier
+                                    + " rot=" + (safeProj * 90));
                             break;
                         } catch (Throwable t) {
                             if (s != null) {
@@ -197,13 +238,16 @@ public final class VideoEncoder {
                 cachedCsd = null;
                 latestCompleteIdr = null;
             }
+            lastEmitNano = 0L;
             codec = created;
             inputSurface = surf;
             activeCodec = selectedCodec;
-            activeWidth = alignedW;
-            activeHeight = alignedH;
+            activeWidth = selectedW;
+            activeHeight = selectedH;
             activeFps = safeFps;
             activeBitrate = safeBitrate;
+            activeProjOrientation = safeProj;
+            activeViewerRotCode = viewerRot;
             running = true;
 
             drainThread = new Thread(this::drainLoop, "OpenUUYCVidDrain");
@@ -240,12 +284,19 @@ public final class VideoEncoder {
             } catch (Exception ignored) {
             }
         }
-        byte[] replay;
-        synchronized (csdLock) {
-            replay = latestCompleteIdr;
-        }
-        if (replay != null && running) {
-            listener.onPacket(activeCodec, true, activeWidth, activeHeight, System.nanoTime() / 1_000L, replay);
+        // 仅在静止屏（距上次出帧超过 150ms）时重放缓存 IDR；动态画面直接让编码器吐新同步帧，
+        // 避免一次 PLI 连发两帧大 IDR 撑爆拥塞控制。
+        long nowNano = System.nanoTime();
+        long prevNano = lastEmitNano;
+        if (prevNano == 0L || (nowNano - prevNano) > 150_000_000L) {
+            byte[] replay;
+            synchronized (csdLock) {
+                replay = latestCompleteIdr;
+            }
+            if (replay != null && running) {
+                lastEmitNano = nowNano;
+                listener.onPacket(activeCodec, true, activeViewerRotCode, activeWidth, activeHeight, nowNano / 1_000L, replay);
+            }
         }
     }
 
@@ -397,11 +448,26 @@ public final class VideoEncoder {
             }
         }
         long ptsUs = info.presentationTimeUs > 0 ? info.presentationTimeUs : (System.nanoTime() / 1_000L);
-        listener.onPacket(c, isKey, activeWidth, activeHeight, ptsUs, packet);
+        lastEmitNano = System.nanoTime();
+        listener.onPacket(c, isKey, activeViewerRotCode, activeWidth, activeHeight, ptsUs, packet);
     }
 
-    private static int align16(int v) {
-        return (v + 8) & ~15;
+    private static int alignTo(int v, int align) {
+        int a = Math.max(2, align);
+        return ((v + (a / 2)) / a) * a;
+    }
+
+    private static MediaCodecInfo.CodecCapabilities findCodecCapabilities(String name, String mime) {
+        if (name == null) return null;
+        try {
+            for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if (info.isEncoder() && name.equals(info.getName())) {
+                    return info.getCapabilitiesForType(mime);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static void writeAnnexB(ByteArrayOutputStream out, byte[] data) {

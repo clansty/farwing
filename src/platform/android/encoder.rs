@@ -182,6 +182,7 @@ impl Encoder {
         Ok(vec![Encoded {
             data: pkt.data.as_ref().clone(),
             keyframe: pkt.keyframe,
+            rotation: pkt.rotation,
             timestamp_100ns,
             is_new: true,
             timing: Some(FrameTiming {

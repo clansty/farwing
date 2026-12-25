@@ -1357,7 +1357,12 @@ pub(crate) fn unavailable() -> Option<&'static str> {
         // 即使主服务以 SYSTEM 身份运行也可安全提供远程终端。
         None
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        // Android 被控端本身就是以 root 守护进程提供远程终端，不走桌面 greeter 限制。
+        crate::platform::terminal::unavailable()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         crate::platform::terminal::unavailable()
             .or_else(|| {

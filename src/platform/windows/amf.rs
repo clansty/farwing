@@ -1108,6 +1108,7 @@ impl Encoder {
                     data
                 },
                 keyframe,
+                rotation: 0,
                 timestamp_100ns: buffer.vt().GetPts.context("AMF GetPts接口缺失")?(
                     buffer.raw(),
                 ),
