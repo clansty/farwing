@@ -677,3 +677,513 @@ impl Pipeline {
         "软件编码"
     }
 }
+
+/// Linux 异步采集编码流水线：无需 Windows 的跨设备 KeyedMutex 共享环，
+/// `Image::DmaBuf` / `Image::Cuda` / `Image::Cpu` 均直接通过单槽最新帧覆盖队列交给独立编码线程。
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_pipeline {
+    use super::*;
+    use crate::features::host::format::Backend;
+    use std::collections::BTreeMap;
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::sync_channel,
+    };
+    use std::thread::JoinHandle;
+
+    pub(crate) struct LinuxJob {
+        pub(crate) frame: capture::Frame,
+        pub(crate) rate: Rate,
+        pub(crate) size: (u32, u32),
+    }
+
+    struct Slot {
+        pending: Option<LinuxJob>,
+        closed: bool,
+    }
+
+    struct Shared {
+        encoded: AtomicU64,
+        encoded_bytes: AtomicU64,
+        keyframes: AtomicU64,
+        forced_keyframes: AtomicU64,
+        unrequested_keyframes: AtomicU64,
+        unknown_keyframes: AtomicU64,
+        keyframe_bytes: AtomicU64,
+        encode_count: AtomicU64,
+        encode_ns: AtomicU64,
+        encode_max_ns: AtomicU64,
+        send_drops: AtomicU64,
+        coalesced: AtomicU64,
+    }
+
+    impl Shared {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                encoded: AtomicU64::new(0),
+                encoded_bytes: AtomicU64::new(0),
+                keyframes: AtomicU64::new(0),
+                forced_keyframes: AtomicU64::new(0),
+                unrequested_keyframes: AtomicU64::new(0),
+                unknown_keyframes: AtomicU64::new(0),
+                keyframe_bytes: AtomicU64::new(0),
+                encode_count: AtomicU64::new(0),
+                encode_ns: AtomicU64::new(0),
+                encode_max_ns: AtomicU64::new(0),
+                send_drops: AtomicU64::new(0),
+                coalesced: AtomicU64::new(0),
+            })
+        }
+    }
+
+    struct Ready {
+        maximum_size: (u32, u32),
+        implementation: i32,
+        path: &'static str,
+        zero_copy_fallback: bool,
+    }
+
+    pub(crate) struct LinuxPipeline {
+        slot: Arc<(Mutex<Slot>, Condvar)>,
+        thread: Option<JoinHandle<()>>,
+        stats: Arc<Shared>,
+        error: Arc<Mutex<Option<String>>>,
+        blacklist_candidate: Arc<AtomicBool>,
+        reconfigure_required: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+        maximum_size: (u32, u32),
+        implementation: i32,
+        path: &'static str,
+        zero_copy_fallback: bool,
+    }
+
+    impl LinuxPipeline {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn new(
+            backend: Backend,
+            hardware: bool,
+            zero_copy: bool,
+            device: capture::Device,
+            size: (u32, u32),
+            format: Format,
+            rate: Rate,
+            color: Color,
+            av1_visible_size: bool,
+            initial_image: capture::Image,
+            sender: tokio::sync::mpsc::Sender<encoder::Encoded>,
+            keyframe: Arc<AtomicBool>,
+            cancel: Arc<AtomicBool>,
+            started: Instant,
+        ) -> Result<Self> {
+            let slot = Arc::new((
+                Mutex::new(Slot {
+                    pending: None,
+                    closed: false,
+                }),
+                Condvar::new(),
+            ));
+            let (ready_tx, ready_rx) = sync_channel(1);
+            let stats = Shared::new();
+            let error = Arc::new(Mutex::new(None));
+            let blacklist_candidate = Arc::new(AtomicBool::new(false));
+            let reconfigure_required = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+
+            let thread_slot = Arc::clone(&slot);
+            let thread_stats = Arc::clone(&stats);
+            let thread_error = Arc::clone(&error);
+            let thread_blacklist = Arc::clone(&blacklist_candidate);
+            let thread_reconfigure = Arc::clone(&reconfigure_required);
+            let thread_finished = Arc::clone(&finished);
+
+            let thread = std::thread::Builder::new()
+                .name("host-encode-linux".into())
+                .spawn(move || {
+                    let result = run(
+                        backend,
+                        hardware,
+                        zero_copy,
+                        device,
+                        size,
+                        format,
+                        rate,
+                        color,
+                        av1_visible_size,
+                        initial_image,
+                        thread_slot,
+                        ready_tx,
+                        sender,
+                        keyframe,
+                        cancel,
+                        started,
+                        thread_stats,
+                    );
+                    if let Err(err) = result {
+                        if err.is::<encoder::ReconfigureRequired>() {
+                            thread_reconfigure.store(true, Ordering::Release);
+                        } else if err.is::<encoder::SwitchCandidate>() {
+                            thread_blacklist.store(true, Ordering::Release);
+                        }
+                        tracing::warn!(%err, "linux host encode pipeline thread stopped");
+                        let mut guard = thread_error
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(format!("{err:#}"));
+                        }
+                    }
+                    thread_finished.store(true, Ordering::Release);
+                })?;
+
+            match ready_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Ok(ready)) => Ok(Self {
+                    slot,
+                    thread: Some(thread),
+                    stats,
+                    error,
+                    blacklist_candidate,
+                    reconfigure_required,
+                    finished,
+                    maximum_size: ready.maximum_size,
+                    implementation: ready.implementation,
+                    path: ready.path,
+                    zero_copy_fallback: ready.zero_copy_fallback,
+                }),
+                Ok(Err(err)) => {
+                    Self::close_slot_static(&slot);
+                    let _ = thread.join();
+                    anyhow::bail!(err)
+                }
+                Err(_) => {
+                    Self::close_slot_static(&slot);
+                    let _ = thread.join();
+                    anyhow::bail!("Linux 编码线程未能启动")
+                }
+            }
+        }
+
+        fn close_slot_static(slot: &Arc<(Mutex<Slot>, Condvar)>) {
+            let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.pending = None;
+            slot.1.notify_all();
+        }
+
+        pub(crate) fn is_finished(&self) -> bool {
+            self.finished.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn zero_copy_fallback(&self) -> bool {
+            self.zero_copy_fallback
+        }
+
+        pub(crate) fn submit(&self, job: LinuxJob) -> Result<()> {
+            if self.is_finished() {
+                anyhow::bail!("编码线程已退出");
+            }
+            // 单槽最新帧覆盖：被挤掉的旧帧立刻在此释放引用，避免囤积 Portal 浅池 dmabuf。
+            let dropped = {
+                let mut guard = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.closed {
+                    anyhow::bail!("编码线程已退出");
+                }
+                let prev = guard.pending.replace(job);
+                self.slot.1.notify_one();
+                prev
+            };
+            if dropped.is_some() {
+                self.stats.coalesced.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn stats(&self) -> Stats {
+            let ns = self.stats.encode_ns.swap(0, Ordering::AcqRel);
+            let count = self.stats.encode_count.swap(0, Ordering::AcqRel);
+            Stats {
+                encoded: self.stats.encoded.swap(0, Ordering::AcqRel),
+                encoded_bytes: self.stats.encoded_bytes.swap(0, Ordering::AcqRel),
+                keyframes: self.stats.keyframes.swap(0, Ordering::AcqRel),
+                forced_keyframes: self.stats.forced_keyframes.swap(0, Ordering::AcqRel),
+                unrequested_keyframes: self.stats.unrequested_keyframes.swap(0, Ordering::AcqRel),
+                unknown_keyframes: self.stats.unknown_keyframes.swap(0, Ordering::AcqRel),
+                keyframe_bytes: self.stats.keyframe_bytes.swap(0, Ordering::AcqRel),
+                encode_count: count,
+                encode_total: Duration::from_nanos(ns),
+                encode_max: Duration::from_nanos(
+                    self.stats.encode_max_ns.swap(0, Ordering::AcqRel),
+                ),
+                send_drops: self.stats.send_drops.swap(0, Ordering::AcqRel),
+                busy: 0,
+                coalesced: self.stats.coalesced.swap(0, Ordering::AcqRel),
+            }
+        }
+
+        pub(crate) fn finish(mut self) -> (Option<String>, bool, bool) {
+            Self::close_slot_static(&self.slot);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let detail = self
+                .error
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            (
+                detail,
+                self.blacklist_candidate.load(Ordering::Acquire),
+                self.reconfigure_required.load(Ordering::Acquire),
+            )
+        }
+
+        pub(crate) fn maximum_size(&self) -> (u32, u32) {
+            self.maximum_size
+        }
+
+        pub(crate) fn implementation(&self) -> i32 {
+            self.implementation
+        }
+
+        pub(crate) fn path(&self) -> &'static str {
+            self.path
+        }
+    }
+
+    impl Drop for LinuxPipeline {
+        fn drop(&mut self) {
+            Self::close_slot_static(&self.slot);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        backend: Backend,
+        hardware: bool,
+        zero_copy: bool,
+        device: capture::Device,
+        size: (u32, u32),
+        format: Format,
+        rate: Rate,
+        color: Color,
+        av1_visible_size: bool,
+        initial_image: capture::Image,
+        slot: Arc<(Mutex<Slot>, Condvar)>,
+        ready: std::sync::mpsc::SyncSender<Result<Ready, String>>,
+        sender: tokio::sync::mpsc::Sender<encoder::Encoded>,
+        keyframe: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        started: Instant,
+        stats: Arc<Shared>,
+    ) -> Result<()> {
+        let mut zero_copy_fallback = false;
+        let created = if hardware {
+            match encoder::Encoder::hardware_format_from_frame(
+                backend,
+                &device,
+                size,
+                format,
+                rate,
+                color,
+                &initial_image,
+            ) {
+                Ok(enc) => Ok(enc),
+                Err(err) if zero_copy => {
+                    tracing::warn!(%err, "零拷贝链路建立失败，退回系统内存");
+                    zero_copy_fallback = true;
+                    encoder::Encoder::hardware_format(backend, &device, size, format, rate, color)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            encoder::Encoder::software_format(&device, size, format, rate)
+        };
+        drop(initial_image);
+
+        let mut active_encoder = match created {
+            Ok(enc) => enc,
+            Err(err) => {
+                let _ = ready.send(Err(format!("{err:#}")));
+                return Err(err);
+            }
+        };
+        let _ = ready.send(Ok(Ready {
+            maximum_size: active_encoder.maximum_size(),
+            implementation: active_encoder.implementation(),
+            path: active_encoder.path(),
+            zero_copy_fallback,
+        }));
+        tracing::info!(
+            size = ?size,
+            ?format,
+            path = active_encoder.path(),
+            "linux host encode pipeline ready"
+        );
+
+        let mut metadata = BTreeMap::new();
+        let mut consecutive_errors = 0u32;
+
+        loop {
+            let job = {
+                let mut guard = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.pending.is_none() && !guard.closed {
+                    guard = slot.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if guard.closed {
+                    break;
+                }
+                guard.pending.take().expect("pending exists")
+            };
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            anyhow::ensure!(!sender.is_closed(), "画面发送队列已关闭");
+            if sender.capacity() == 0 {
+                stats.send_drops.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if active_encoder.configure_rate(job.rate, &cancel)? {
+                keyframe.store(true, Ordering::Release);
+            }
+            let force = keyframe.swap(false, Ordering::AcqRel);
+            let encode_started = Instant::now();
+            let timestamp = (job.frame.captured.duration_since(started).as_nanos() / 100) as i64;
+            metadata.insert(
+                timestamp,
+                (
+                    job.frame.captured,
+                    encode_started,
+                    job.frame.is_new,
+                    job.frame.hdr_metadata,
+                    force,
+                ),
+            );
+            while metadata.len() > 2048 {
+                metadata.pop_first();
+            }
+
+            let encoded = match active_encoder.encode_cancellable(
+                &job.frame.image,
+                timestamp,
+                force,
+                &cancel,
+            ) {
+                Ok(out) => {
+                    consecutive_errors = 0;
+                    out
+                }
+                Err(err) => {
+                    if err.is::<encoder::ReconfigureRequired>()
+                        || err.is::<encoder::SwitchCandidate>()
+                    {
+                        return Err(err);
+                    }
+                    consecutive_errors += 1;
+                    tracing::warn!(%err, consecutive = consecutive_errors, "linux async host encoding failed");
+                    keyframe.store(true, Ordering::Release);
+                    if consecutive_errors >= 10 {
+                        return Err(err);
+                    }
+                    continue;
+                }
+            };
+            let encode_finished = Instant::now();
+            let elapsed_ns = encode_finished
+                .saturating_duration_since(encode_started)
+                .as_nanos() as u64;
+            stats.encode_count.fetch_add(1, Ordering::Relaxed);
+            stats.encode_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+            let _ = stats
+                .encode_max_ns
+                .fetch_max(elapsed_ns, Ordering::Relaxed);
+
+            if force && !encoded.iter().any(|frame| frame.keyframe) {
+                keyframe.store(true, Ordering::Release);
+            }
+
+            for mut frame in encoded {
+                if frame.keyframe
+                    && let Some(actual) = crate::media::video_format::parse_stream_format(
+                        frame.format.codec.media(),
+                        &frame.data,
+                    )
+                {
+                    anyhow::ensure!(
+                        actual.chroma_format_idc == frame.format.chroma
+                            && actual.bit_depth_luma == frame.format.depth
+                            && actual.bit_depth_chroma == frame.format.depth
+                            && (actual.visible_width, actual.visible_height) == job.size,
+                        "编码器实际输出偏离协商格式"
+                    );
+                    if frame.format.codec == crate::features::host::format::Codec::Av1
+                        && !av1_visible_size
+                        && (actual.coded_width, actual.coded_height) != job.size
+                    {
+                        return Err(encoder::SwitchCandidate(format!(
+                            "对端不支持裁剪 AV1 对齐补边（编码 {}×{}，画面 {}×{}）",
+                            actual.coded_width, actual.coded_height, job.size.0, job.size.1
+                        ))
+                        .into());
+                    }
+                }
+                let input = metadata.remove(&frame.timestamp_100ns);
+                let requested_keyframe = input.as_ref().map(|(_, _, _, _, f)| *f);
+                stats.encoded.fetch_add(1, Ordering::Relaxed);
+                stats
+                    .encoded_bytes
+                    .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                if frame.keyframe {
+                    stats.keyframes.fetch_add(1, Ordering::Relaxed);
+                    stats
+                        .keyframe_bytes
+                        .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                    match requested_keyframe {
+                        Some(true) => {
+                            stats.forced_keyframes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Some(false) => {
+                            stats.unrequested_keyframes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        None => {
+                            stats.unknown_keyframes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                if let Some((captured, input_started, is_new, hdr_metadata, _)) = input {
+                    frame.is_new = is_new;
+                    frame.color.hdr_metadata = if frame.color.transfer == 16 {
+                        hdr_metadata
+                    } else {
+                        None
+                    };
+                    frame.timing = Some(encoder::FrameTiming {
+                        captured,
+                        encode_started: input_started,
+                        encode_finished,
+                    });
+                }
+                while metadata
+                    .first_key_value()
+                    .is_some_and(|(&ts, _)| ts < frame.timestamp_100ns)
+                {
+                    metadata.pop_first();
+                }
+                match sender.try_send(frame) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
+                        stats.send_drops.fetch_add(1, Ordering::Relaxed);
+                        keyframe.store(true, Ordering::Release);
+                        drop(frame);
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        anyhow::bail!("画面发送队列已关闭");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

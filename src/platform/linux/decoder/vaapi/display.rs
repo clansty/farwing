@@ -159,6 +159,7 @@ pub(super) struct Pool {
     /// 驱动据此避开 DCC 这类导出去也没法采样的布局），以及解码后是否真的导出。
     pub(super) zero_copy: bool,
     surfaces: Vec<Option<Surface<()>>>,
+    next_surface: usize,
     ids: Vec<VASurfaceID>,
     /// Surfaces still needed as references, by index.
     reserved: Vec<bool>,
@@ -251,6 +252,7 @@ impl Pool {
             checked_out: Vec::new(),
             reserved: vec![false; surfaces.len()],
             surfaces: surfaces.into_iter().map(Some).collect(),
+            next_surface: 0,
             ids,
             config,
         })
@@ -260,14 +262,12 @@ impl Pool {
         self.ids[index]
     }
 
-    /// Take a surface that is neither in flight nor holding a reference frame.
+    /// 按 round-robin 轮询租借空闲且未作为参考保留的 surface，降低与渲染端对同一槽位的竞争。
     pub(super) fn take(&mut self) -> Result<(usize, Surface<()>), DecodeError> {
-        let index = self
-            .surfaces
-            .iter()
-            .enumerate()
-            .position(|(index, surface)| surface.is_some() && !self.reserved[index])
+        let available: Vec<bool> = self.surfaces.iter().map(Option::is_some).collect();
+        let index = pick_surface_index(&available, &self.reserved, self.next_surface)
             .ok_or(DecodeError::Backend)?;
+        self.next_surface = (index + 1) % self.surfaces.len();
         let surface = self.surfaces[index].take().ok_or(DecodeError::Backend)?;
         Ok((index, surface))
     }
@@ -307,6 +307,34 @@ impl Pool {
         self.reserved
             .iter_mut()
             .for_each(|reserved| *reserved = false);
+    }
+}
+
+fn pick_surface_index(available: &[bool], reserved: &[bool], start: usize) -> Option<usize> {
+    let len = available.len();
+    if len == 0 {
+        return None;
+    }
+    let start = start % len;
+    (0..len)
+        .map(|step| (start + step) % len)
+        .find(|&index| available[index] && !reserved.get(index).copied().unwrap_or(false))
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::pick_surface_index;
+
+    #[test]
+    fn round_robin_skips_checked_out_and_reserved_slots() {
+        let available = [true, false, true, true];
+        let reserved = [false, false, true, false];
+        assert_eq!(pick_surface_index(&available, &reserved, 0), Some(0));
+        assert_eq!(pick_surface_index(&available, &reserved, 1), Some(3));
+        assert_eq!(pick_surface_index(&available, &reserved, 2), Some(3));
+        assert_eq!(pick_surface_index(&available, &reserved, 3), Some(3));
+        assert_eq!(pick_surface_index(&available, &reserved, 4), Some(0));
+        assert_eq!(pick_surface_index(&[false, true], &[false, true], 0), None);
     }
 }
 

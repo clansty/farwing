@@ -165,7 +165,11 @@ pub(super) fn capture_loop(
     let mut generation = 0;
     let mut encoding_device = None::<(u64, capture::Device)>;
     let mut transfer = None::<crate::features::host::transfer::Transfer>;
+    #[cfg(not(target_os = "linux"))]
     let mut frame_metadata = std::collections::BTreeMap::new();
+    #[cfg(target_os = "linux")]
+    let mut frame_metadata: std::collections::BTreeMap<i64, ()> =
+        std::collections::BTreeMap::new();
     let mut last_diagnostics = None;
     // 零拷贝这条路还值不值得试（建过一次失败就不再试）。
     let mut zero_copy_allowed = true;
@@ -182,6 +186,10 @@ pub(super) fn capture_loop(
     };
     let mut pipeline = None::<pipeline::Pipeline>;
     let mut pipeline_key = None::<((u32, u32), ((u64, Backend, Format), Color))>;
+    #[cfg(target_os = "linux")]
+    let mut linux_pipeline = None::<pipeline::linux_pipeline::LinuxPipeline>;
+    #[cfg(target_os = "linux")]
+    let mut linux_pipeline_key = None::<((u32, u32), ((u64, Backend, Format), Color), bool)>;
     // 共享纹理环在这台机器上建过一次没成就别再试：退回串行编码，
     // 而不是让采集每帧都重建一次失败。
     let mut pipeline_unavailable = false;
@@ -295,6 +303,30 @@ pub(super) fn capture_loop(
             let stats = active.stats();
             metrics.absorb(stats);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(active) = linux_pipeline.as_ref() {
+            let stats = active.stats();
+            metrics.absorb(stats);
+            if active.is_finished() {
+                let (detail, blacklist, reconfigure) = linux_pipeline
+                    .take()
+                    .expect("checked above")
+                    .finish();
+                tracing::warn!(
+                    detail = detail.as_deref().unwrap_or(""),
+                    blacklist,
+                    reconfigure,
+                    ?candidate_id,
+                    "linux host encode pipeline exited; rebuilding"
+                );
+                if blacklist {
+                    failed.insert(candidate_id);
+                }
+                linux_pipeline_key = None;
+                current = None;
+                need_keyframe(&keyframe, "linux_pipeline_exited");
+            }
+        }
         let maximum_quality = negotiated.maximum_quality(
             wanted.format,
             (screen.width, screen.height),
@@ -392,6 +424,11 @@ pub(super) fn capture_loop(
                 encoder = None;
                 pipeline = None;
                 pipeline_key = None;
+                #[cfg(target_os = "linux")]
+                {
+                    linux_pipeline = None;
+                    linux_pipeline_key = None;
+                }
                 current = None;
                 transfer = None;
                 encoding_device = None;
@@ -842,6 +879,11 @@ pub(super) fn capture_loop(
             encoder = None;
             pipeline = None;
             pipeline_key = None;
+            #[cfg(target_os = "linux")]
+            {
+                linux_pipeline = None;
+                linux_pipeline_key = None;
+            }
             cached = None;
             pending_new = false;
             pending_raw = None;
@@ -1012,6 +1054,146 @@ pub(super) fn capture_loop(
                     continue;
                 }
             };
+        #[cfg(target_os = "linux")]
+        {
+            let target_key = (size, (candidate_id, wanted.color), zero_copy);
+            if linux_pipeline_key != Some(target_key) {
+                drop(linux_pipeline.take());
+                linux_pipeline_key = None;
+                let rate = crate::features::host::format::Rate {
+                    target: media_rate,
+                    peak,
+                    fps: wanted.fps,
+                    observed_fps: observed_fps.current(delivered_at, wanted.fps),
+                    quality: wanted.quality,
+                    quality_target,
+                };
+                match pipeline::linux_pipeline::LinuxPipeline::new(
+                    candidate.capability.backend,
+                    hardware,
+                    zero_copy,
+                    device.clone(),
+                    size,
+                    wanted.format,
+                    rate,
+                    wanted.color,
+                    negotiated.av1_visible_size,
+                    frame.image.clone(),
+                    sender.clone(),
+                    keyframe.clone(),
+                    encode_cancel.clone(),
+                    started,
+                ) {
+                    Ok(created) => {
+                        if created.zero_copy_fallback() {
+                            zero_copy_allowed = false;
+                        }
+                        handle.encoder(
+                            created.implementation(),
+                            created.maximum_size(),
+                            &screen,
+                            desktop.as_ref().context("缺少采集源")?.backend_name(),
+                        );
+                        linux_pipeline = Some(created);
+                        linux_pipeline_key = Some(target_key);
+                        current = Some(target_key);
+                        need_keyframe(&keyframe, "linux_pipeline_created");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, ?candidate_id, "linux host encode pipeline init failed; disabling candidate");
+                        failed.insert(candidate_id);
+                        cached = None;
+                        pending_new = false;
+                        cadence.reset();
+                        current = None;
+                        continue;
+                    }
+                }
+            }
+            pending_new = false;
+            let live_fps = observed_fps.record(delivered_at);
+            let rate = crate::features::host::format::Rate {
+                target: media_rate,
+                peak,
+                fps: wanted.fps,
+                observed_fps: if live_fps > 0 { live_fps } else { wanted.fps },
+                quality: wanted.quality,
+                quality_target,
+            };
+            let submit_result = linux_pipeline
+                .as_ref()
+                .expect("linux pipeline exists")
+                .submit(pipeline::linux_pipeline::LinuxJob {
+                    frame,
+                    rate,
+                    size,
+                });
+            metrics.work.record(iteration_started.elapsed());
+            match submit_result {
+                Ok(()) => {
+                    metrics.bitrate = media_rate;
+                    last_frame = Some(delivered_at);
+                    if let Some(active) = linux_pipeline.as_ref() {
+                        let diagnostics = super::super::ActiveEncoding {
+                            preferred_gpu: negotiated.preference().0,
+                            preferred_codec: negotiated.preference().1,
+                            selection: negotiated
+                                .selection_reason(&candidate.capability, !failed.is_empty()),
+                            backend: candidate.capability.backend,
+                            adapter: candidate.capability.adapter,
+                            format: wanted.format,
+                            size,
+                            fps: wanted.fps,
+                            target_bps: media_rate,
+                            path: active.path().to_owned(),
+                        };
+                        if last_diagnostics.as_ref() != Some(&diagnostics) {
+                            handle.video(Some(diagnostics.clone()));
+                            last_diagnostics = Some(diagnostics);
+                        }
+                    }
+                    let mut active = lock(&config);
+                    if active.revision == wanted.revision {
+                        active.reported_quality = wanted.quality;
+                    }
+                    let state = Published {
+                        screen: screen.clone(),
+                        capturing: true,
+                        visible: true,
+                        quality: wanted.quality,
+                        fps: wanted.fps,
+                        format: wanted.format,
+                        budget_size,
+                        encoder: Some(candidate.capability.backend),
+                        capture: desktop.as_ref().map_or("Linux", |d| d.backend_name()).into(),
+                    };
+                    publication.send_if_modified(|old| {
+                        if *old != state {
+                            *old = state;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                Err(error) => {
+                    let (detail, blacklist, reconfigure) = linux_pipeline
+                        .take()
+                        .map(pipeline::linux_pipeline::LinuxPipeline::finish)
+                        .unwrap_or((None, false, false));
+                    tracing::warn!(%error, detail = detail.as_deref().unwrap_or(""), blacklist, reconfigure, ?candidate_id, "linux host encode pipeline submit failed; rebuilding");
+                    if blacklist {
+                        failed.insert(candidate_id);
+                    }
+                    linux_pipeline_key = None;
+                    current = None;
+                    need_keyframe(&keyframe, "linux_pipeline_submit_failed");
+                }
+            }
+            continue;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
         // 同一块卡、同一个后端时先试原地重配（目前只有 QSV 会答 true）：尺寸变了
         // 不必拆掉重建整个驱动会话。零拷贝那一维必须没变——它换的是编码器吃哪种帧，
         // 那种变化只能重建。
@@ -1405,6 +1587,7 @@ pub(super) fn capture_loop(
                     anyhow::bail!("画面发送队列已关闭");
                 }
             }
+        }
         }
     }
     Ok(())
