@@ -201,7 +201,7 @@ impl Encoder {
         match backend {
             Backend::Amd | Backend::Intel => Ok(Self::Libavcodec {
                 backend,
-                encoder: super::ffmpeg::Encoder::new(size, format, rate)?,
+                encoder: super::ffmpeg::Encoder::new(backend, size, format, rate)?,
                 scaler: None,
             }),
             Backend::Nvidia => {
@@ -258,7 +258,13 @@ impl Encoder {
             rotation,
             size,
         )?;
-        let encoder = super::ffmpeg::Encoder::with_frames(scaler.frames(), size, format, rate)?;
+        let encoder = super::ffmpeg::Encoder::with_frames(
+            backend,
+            scaler.frames(),
+            size,
+            format,
+            rate,
+        )?;
         Ok(Self::Libavcodec {
             backend,
             encoder,

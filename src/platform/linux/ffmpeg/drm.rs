@@ -163,21 +163,38 @@ impl Scaler {
                 )?;
             }
             let mut scale = ptr::null_mut();
-            let args = CString::new(format!(
-                "w={}:h={}:format={output_format}",
+            let scale_filter = ff::avfilter_get_by_name(c"scale_vaapi".as_ptr());
+            let fast_args = CString::new(format!(
+                "w={}:h={}:format={output_format}:mode=fast",
                 target_size.0, target_size.1
             ))?;
-            check(
-                ff::avfilter_graph_create_filter(
-                    &mut scale,
-                    ff::avfilter_get_by_name(c"scale_vaapi".as_ptr()),
-                    c"scale".as_ptr(),
-                    args.as_ptr(),
-                    ptr::null_mut(),
-                    graph,
-                ),
-                "建立缩放",
-            )?;
+            // 优先使用 mode=fast 降低纯色彩转换/缩放的 GPU 耗时；老版本 FFmpeg 不认识时回退默认参数。
+            let fast_code = ff::avfilter_graph_create_filter(
+                &mut scale,
+                scale_filter,
+                c"scale".as_ptr(),
+                fast_args.as_ptr(),
+                ptr::null_mut(),
+                graph,
+            );
+            if fast_code < 0 {
+                scale = ptr::null_mut();
+                let args = CString::new(format!(
+                    "w={}:h={}:format={output_format}",
+                    target_size.0, target_size.1
+                ))?;
+                check(
+                    ff::avfilter_graph_create_filter(
+                        &mut scale,
+                        scale_filter,
+                        c"scale".as_ptr(),
+                        args.as_ptr(),
+                        ptr::null_mut(),
+                        graph,
+                    ),
+                    "建立缩放",
+                )?;
+            }
             let mut sink = ptr::null_mut();
             check(
                 ff::avfilter_graph_create_filter(
@@ -511,7 +528,13 @@ mod tests {
             },
         };
         let mut encoder =
-            super::super::Encoder::with_frames(scaler.frames(), target, format, rate)
+            super::super::Encoder::with_frames(
+                crate::media::encoding::Backend::Amd,
+                scaler.frames(),
+                target,
+                format,
+                rate,
+            )
                 .expect("用滤镜图的帧上下文建编码器失败");
         let started = std::time::Instant::now();
         let mut stream = Vec::new();
@@ -746,6 +769,7 @@ mod tests {
         };
         let mut encoder = encoding.then(|| {
             Encoder::with_frames(
+                crate::media::encoding::Backend::Amd,
                 scaler.frames(),
                 target,
                 Format {

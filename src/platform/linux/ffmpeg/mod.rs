@@ -11,9 +11,9 @@
 //! `drm` 那条路是零拷贝：合成器画进显存的那块 dma-buf 直接喂进编码器，
 //! CPU 一个像素都不碰（缩放与色彩转换在那条路上走 VPP，见 `drm.rs`）。
 pub(crate) mod drm;
-use crate::media::encoding::{Codec, Color, Encoded, Format, Rate};
+use crate::media::encoding::{Backend, Codec, Color, Encoded, Format, Rate};
 use crate::platform::linux::capture::Image;
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use ffmpeg_sys_next as ff;
 use std::ffi::CString;
 use std::ptr;
@@ -62,14 +62,17 @@ fn check(code: i32, what: &str) -> Result<()> {
 ///
 /// Safe as long as `codec` stays valid and `frames` is a live hardware frames
 /// context; the returned context is owned by the caller.
-unsafe fn open_context(
+unsafe fn open_context_once(
     codec: *const ff::AVCodec,
     frames: *mut ff::AVBufferRef,
     size: (u32, u32),
     rate: Rate,
-) -> Result<*mut ff::AVCodecContext> {
+    low_power: bool,
+) -> std::result::Result<*mut ff::AVCodecContext, i32> {
     let context = ff::avcodec_alloc_context3(codec);
-    ensure!(!context.is_null(), "分配编码上下文失败");
+    if context.is_null() {
+        return Err(-ff::ENOMEM);
+    }
     (*context).width = size.0 as i32;
     (*context).height = size.1 as i32;
     (*context).pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_VAAPI;
@@ -93,27 +96,49 @@ unsafe fn open_context(
     rate_control(context, rate);
     // 私有选项走字典：编码器自己的 priv_data 要到打开时才建立。
     let mut options: *mut ff::AVDictionary = ptr::null_mut();
-    let name = CString::new("rc_mode")?;
     // 这个选项是整数枚举：auto 0 / CQP 1 / CBR 2 / VBR 3 / ICQ 4 / QVBR 5 /
     // AVBR 6。命令行里的 `-rc_mode vbr` 是 ffmpeg 自己把名字解成数字的。
-    check(
-        ff::av_dict_set_int(&mut options, name.as_ptr(), VBR, 0),
-        "设置码率控制",
-    )?;
+    ff::av_dict_set_int(&mut options, c"rc_mode".as_ptr(), VBR, 0);
+    // FFmpeg *_vaapi 默认 async_depth = 2，会在驱动队列里多压一帧延迟；串流场景压回 1。
+    ff::av_dict_set_int(&mut options, c"async_depth".as_ptr(), 1, 0);
+    if low_power {
+        // Intel 核显固定功能 VDENC 延迟更低且不抢 EU；失败时由上层回退普通模式。
+        ff::av_dict_set_int(&mut options, c"low_power".as_ptr(), 1, 0);
+    }
     let opened = ff::avcodec_open2(context, codec, &mut options);
     ff::av_dict_free(&mut options);
     if opened < 0 {
         ff::avcodec_free_context(&mut { context });
-        bail!("打开 VA-API 编码器失败（libavcodec {opened}）");
+        return Err(opened);
     }
     Ok(context)
+}
+
+unsafe fn open_context(
+    codec: *const ff::AVCodec,
+    frames: *mut ff::AVBufferRef,
+    size: (u32, u32),
+    rate: Rate,
+    prefer_low_power: bool,
+) -> Result<*mut ff::AVCodecContext> {
+    if prefer_low_power {
+        match open_context_once(codec, frames, size, rate, true) {
+            Ok(context) => return Ok(context),
+            Err(code) => {
+                tracing::debug!(code, "VA-API low_power 模式打开失败，回退常规编码路径");
+            }
+        }
+    }
+    open_context_once(codec, frames, size, rate, false)
+        .map_err(|opened| anyhow::anyhow!("打开 VA-API 编码器失败（libavcodec {opened}）"))
 }
 
 /// 用 libavcodec 的 VA-API 编码器编一路画面。
 pub(crate) struct Encoder {
     context: *mut ff::AVCodecContext,
     frames: *mut ff::AVBufferRef,
-    /// 编码器的输入：先把采集到的 BGRA 填进这张系统内存帧。
+    /// 编码器的输入：仅作为外部紧致 BGRA 切片的轻量包装传给 `av_hwframe_transfer_data`，
+    /// 避免每帧分配缓冲并整帧 memcpy。
     scratch: *mut ff::AVFrame,
     /// 硬件帧：由 `av_hwframe_transfer_data` 填，也就是转换 + 上传那一趟。
     hardware: *mut ff::AVFrame,
@@ -121,6 +146,7 @@ pub(crate) struct Encoder {
     size: (u32, u32),
     format: Format,
     rate: Rate,
+    prefer_low_power: bool,
     frame_rate: crate::media::encoding::rate::Controller,
     force_keyframe: bool,
     /// 上一次真的重开编码上下文的时间；`None` 表示还没重开过。
@@ -141,19 +167,22 @@ fn codec_name(codec: Codec) -> Option<&'static str> {
 }
 
 impl Encoder {
-    pub(crate) fn new(size: (u32, u32), format: Format, rate: Rate) -> Result<Self> {
-        Self::create(None, size, format, rate)
+    pub(crate) fn new(backend: Backend, size: (u32, u32), format: Format, rate: Rate) -> Result<Self> {
+        Self::create(backend, None, size, format, rate)
     }
 
     /// `frames` 给定时用它（零拷贝那条路：帧来自滤镜图的 buffersink，编码器必须
     /// 和那些帧共用同一个帧上下文），否则自己建一个并准备一块软件输入帧。
     fn create(
+        backend: Backend,
         external: Option<*mut ff::AVBufferRef>,
         size: (u32, u32),
         format: Format,
         rate: Rate,
     ) -> Result<Self> {
         ensure!(accepts(format), "libavcodec 的 VA-API 不支持该格式");
+        // 仅 Intel 核显尝试 VDENC low_power，AMD 不设该选项以免触发驱动异常。
+        let prefer_low_power = backend == Backend::Intel;
         let name = CString::new(codec_name(format.codec).context("未知编码格式")?)?;
         // Safe because every pointer below is either null-checked here or owned
         // by this encoder afterwards, and libavcodec is initialised lazily by
@@ -181,15 +210,15 @@ impl Encoder {
                 }
             };
 
-            let context = open_context(codec, frames, size, rate)?;
+            let context = open_context(codec, frames, size, rate, prefer_low_power)?;
 
-            // 自己建帧上下文的那条路（CPU 喂进来）才需要一块软件输入帧。
+            // 自己建帧上下文的那条路（CPU 喂进来）只需空 AVFrame 壳，encode 时直接挂外部切片指针。
             let scratch = if external.is_none() {
                 let scratch = ff::av_frame_alloc();
+                ensure!(!scratch.is_null(), "分配输入帧壳失败");
                 (*scratch).format = ff::AVPixelFormat::AV_PIX_FMT_BGRA as i32;
                 (*scratch).width = size.0 as i32;
                 (*scratch).height = size.1 as i32;
-                check(ff::av_frame_get_buffer(scratch, 0), "分配输入帧")?;
                 scratch
             } else {
                 ptr::null_mut()
@@ -215,6 +244,7 @@ impl Encoder {
                 size,
                 format,
                 rate,
+                prefer_low_power,
                 frame_rate: crate::media::encoding::rate::Controller::new(rate),
                 force_keyframe: true,
                 reconfigured_at: None,
@@ -229,12 +259,13 @@ impl Encoder {
     /// 用外部给的硬件帧上下文建编码器：零拷贝那条路上，帧来自滤镜图的
     /// buffersink，编码器的 `hw_frames_ctx` 必须和那些帧同源。
     pub(crate) fn with_frames(
+        backend: Backend,
         frames: *mut ff::AVBufferRef,
         size: (u32, u32),
         format: Format,
         rate: Rate,
     ) -> Result<Self> {
-        Self::create(Some(frames), size, format, rate)
+        Self::create(backend, Some(frames), size, format, rate)
     }
 
     /// 编一帧已经在显存里的画面（零拷贝）。`frame` 由调用方持有。
@@ -252,6 +283,10 @@ impl Encoder {
             (*frame).pts = timestamp_100ns;
             if keyframe {
                 (*frame).pict_type = ff::AVPictureType::AV_PICTURE_TYPE_I;
+                (*frame).flags |= AV_FRAME_FLAG_KEY;
+            } else {
+                (*frame).pict_type = ff::AVPictureType::AV_PICTURE_TYPE_NONE;
+                (*frame).flags &= !AV_FRAME_FLAG_KEY;
             }
             check(ff::avcodec_send_frame(self.context, frame), "提交硬件帧")?;
             self.packets()
@@ -302,7 +337,7 @@ impl Encoder {
         let fresh = unsafe {
             let codec = ff::avcodec_find_encoder_by_name(name.as_ptr());
             ensure!(!codec.is_null(), "libavcodec 里没有这个 VA-API 编码器");
-            open_context(codec, self.frames, self.size, self.rate)?
+            open_context(codec, self.frames, self.size, self.rate, self.prefer_low_power)?
         };
         // 先开新的再放旧的：开不出来时编码器还能按原样用下去。
         unsafe { ff::avcodec_free_context(&mut self.context) };
@@ -321,35 +356,35 @@ impl Encoder {
         ensure!(image.size() == self.size, "采集画面尺寸与编码器不一致");
         ensure!(!self.scratch.is_null(), "这个编码器只用零拷贝那条路");
         let pixels = image.pixels()?;
+        let row_bytes = self.size.0 as usize * 4;
+        ensure!(
+            pixels.len() >= row_bytes * self.size.1 as usize,
+            "采集画面像素数据不足"
+        );
         let keyframe = keyframe || self.force_keyframe;
         self.force_keyframe = false;
         // Safe because every handle below belongs to this encoder, and the
-        // input slice is exactly one frame of BGRA.
+        // input slice stays valid for the duration of `av_hwframe_transfer_data`.
         unsafe {
-            check(ff::av_frame_make_writable(self.scratch), "输入帧不可写")?;
-            let stride = (*self.scratch).linesize[0] as usize;
-            ensure!(
-                stride * self.size.1 as usize <= pixels.len() || stride >= self.size.0 as usize * 4,
-                "输入帧的行距不合理"
-            );
-            let rows = (self.size.1 as usize).min(pixels.len() / (self.size.0 as usize * 4));
-            for row in 0..rows {
-                ptr::copy_nonoverlapping(
-                    pixels.as_ptr().add(row * self.size.0 as usize * 4),
-                    (*self.scratch).data[0].add(row * stride),
-                    self.size.0 as usize * 4,
-                );
-            }
             check(ff::av_hwframe_get_buffer(self.frames, self.hardware, 0), "取硬件帧")?;
-            check(
-                ff::av_hwframe_transfer_data(self.hardware, self.scratch, 0),
-                "转换并上传到硬件帧",
-            )?;
+            (*self.scratch).format = ff::AVPixelFormat::AV_PIX_FMT_BGRA as i32;
+            (*self.scratch).width = self.size.0 as i32;
+            (*self.scratch).height = self.size.1 as i32;
+            (*self.scratch).data[0] = pixels.as_ptr().cast_mut();
+            (*self.scratch).linesize[0] = row_bytes as i32;
+            let transfer_code = ff::av_hwframe_transfer_data(self.hardware, self.scratch, 0);
+            // 立刻解除对外部切片的借用，避免异常路径或 Drop 时悬垂。
+            (*self.scratch).data[0] = ptr::null_mut();
+            (*self.scratch).linesize[0] = 0;
+            check(transfer_code, "转换并上传到硬件帧")?;
             (*self.hardware).pts = timestamp_100ns;
             if keyframe {
                 (*self.hardware).pict_type = ff::AVPictureType::AV_PICTURE_TYPE_I;
+                (*self.hardware).flags |= AV_FRAME_FLAG_KEY;
+            } else {
+                (*self.hardware).pict_type = ff::AVPictureType::AV_PICTURE_TYPE_NONE;
+                (*self.hardware).flags &= !AV_FRAME_FLAG_KEY;
             }
-            (*self.hardware).flags |= AV_FRAME_FLAG_KEY;
             check(ff::avcodec_send_frame(self.context, self.hardware), "提交帧")?;
             ff::av_frame_unref(self.hardware);
             (*self.hardware).hw_frames_ctx = ff::av_buffer_ref(self.frames);
@@ -512,15 +547,18 @@ mod tests {
         };
         let just_now = Some(Instant::now());
         let half_second_ago = Some(Instant::now() - Duration::from_millis(600));
+        let three_seconds_ago = Some(Instant::now() - Duration::from_secs(3));
         let worth = worth_reconfiguring;
         // 5% 的抖动不值得重开，攒到 17% 才动。
         assert!(!worth(rate(4_000_000), rate(4_200_000), None));
         assert!(worth(rate(4_000_000), rate(3_300_000), None));
-        // 刚重开过：同样的变化先等着，只有明显下跌不等待。
+        // 刚重开过：即使大幅下跌也要遵守 URGENT_INTERVAL（2 秒）冷却，避免「糊→清晰→糊」。
         assert!(!worth(rate(4_000_000), rate(5_000_000), just_now));
         assert!(!worth(rate(4_000_000), rate(2_000_000), just_now));
         assert!(!worth(rate(4_000_000), rate(3_300_000), half_second_ago));
-        assert!(worth(rate(4_000_000), rate(2_000_000), half_second_ago));
+        assert!(!worth(rate(4_000_000), rate(2_000_000), half_second_ago));
+        assert!(worth(rate(4_000_000), rate(2_000_000), three_seconds_ago));
+        assert!(!worth(rate(4_000_000), rate(3_300_000), three_seconds_ago));
     }
 
     /// 中途把 `configure_rate` 抬上去，编码器到底跟不跟：`vaapi_encode_init_rate_control`
@@ -581,7 +619,7 @@ mod tests {
             let encoder = match encoder.as_mut() {
                 Some(encoder) => encoder,
                 None => {
-                    encoder = Some(Encoder::new(size, format, rate).unwrap());
+                    encoder = Some(Encoder::new(Backend::Amd, size, format, rate).unwrap());
                     encoder.as_mut().unwrap()
                 }
             };
@@ -664,7 +702,7 @@ mod tests {
                 Some(encoder) => encoder,
                 None => {
                     println!("编码尺寸 {size:?}（源 {:?}）", (screen.width, screen.height));
-                    encoder = Some(Encoder::new(size, format, rate).unwrap());
+                    encoder = Some(Encoder::new(Backend::Amd, size, format, rate).unwrap());
                     encoder.as_mut().unwrap()
                 }
             };
