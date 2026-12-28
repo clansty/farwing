@@ -28,8 +28,33 @@ pub(crate) struct Snapshot {
 pub(crate) struct Sampler {
     handle: usize,
     image: Option<Image>,
+    last_shape: Option<(u32, u32, [u32; 2], i32, Vec<u8>)>,
+    /// 缓存常见的非动画系统光标，避免指针在箭头/输入条/手型间切换时重复编码 PNG。
+    static_cache: Vec<(usize, Image)>,
     forbidden: Option<Image>,
     sampled: Option<std::time::Instant>,
+}
+
+fn is_static_system_cursor(handle: usize) -> bool {
+    const STATIC_IDS: &[windows::core::PCWSTR] = &[
+        IDC_ARROW,
+        IDC_IBEAM,
+        IDC_CROSS,
+        IDC_UPARROW,
+        IDC_SIZE,
+        IDC_ICON,
+        IDC_SIZENWSE,
+        IDC_SIZENESW,
+        IDC_SIZEWE,
+        IDC_SIZENS,
+        IDC_SIZEALL,
+        IDC_NO,
+        IDC_HAND,
+        IDC_HELP,
+    ];
+    STATIC_IDS
+        .iter()
+        .any(|&id| unsafe { LoadCursorW(None, id) }.is_ok_and(|c| c.0 as usize == handle))
 }
 impl Sampler {
     /// 当远程光标位于受保护的敏感窗口上方时，返回缓存的 `IDC_NO`（禁止）图标提示远端操作被拦截，
@@ -63,24 +88,33 @@ impl Sampler {
 
     pub fn sample(&mut self) -> Result<Snapshot> {
         let pointer = pointer()?;
-        if pointer.showing
-            && (self.handle != pointer.handle
+        if pointer.showing {
+            let static_cached = self
+                .static_cache
+                .iter()
+                .position(|(h, _)| *h == pointer.handle);
+            if let Some(pos) = static_cached {
+                if self.handle != pointer.handle || self.image.is_none() {
+                    let cached = self.static_cache[pos].1.clone();
+                    self.image = Some(cached);
+                    self.handle = pointer.handle;
+                }
+                self.sampled = Some(std::time::Instant::now());
+            } else if self.handle != pointer.handle
                 || self.image.is_none()
                 || self
                     .sampled
-                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250)))
-        {
-            // 形状这一次读不到，不能把整次采样判成失败：调用方把失败当成「没有光标」，
-            // 于是「形状没读到」会变成一次「光标不见了」，下一帧它又出现了——主控那边的
-            // smart mouse 就照着这个来回切换把本地光标往采样位置挪。上一次的形状留着用，
-            // 指针的样子又不会因为我们读失败而变。隔一会儿再试一次，别再连着重试。
-            self.sampled = Some(std::time::Instant::now());
-            match self.encode(pointer.handle) {
-                Ok(image) => {
-                    self.image = Some(image);
-                    self.handle = pointer.handle;
+                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250))
+            {
+                // 形状这一次读不到，不能把整次采样判成失败：调用方把失败当成「没有光标」，
+                // 于是「形状没读到」会变成一次「光标不见了」，下一帧它又出现了——主控那边的
+                // smart mouse 就照着这个来回切换把本地光标往采样位置挪。上一次的形状留着用，
+                // 指针的样子又不会因为我们读失败而变。隔一会儿再试一次，别再连着重试。
+                self.sampled = Some(std::time::Instant::now());
+                match self.refresh_shape(pointer.handle) {
+                    Ok(()) => self.handle = pointer.handle,
+                    Err(error) => tracing::debug!(%error, "读取光标形状失败"),
                 }
-                Err(error) => tracing::debug!(%error, "读取光标形状失败"),
             }
         }
         Ok(Snapshot {
@@ -94,26 +128,58 @@ impl Sampler {
         })
     }
 
-    /// 取一次形状并编码成 PNG。
-    fn encode(&self, handle: usize) -> Result<Image> {
+    /// 读取当前光标形状；像素与热点未变化时跳过 PNG/Base64 重编码，并缓存静态系统光标。
+    fn refresh_shape(&mut self, handle: usize) -> Result<()> {
         use base64::Engine as _;
         use image::ImageEncoder as _;
         let shape = shape(handle)?;
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png).write_image(
-            &shape.rgba,
-            shape.width,
-            shape.height,
-            image::ExtendedColorType::Rgba8,
-        )?;
-        ensure!(png.len() <= 4 * 1024 * 1024, "光标图片过大");
-        Ok(Image {
-            width: shape.width,
-            height: shape.height,
-            hotspot: shape.hotspot,
-            kind: shape.kind,
-            png: base64::engine::general_purpose::STANDARD.encode(png),
-        })
+        let unchanged = self.image.is_some()
+            && self.last_shape.as_ref().is_some_and(|prev| {
+                prev.0 == shape.width
+                    && prev.1 == shape.height
+                    && prev.2 == shape.hotspot
+                    && prev.3 == shape.kind
+                    && prev.4 == shape.rgba
+            });
+        if !unchanged {
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png).write_image(
+                &shape.rgba,
+                shape.width,
+                shape.height,
+                image::ExtendedColorType::Rgba8,
+            )?;
+            ensure!(png.len() <= 4 * 1024 * 1024, "光标图片过大");
+            let image = Image {
+                width: shape.width,
+                height: shape.height,
+                hotspot: shape.hotspot,
+                kind: shape.kind,
+                png: base64::engine::general_purpose::STANDARD.encode(png),
+            };
+            if is_static_system_cursor(handle) {
+                if self.static_cache.len() >= 32 {
+                    self.static_cache.remove(0);
+                }
+                self.static_cache.push((handle, image.clone()));
+            }
+            self.image = Some(image);
+            self.last_shape = Some((
+                shape.width,
+                shape.height,
+                shape.hotspot,
+                shape.kind,
+                shape.rgba,
+            ));
+        } else if is_static_system_cursor(handle)
+            && let Some(image) = self.image.clone()
+        {
+            if self.static_cache.len() >= 32 {
+                self.static_cache.remove(0);
+            }
+            self.static_cache.push((handle, image));
+        }
+        Ok(())
     }
 }
 
