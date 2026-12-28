@@ -1,6 +1,7 @@
 //! Read-only pointer shape sampling through XFixes, independent of desktop
 //! pixel capture.
 use anyhow::{Context, Result, ensure};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageAndNameReply};
 use x11rb::rust_connection::RustConnection;
@@ -38,36 +39,22 @@ pub(crate) struct Snapshot {
     pub position: Option<(i32, i32)>,
     pub image: Option<Image>,
 }
-/// Samples the pointer for the capture, re-encoding its shape only when the
-/// cursor changes (or at most every 250 ms), as the Windows sampler does.
+/// 缓存光标形状并复用最近 32 个 `cursor_serial`，避免相同光标或往返切换时重复做 PNG/Base64 编码。
+/// XFixes 的 `cursor_serial` 在动态光标换帧时本身会递增，无需按 250ms 周期强刷。
+const CURSOR_CACHE_CAP: usize = 32;
+
 #[derive(Default)]
 pub(crate) struct Sampler {
     handle: usize,
     image: Option<Image>,
-    sampled: Option<std::time::Instant>,
+    last_shape: Option<(u32, u32, [u32; 2], i32, Vec<u8>)>,
+    cache: VecDeque<(usize, Image)>,
 }
 impl Sampler {
     pub fn sample(&mut self) -> Result<Snapshot> {
         let pointer = pointer()?;
-        if pointer.showing
-            && (self.handle != pointer.handle
-                || self.image.is_none()
-                || self
-                    .sampled
-                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250)))
-        {
-            // 形状这一次读不到，不能把整次采样判成失败：调用方把失败当成「没有光标」，
-            // 于是「形状没读到」会变成一次「光标不见了」，下一帧它又出现了——主控那边的
-            // smart mouse 就照着这个来回切换把本地光标往采样位置挪。上一次的形状留着用，
-            // 指针的样子又不会因为我们读失败而变。隔一会儿再试一次，别再连着重试。
-            self.sampled = Some(std::time::Instant::now());
-            match self.encode(pointer.handle) {
-                Ok(image) => {
-                    self.image = Some(image);
-                    self.handle = pointer.handle;
-                }
-                Err(error) => tracing::debug!(%error, "读取光标形状失败"),
-            }
+        if pointer.showing {
+            let _ = self.sample_with(&pointer, shape);
         }
         Ok(Snapshot {
             showing: pointer.showing,
@@ -80,27 +67,84 @@ impl Sampler {
         })
     }
 
-    /// 取一次形状并编码成 PNG。
-    fn encode(&self, handle: usize) -> Result<Image> {
-        use base64::Engine as _;
-        use image::ImageEncoder as _;
-        let shape = shape(handle)?;
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png).write_image(
-            &shape.rgba,
-            shape.width,
-            shape.height,
-            image::ExtendedColorType::Rgba8,
-        )?;
-        ensure!(png.len() <= 4 * 1024 * 1024, "光标图片过大");
-        Ok(Image {
-            width: shape.width,
-            height: shape.height,
-            hotspot: shape.hotspot,
-            kind: shape.kind,
-            png: base64::engine::general_purpose::STANDARD.encode(png),
-        })
+    fn sample_with(
+        &mut self,
+        pointer: &Pointer,
+        fetch: impl FnOnce(usize) -> Result<Shape>,
+    ) -> Result<()> {
+        if self.handle == pointer.handle && self.image.is_some() {
+            return Ok(());
+        }
+        if let Some(pos) = self.cache.iter().position(|(h, _)| *h == pointer.handle) {
+            let entry = self.cache.remove(pos).expect("cache position exists");
+            self.image = Some(entry.1.clone());
+            self.handle = pointer.handle;
+            self.cache.push_back(entry);
+            return Ok(());
+        }
+        // 形状这一次读不到，不能把整次采样判成失败：调用方把失败当成「没有光标」，
+        // 于是「形状没读到」会变成一次「光标不见了」，下一帧它又出现了——主控那边的
+        // smart mouse 就照着这个来回切换把本地光标往采样位置挪。上一次的形状留着用。
+        let shape = match fetch(pointer.handle) {
+            Ok(shape) => shape,
+            Err(error) => {
+                tracing::debug!(%error, "读取光标形状失败");
+                return Err(error);
+            }
+        };
+        let unchanged = self.image.is_some()
+            && self.last_shape.as_ref().is_some_and(|prev| {
+                prev.0 == shape.width
+                    && prev.1 == shape.height
+                    && prev.2 == shape.hotspot
+                    && prev.3 == shape.kind
+                    && prev.4 == shape.rgba
+            });
+        let image = if unchanged {
+            self.image.clone().expect("checked above")
+        } else {
+            let image = encode_shape(&shape)?;
+            self.last_shape = Some((
+                shape.width,
+                shape.height,
+                shape.hotspot,
+                shape.kind,
+                shape.rgba,
+            ));
+            self.image = Some(image.clone());
+            image
+        };
+        self.handle = pointer.handle;
+        self.insert_cache(pointer.handle, image);
+        Ok(())
     }
+
+    fn insert_cache(&mut self, handle: usize, image: Image) {
+        if self.cache.len() >= CURSOR_CACHE_CAP {
+            self.cache.pop_front();
+        }
+        self.cache.push_back((handle, image));
+    }
+}
+
+fn encode_shape(shape: &Shape) -> Result<Image> {
+    use base64::Engine as _;
+    use image::ImageEncoder as _;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(
+        &shape.rgba,
+        shape.width,
+        shape.height,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    ensure!(png.len() <= 4 * 1024 * 1024, "光标图片过大");
+    Ok(Image {
+        width: shape.width,
+        height: shape.height,
+        hotspot: shape.hotspot,
+        kind: shape.kind,
+        png: base64::engine::general_purpose::STANDARD.encode(png),
+    })
 }
 
 struct Connection {
@@ -238,5 +282,87 @@ fn system_kind(name: &str) -> i32 {
         "left_ptr_watch" | "progress" => 32650,
         "question_arrow" | "help" | "whats_this" => 32651,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn solid_shape(pixel: [u8; 4], kind: i32) -> Shape {
+        Shape {
+            width: 2,
+            height: 2,
+            hotspot: [0, 0],
+            rgba: pixel.repeat(4),
+            kind,
+        }
+    }
+
+    #[test]
+    fn sampler_reuses_same_serial_caches_history_and_deduplicates_identical_pixels() {
+        let mut sampler = Sampler::default();
+        let fetches = Cell::new(0usize);
+        let p = |handle| Pointer {
+            handle,
+            showing: true,
+            position: None,
+        };
+
+        sampler
+            .sample_with(&p(10), |_| {
+                fetches.set(fetches.get() + 1);
+                Ok(solid_shape([255, 0, 0, 255], 32512))
+            })
+            .unwrap();
+        let img1 = sampler.image.clone().unwrap();
+        assert_eq!(fetches.get(), 1);
+
+        // 相同 serial 绝不重复抓取或重编码。
+        sampler
+            .sample_with(&p(10), |_| {
+                fetches.set(fetches.get() + 1);
+                Ok(solid_shape([0, 255, 0, 255], 32512))
+            })
+            .unwrap();
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(sampler.image.as_ref(), Some(&img1));
+
+        // 新 serial 抓取不同像素，切换到 20 再切回 10 应命中缓存。
+        sampler
+            .sample_with(&p(20), |_| {
+                fetches.set(fetches.get() + 1);
+                Ok(solid_shape([0, 0, 255, 255], 32513))
+            })
+            .unwrap();
+        assert_eq!(fetches.get(), 2);
+        sampler
+            .sample_with(&p(10), |_| {
+                fetches.set(fetches.get() + 1);
+                Err(anyhow::anyhow!("should hit cache"))
+            })
+            .unwrap();
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(sampler.image.as_ref(), Some(&img1));
+
+        // 新 serial 但像素与当前完全一致时，直接复用已有 PNG。
+        sampler
+            .sample_with(&p(30), |_| {
+                fetches.set(fetches.get() + 1);
+                Ok(solid_shape([255, 0, 0, 255], 32512))
+            })
+            .unwrap();
+        assert_eq!(fetches.get(), 3);
+        assert_eq!(sampler.image.as_ref(), Some(&img1));
+
+        // 填满缓存后最旧项应被淘汰，维持容量上限。
+        for serial in 100..(100 + CURSOR_CACHE_CAP + 5) {
+            sampler
+                .sample_with(&p(serial), |_| Ok(solid_shape([serial as u8, 0, 0, 255], 0)))
+                .unwrap();
+        }
+        assert_eq!(sampler.cache.len(), CURSOR_CACHE_CAP);
+        assert!(!sampler.cache.iter().any(|(h, _)| *h == 20));
     }
 }

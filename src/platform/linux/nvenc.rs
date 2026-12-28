@@ -12,12 +12,17 @@ use crate::media::encoding::nvenc::{
 };
 use crate::media::encoding::{Color, Encoded, Format, Rate};
 use anyhow::{Result, ensure};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+/// NvFBC 采集池最多 4 槽；用弱引用追踪已直接注册给 NVENC 的显存缓冲，
+/// 避免强引用卡住 `nvfbc::Grab` 基于 `Arc::strong_count == 1` 的空闲槽位判定。
+const MAX_REGISTERED_INPUTS: usize = 4;
 
 pub(crate) struct Encoder {
     /// Destroyed in `drop` while the CUDA context is current.
     session: std::mem::ManuallyDrop<Session>,
     registered: Option<Registered>,
+    registered_inputs: Vec<(Weak<super::cuda::Buffer>, Registered)>,
     input: Buffer,
     context: Arc<Context>,
 }
@@ -55,6 +60,7 @@ impl Encoder {
         Ok(Self {
             session: std::mem::ManuallyDrop::new(session),
             registered: Some(registered),
+            registered_inputs: Vec::with_capacity(MAX_REGISTERED_INPUTS),
             input,
             context: context.clone(),
         })
@@ -80,9 +86,44 @@ impl Encoder {
             (width, height) == (self.input.width, self.input.height),
             "采集画面尺寸与编码器不一致"
         );
+        if let Image::Cuda(buffer) = image {
+            let context = self.context.clone();
+            let _current = context.enter()?;
+            self.prune_dead_inputs();
+            if let Some(index) = self
+                .registered_inputs
+                .iter()
+                .position(|(weak, _)| weak.upgrade().is_some_and(|alive| Arc::ptr_eq(&alive, buffer)))
+            {
+                let reg = &self.registered_inputs[index].1;
+                return self.session.encode(reg, timestamp, keyframe);
+            }
+            if let Ok(pitch) = u32::try_from(buffer.pitch)
+                && let Ok(reg) = self.session.register(
+                    NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+                    buffer.ptr as *mut std::ffi::c_void,
+                    pitch,
+                    NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+                )
+            {
+                if self.registered_inputs.len() >= MAX_REGISTERED_INPUTS {
+                    let (_, stale) = self.registered_inputs.remove(0);
+                    self.session.unregister(stale);
+                }
+                self.registered_inputs.push((Arc::downgrade(buffer), reg));
+                let reg = &self.registered_inputs.last().expect("just pushed").1;
+                return self.session.encode(reg, timestamp, keyframe);
+            }
+            // 注册失败时回退到原先的 D2D 拷贝路径。
+            drop(_current);
+            self.input.copy_from_device(buffer.ptr, buffer.pitch)?;
+            let _current = self.context.enter()?;
+            let registered = self.registered.as_ref().expect("registered until drop");
+            return self.session.encode(registered, timestamp, keyframe);
+        }
         match image {
             Image::Cpu { pixels, .. } => self.input.upload(pixels)?,
-            Image::Cuda(buffer) => self.input.copy_from_device(buffer.ptr, buffer.pitch)?,
+            Image::Cuda(_) => unreachable!(),
             // 显存帧只有 VA-API 那条路能直接吃：NVENC 的输入是 CUDA 缓冲，
             // 这里只能读回来再上传。选后端时就不会选到这条路（见
             // `encoder::Encoder::hardware_images`），这只是一个兜底。
@@ -92,13 +133,27 @@ impl Encoder {
         let registered = self.registered.as_ref().expect("registered until drop");
         self.session.encode(registered, timestamp, keyframe)
     }
+
+    fn prune_dead_inputs(&mut self) {
+        let mut i = 0;
+        while i < self.registered_inputs.len() {
+            if self.registered_inputs[i].0.strong_count() == 0 {
+                let (_, stale) = self.registered_inputs.swap_remove(i);
+                self.session.unregister(stale);
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
         let _current = self.context.enter();
-        // The input is unregistered before its session is destroyed, both
-        // with the session's CUDA context current.
+        // 先注销所有缓存的 NvFBC 外部缓冲与内部缓冲，再销毁编码会话。
+        for (_, registered) in self.registered_inputs.drain(..) {
+            self.session.unregister(registered);
+        }
         if let Some(registered) = self.registered.take() {
             self.session.unregister(registered);
         }

@@ -425,6 +425,8 @@ pub(crate) struct Desktop {
     /// The last system-memory picture, which X11 compares against.
     last: Option<Arc<Vec<u8>>>,
     last_size: (u32, u32),
+    /// X11 原始抓屏缓冲快照，用于先检变更再缩放，避免静止桌面白跑整帧多线程缩放。
+    last_x11_raw: Vec<u8>,
     refreshed: Instant,
     /// 调用方想让画面留在显存里。后端换了（换屏、换光标设置）要按它再切回来：
     /// 编码器是照着显存帧建起来的，采集这边不能悄悄换回系统内存。
@@ -466,6 +468,7 @@ impl Desktop {
             backend,
             last: None,
             last_size: (0, 0),
+            last_x11_raw: Vec::new(),
             refreshed: Instant::now(),
             hardware: false,
             fallback_from: None,
@@ -553,6 +556,7 @@ impl Desktop {
                 self.retry_preferred_at = Some(Instant::now() + FALLBACK_RETRY_INTERVAL);
                 self.generation = self.generation.wrapping_add(1);
                 self.last = None;
+                self.last_x11_raw.clear();
                 self.available = true;
                 self.apply_hardware();
                 Ok(None)
@@ -593,6 +597,7 @@ impl Desktop {
                 self.screen = current;
                 self.generation = self.generation.wrapping_add(1);
                 self.last = None;
+                self.last_x11_raw.clear();
                 self.apply_hardware();
             }
         }
@@ -615,6 +620,7 @@ impl Desktop {
                 self.retry_preferred_at = None;
                 self.generation = self.generation.wrapping_add(1);
                 self.last = None;
+                self.last_x11_raw.clear();
                 self.apply_hardware();
             }
         }
@@ -627,6 +633,7 @@ impl Desktop {
             self.backend =
                 Backend::Portal(portal::Grab::open(&self.screen, cursor)?);
             self.last = None;
+            self.last_x11_raw.clear();
             // 新 Grab 的硬件开关回到默认（关），按桌面记着的意愿补回来。
             self.apply_hardware();
         }
@@ -635,6 +642,7 @@ impl Desktop {
         {
             self.backend = Backend::Wlr(wlr_screencopy::Grab::open(&self.screen, cursor)?);
             self.last = None;
+            self.last_x11_raw.clear();
             self.apply_hardware();
         }
         // NvFBC scales and draws the cursor as it captures; both are fixed
@@ -734,14 +742,12 @@ impl Desktop {
                     break Err(error);
                 }
                 let size = output(self.screen.width, self.screen.height, quality, maximum);
-                let image = scale(grab.pixels(), (self.screen.width, self.screen.height), size);
-                // X11 cannot say whether anything changed; compare.
-                if self.last_size != size
-                    || self
-                        .last
-                        .as_deref()
-                        .is_none_or(|last| last.as_slice() != image.as_slice())
-                {
+                let raw = grab.pixels();
+                // X11 没有变更通知：先在原始缓冲上比对，静止画面直接跳过昂贵的整帧缩放。
+                if self.last_size != size || self.last_x11_raw.as_slice() != raw {
+                    self.last_x11_raw.clear();
+                    self.last_x11_raw.extend_from_slice(raw);
+                    let image = scale(raw, (self.screen.width, self.screen.height), size);
                     break Ok(Some((size, image)));
                 }
                 let now = Instant::now();
@@ -915,32 +921,240 @@ fn scale(source: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
     };
     // 尺寸为 0 时不给空的分段：`chunks_mut(0)` 会 panic。
     let band = height.div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        for (index, chunk) in out.chunks_mut(band * row_bytes).enumerate() {
-            let (columns, rows) = (&columns, &rows);
-            let mut work = move || {
-                // 两趟的中间行归本线程，不共享。
-                let mut row = vec![0u16; source_width * 4];
-                for (offset, line) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-                    let (top, bottom, weight) = rows[index * band + offset];
-                    blend_rows(
-                        &source[top * source_width * 4..(top + 1) * source_width * 4],
-                        &source[bottom * source_width * 4..(bottom + 1) * source_width * 4],
-                        weight,
-                        &mut row,
-                    );
-                    blend_columns(&row, columns, line);
-                }
-            };
-            // 最后一段留在本线程上跑：为它再起一个线程只是白付一次创建。
-            if index + 1 == threads.min(height.div_ceil(band)) {
-                work();
-            } else {
-                scope.spawn(work);
-            }
-        }
-    });
+    let actual_workers = out.chunks_mut(band * row_bytes).len();
+    if actual_workers <= 1 {
+        scale_band(source, source_width, &columns, &rows, 0, &mut out, row_bytes, &mut Vec::new());
+    } else {
+        scale_pool().run(
+            actual_workers,
+            source,
+            source_width,
+            &columns,
+            &rows,
+            band,
+            &mut out,
+            row_bytes,
+        );
+    }
     out
+}
+
+fn scale_band(
+    source: &[u8],
+    source_width: usize,
+    columns: &[Column],
+    rows: &[(usize, usize, u32)],
+    row_start: usize,
+    chunk: &mut [u8],
+    row_bytes: usize,
+    scratch: &mut Vec<u16>,
+) {
+    let needed = source_width * 4;
+    if scratch.len() < needed {
+        scratch.resize(needed, 0);
+    }
+    let row = &mut scratch[..needed];
+    for (offset, line) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+        let (top, bottom, weight) = rows[row_start + offset];
+        blend_rows(
+            &source[top * source_width * 4..(top + 1) * source_width * 4],
+            &source[bottom * source_width * 4..(bottom + 1) * source_width * 4],
+            weight,
+            row,
+        );
+        blend_columns(row, columns, line);
+    }
+}
+
+/// 持久化缩放线程池：避免高帧率缩放时每帧创建/销毁 OS 线程，并复用各线程的中间行缓冲。
+struct ScaleTask {
+    source_ptr: usize,
+    source_len: usize,
+    source_width: usize,
+    columns_ptr: usize,
+    columns_len: usize,
+    rows_ptr: usize,
+    rows_len: usize,
+    out_ptr: usize,
+    out_len: usize,
+    band: usize,
+    row_bytes: usize,
+    workers: usize,
+}
+
+struct ScaleState {
+    generation: u64,
+    remaining: usize,
+    task: Option<ScaleTask>,
+}
+
+struct ScalePool {
+    /// 串行化并发 `scale()` 调用，确保同一时刻只有一个活跃任务共享裸指针切片。
+    call_lock: std::sync::Mutex<()>,
+    shared: std::sync::Arc<(std::sync::Mutex<ScaleState>, std::sync::Condvar)>,
+    worker_count: usize,
+}
+
+impl ScalePool {
+    fn new(max_threads: usize) -> Self {
+        let worker_count = max_threads.saturating_sub(1);
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(ScaleState {
+                generation: 0,
+                remaining: 0,
+                task: None,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        for worker_idx in 0..worker_count {
+            let shared = std::sync::Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name(format!("scale-worker-{worker_idx}"))
+                .spawn(move || {
+                    let mut scratch = Vec::new();
+                    let mut seen = 0u64;
+                    loop {
+                        let task = {
+                            let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.generation == seen || guard.task.is_none() {
+                                guard = shared.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen = guard.generation;
+                            let t = guard.task.as_ref().expect("checked");
+                            ScaleTask {
+                                source_ptr: t.source_ptr,
+                                source_len: t.source_len,
+                                source_width: t.source_width,
+                                columns_ptr: t.columns_ptr,
+                                columns_len: t.columns_len,
+                                rows_ptr: t.rows_ptr,
+                                rows_len: t.rows_len,
+                                out_ptr: t.out_ptr,
+                                out_len: t.out_len,
+                                band: t.band,
+                                row_bytes: t.row_bytes,
+                                workers: t.workers,
+                            }
+                        };
+                        if worker_idx + 1 < task.workers {
+                            let start_byte = worker_idx * task.band * task.row_bytes;
+                            let end_byte = ((worker_idx + 1) * task.band * task.row_bytes)
+                                .min(task.out_len);
+                            if start_byte < end_byte {
+                                // SAFETY: 调用线程持 `call_lock` 并在 `remaining == 0` 前一直阻塞等待，
+                                // 保证所有切片有效且各工作线程写入互不重叠的字节区间。
+                                unsafe {
+                                    let source = std::slice::from_raw_parts(
+                                        task.source_ptr as *const u8,
+                                        task.source_len,
+                                    );
+                                    let columns = std::slice::from_raw_parts(
+                                        task.columns_ptr as *const Column,
+                                        task.columns_len,
+                                    );
+                                    let rows = std::slice::from_raw_parts(
+                                        task.rows_ptr as *const (usize, usize, u32),
+                                        task.rows_len,
+                                    );
+                                    let out = std::slice::from_raw_parts_mut(
+                                        (task.out_ptr as *mut u8).add(start_byte),
+                                        end_byte - start_byte,
+                                    );
+                                    scale_band(
+                                        source,
+                                        task.source_width,
+                                        columns,
+                                        rows,
+                                        worker_idx * task.band,
+                                        out,
+                                        task.row_bytes,
+                                        &mut scratch,
+                                    );
+                                }
+                            }
+                            let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.remaining -= 1;
+                            if guard.remaining == 0 {
+                                guard.task = None;
+                                shared.1.notify_all();
+                            }
+                        }
+                    }
+                })
+                .expect("spawn scale worker thread");
+        }
+        Self {
+            call_lock: std::sync::Mutex::new(()),
+            shared,
+            worker_count,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        workers: usize,
+        source: &[u8],
+        source_width: usize,
+        columns: &[Column],
+        rows: &[(usize, usize, u32)],
+        band: usize,
+        out: &mut [u8],
+        row_bytes: usize,
+    ) {
+        let _guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let spawned = workers.saturating_sub(1).min(self.worker_count);
+        if spawned == 0 {
+            scale_band(source, source_width, columns, rows, 0, out, row_bytes, &mut Vec::new());
+            return;
+        }
+        let main_start = spawned * band;
+        let main_byte = (main_start * row_bytes).min(out.len());
+        let total_len = out.len();
+        {
+            let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.remaining = spawned;
+            state.task = Some(ScaleTask {
+                source_ptr: source.as_ptr() as usize,
+                source_len: source.len(),
+                source_width,
+                columns_ptr: columns.as_ptr() as usize,
+                columns_len: columns.len(),
+                rows_ptr: rows.as_ptr() as usize,
+                rows_len: rows.len(),
+                out_ptr: out.as_mut_ptr() as usize,
+                out_len: total_len,
+                band,
+                row_bytes,
+                workers: spawned + 1,
+            });
+            self.shared.1.notify_all();
+        }
+        // 最后一段留在调用线程直接执行，减少一次唤醒开销。
+        scale_band(
+            source,
+            source_width,
+            columns,
+            rows,
+            main_start,
+            &mut out[main_byte..],
+            row_bytes,
+            &mut Vec::new(),
+        );
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        while state.remaining > 0 {
+            state = self.shared.1.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn scale_pool() -> &'static ScalePool {
+    static POOL: std::sync::OnceLock<ScalePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(8));
+        ScalePool::new(threads)
+    })
 }
 
 /// One channel of the vertical blend, seven fractional bits in the result: the
@@ -1250,6 +1464,57 @@ mod tests {
         let source = [10u8, 20, 30, 255].repeat(64 * 48);
         let out = scale(&source, (64, 48), (32, 24));
         assert!(out.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+    }
+
+    #[test]
+    fn pooled_scale_matches_single_threaded_reference() {
+        use super::{Column, scale_band};
+        let (sw, sh) = (1280u32, 960u32);
+        let (dw, dh) = (1152u32, 900u32);
+        let mut source = vec![0u8; (sw * sh * 4) as usize];
+        for (i, px) in source.chunks_exact_mut(4).enumerate() {
+            let x = i as u32 % sw;
+            let y = i as u32 / sw;
+            px.copy_from_slice(&[(x * 3) as u8, (y * 5) as u8, (x ^ y) as u8, 255]);
+        }
+        let actual = scale(&source, (sw, sh), (dw, dh));
+
+        let step_x = ((sw as u64) << 16) / dw as u64;
+        let step_y = ((sh as u64) << 16) / dh as u64;
+        let columns: Vec<Column> = (0..dw as usize)
+            .map(|x| {
+                let sx = ((x as u64 * step_x) + (step_x >> 1)).saturating_sub(1 << 15);
+                let left = ((sx >> 16) as usize).min(sw as usize - 1);
+                Column {
+                    left: left * 4,
+                    right: (left + 1).min(sw as usize - 1) * 4,
+                    weight: ((sx & 0xffff) as u32) >> 2,
+                }
+            })
+            .collect();
+        let rows: Vec<(usize, usize, u32)> = (0..dh as usize)
+            .map(|y| {
+                let sy = ((y as u64 * step_y) + (step_y >> 1)).saturating_sub(1 << 15);
+                let top = ((sy >> 16) as usize).min(sh as usize - 1);
+                (
+                    top,
+                    (top + 1).min(sh as usize - 1),
+                    ((sy & 0xffff) as u32) >> 2,
+                )
+            })
+            .collect();
+        let mut expected = vec![0u8; (dw * dh * 4) as usize];
+        scale_band(
+            &source,
+            sw as usize,
+            &columns,
+            &rows,
+            0,
+            &mut expected,
+            dw as usize * 4,
+            &mut Vec::new(),
+        );
+        assert_eq!(actual, expected);
     }
 }
 
