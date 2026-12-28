@@ -884,6 +884,9 @@ async fn run_authorized_account(
                                         port_mapping: current.host.port_mapping_allowed(),
                                         terminal: current.host.terminal_allowed(),
                                         terminal_local: current.host.terminal_local_allowed(),
+                                        remote_terminal_admin: current
+                                            .host
+                                            .terminal_admin_allowed(),
                                         remote_power: current.host.power_allowed(),
                                         wol: current.host.wol_allowed(),
                                         device_policies: current.host.device_policies(),
@@ -938,6 +941,7 @@ async fn run_authorized_account(
                                     port_mapping,
                                     terminal,
                                     terminal_local,
+                                    remote_terminal_admin,
                                     remote_power,
                                     wol,
                                     device_policies,
@@ -958,6 +962,9 @@ async fn run_authorized_account(
                                     current.host.set_port_mapping_allowed(port_mapping)?;
                                     current.host.set_terminal_allowed(terminal)?;
                                     current.host.set_terminal_local_allowed(terminal_local)?;
+                                    current
+                                        .host
+                                        .set_terminal_admin_allowed(remote_terminal_admin)?;
                                     current.host.set_power_allowed(remote_power)?;
                                     current.host.set_wol_allowed(wol)?;
                                     current.host.set_device_policies(device_policies)?;

@@ -26,6 +26,7 @@ pub(crate) struct CliOptions<'a> {
     pub(crate) shells: bool,
     pub(crate) kill: bool,
     pub(crate) rename: Option<String>,
+    pub(crate) elevated: bool,
     pub(crate) device: Option<String>,
     pub(crate) device_id: Option<String>,
     pub(crate) via_gui: bool,
@@ -133,6 +134,7 @@ async fn execute_via_relay(
     let port_c = port;
     let token_c = token.to_owned();
     let target_c = target.to_owned();
+    let elevated = opts.new && opts.elevated;
     tokio::task::spawn_blocking(move || {
         attach_blocking(
             edition,
@@ -144,6 +146,7 @@ async fn execute_via_relay(
             shell,
             cols,
             rows,
+            elevated,
         )
     })
     .await?
@@ -379,6 +382,7 @@ fn attach_blocking(
     shell: Option<String>,
     cols: u16,
     rows: u16,
+    elevated: bool,
 ) -> Result<()> {
     let (mut stream, mut reader) = prompt_unlock_and_retry(edition, port, &token, &target, || {
         let stream = request(
@@ -393,6 +397,7 @@ fn attach_blocking(
                 "shell": shell,
                 "cols": cols,
                 "rows": rows,
+                "elevated": elevated,
             }),
         )
         .map_err(ReplyError::Other)?;

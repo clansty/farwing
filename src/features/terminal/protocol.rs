@@ -195,6 +195,8 @@ pub(crate) struct NativeSessionMeta {
     pub(crate) shell_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) exit_code: Option<i32>,
+    #[serde(default)]
+    pub(crate) elevated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +206,12 @@ pub(crate) enum NativeMessage {
         version: u32,
         #[serde(default)]
         shells: Vec<ShellOption>,
+        #[serde(default)]
+        elevation_allowed: bool,
+        #[serde(default)]
+        elevation_available: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elevation_reason: Option<String>,
     },
     SessionsMeta {
         #[serde(default)]
@@ -254,6 +262,8 @@ pub(crate) struct OpenPayload {
     pub(crate) shell: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) elevated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -800,6 +810,9 @@ mod tests {
                 id: "pwsh".into(),
                 label: "PowerShell 7".into(),
             }],
+            elevation_allowed: true,
+            elevation_available: true,
+            elevation_reason: None,
         });
         let encoded = hello.encode().unwrap();
         assert_eq!(Packet::decode(&encoded).unwrap(), hello);
@@ -810,6 +823,7 @@ mod tests {
                 title: Some("vim".into()),
                 shell_label: Some("zsh".into()),
                 exit_code: None,
+                elevated: true,
             }],
         });
         let encoded = meta.encode().unwrap();
@@ -871,6 +885,7 @@ mod tests {
             option: OPTION_CLI_MUX.to_owned(),
             shell: None,
             name: None,
+            elevated: false,
         };
         let encoded = serde_json::to_string(&payload).unwrap();
         assert!(encoded.contains(r#""option":"cli_mux""#), "{encoded}");

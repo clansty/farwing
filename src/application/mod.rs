@@ -36,6 +36,7 @@ pub fn terminal_controller(
     shells: bool,
     kill: bool,
     rename: Option<String>,
+    elevated: bool,
     device: Option<String>,
     device_id: Option<String>,
     via_gui: bool,
@@ -49,6 +50,7 @@ pub fn terminal_controller(
         shells,
         kill,
         rename,
+        elevated,
         device,
         device_id,
         via_gui,
@@ -57,8 +59,8 @@ pub fn terminal_controller(
 
 /// 独立的用户会话终端守护进程入口（仅 Windows）。
 #[cfg(windows)]
-pub fn terminal_daemon() -> anyhow::Result<()> {
-    crate::features::host::terminal::win_daemon::run()
+pub fn terminal_daemon(elevated: bool) -> anyhow::Result<()> {
+    crate::features::host::terminal::win_daemon::run(elevated)
 }
 
 /// Linux 唤醒后退出主循环并重新 exec 启动控制中心，以重建不被睡眠拖慢的 GPU 设备。

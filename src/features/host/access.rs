@@ -153,6 +153,7 @@ struct Ownership {
     port_mapping: bool,
     terminal: bool,
     terminal_local: bool,
+    remote_terminal_admin: bool,
     remote_power: bool,
     wol: bool,
     power_executing: bool,
@@ -237,6 +238,7 @@ impl Default for Handle {
                 port_mapping: false,
                 terminal: false,
                 terminal_local: false,
+                remote_terminal_admin: false,
                 remote_power: false,
                 wol: false,
                 power_executing: false,
@@ -454,6 +456,7 @@ impl Handle {
         state.terminal = snapshot.terminal;
         // 终端关掉时这项也随之失效，快照里已经归一过，这里再兜一次。
         state.terminal_local = snapshot.terminal && snapshot.terminal_local;
+        state.remote_terminal_admin = snapshot.terminal && snapshot.remote_terminal_admin;
         state.remote_power = snapshot.remote_power;
         state.wol = snapshot.wol;
         state.status = snapshot.status;
@@ -569,6 +572,7 @@ impl Handle {
                 file_transfer,
                 port_mapping,
                 terminal,
+                remote_terminal_admin,
                 remote_power,
                 wol,
                 terminal_local,
@@ -597,6 +601,7 @@ impl Handle {
                 state.port_mapping = port_mapping;
                 state.terminal = terminal;
                 state.terminal_local = terminal && terminal_local;
+                state.remote_terminal_admin = terminal && remote_terminal_admin;
                 state.remote_power = remote_power;
                 state.wol = wol;
                 state.dirty = false;
@@ -761,6 +766,7 @@ impl Handle {
                 // 那需要重新确认一次。
                 if !allowed {
                     state.terminal_local = false;
+                    state.remote_terminal_admin = false;
                 }
                 state.settings_revision = state.settings_revision.wrapping_add(1);
                 state.dirty = true;
@@ -807,6 +813,24 @@ impl Handle {
         }
         // 关掉时本机的 shell 继续跑（它们属于本机用户），每条终端连接在
         // 下一个 pump tick 自行放手（见 `terminal::bind`）。
+        Ok(())
+    }
+    /// 是否允许主控端在远程终端中按需开启管理员权限会话（仅 Windows）。
+    pub(crate) fn terminal_admin_allowed(&self) -> bool {
+        let state = lock(&self.ownership);
+        state.terminal && state.remote_terminal_admin
+    }
+    pub(crate) fn set_terminal_admin_allowed(&self, allowed: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(state.active, "账号会话已结束");
+        let allowed = allowed && state.terminal;
+        if state.remote_terminal_admin != allowed {
+            state.remote_terminal_admin = allowed;
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
         Ok(())
     }
     pub(crate) fn set_port_mapping_allowed(&self, allowed: bool) -> anyhow::Result<()> {
@@ -1109,6 +1133,7 @@ impl Handle {
                 port_mapping,
                 terminal,
                 terminal_local,
+                remote_terminal_admin,
                 remote_power,
                 wol,
                 device_policies,
@@ -1130,6 +1155,7 @@ impl Handle {
                     state.port_mapping,
                     state.terminal,
                     state.terminal_local,
+                    state.remote_terminal_admin,
                     state.remote_power,
                     state.wol,
                     state.policies.clone(),
@@ -1151,6 +1177,7 @@ impl Handle {
                         port_mapping,
                         terminal,
                         terminal_local,
+                        remote_terminal_admin,
                         remote_power,
                         wol,
                         device_policies,
@@ -1171,6 +1198,7 @@ impl Handle {
                         file_transfer,
                         port_mapping,
                         terminal,
+                        remote_terminal_admin,
                         remote_power,
                         wol,
                         terminal_local,
@@ -1768,6 +1796,15 @@ impl Lease {
             && !self.handle.guest
             && state.terminal
             && state.terminal_local
+    }
+    /// 本次许可是否允许主控端在远程终端中按需开启管理员权限会话。
+    pub(crate) fn terminal_admin_allowed(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state)
+            && self.assistance.is_none()
+            && !self.handle.guest
+            && state.terminal
+            && state.remote_terminal_admin
     }
     /// 记录这条终端连接是否正处在本机自己开的 shell 里，供访问提示使用。
     pub(crate) fn terminal_on_local(&self, attached: bool) {

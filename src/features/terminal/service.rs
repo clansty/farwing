@@ -87,6 +87,9 @@ pub(crate) struct Snapshot {
     pub(crate) native_enhanced: bool,
     pub(crate) available_shells: Vec<ShellOption>,
     pub(crate) native_meta: BTreeMap<u32, NativeSessionMeta>,
+    pub(crate) elevation_allowed: bool,
+    pub(crate) elevation_available: bool,
+    pub(crate) elevation_reason: Option<String>,
     pub(crate) error: Option<String>,
 }
 
@@ -132,6 +135,7 @@ enum Command {
         shell: Option<String>,
         cols: u16,
         rows: u16,
+        elevated: bool,
         input: mpsc::Receiver<ClientInput>,
         output: mpsc::UnboundedSender<ServiceOutput>,
         reply: oneshot::Sender<Result<AttachedInfo>>,
@@ -202,6 +206,7 @@ impl Handle {
             .context("终端服务已停止")?
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach(
         &self,
         session: Option<u32>,
@@ -209,6 +214,7 @@ impl Handle {
         shell: Option<String>,
         cols: u16,
         rows: u16,
+        elevated: bool,
     ) -> Result<Attach> {
         let (input_tx, input_rx) = mpsc::channel(64);
         let (output_tx, output_rx) = mpsc::unbounded_channel();
@@ -220,6 +226,7 @@ impl Handle {
                 shell,
                 cols,
                 rows,
+                elevated,
                 input: input_rx,
                 output: output_tx,
                 reply,
@@ -1148,6 +1155,7 @@ async fn execute_ready_command(
             shell,
             cols,
             rows,
+            elevated,
             input,
             output,
             reply,
@@ -1159,6 +1167,7 @@ async fn execute_ready_command(
                 option: OPTION_CLI_MUX.to_owned(),
                 shell: shell.as_deref().filter(|s| !s.is_empty()).map(str::to_owned),
                 name: name.as_deref().filter(|n| !n.is_empty()).map(str::to_owned),
+                elevated,
             };
             let frame = Frame::json(FrameType::Open, requested, &payload)?;
             pending.opens.push_back(PendingOpen {
@@ -1235,10 +1244,19 @@ async fn handle_packet(
     check_env_deadline: &mut Option<Instant>,
 ) -> Result<()> {
     match packet {
-        Packet::Native(NativeMessage::Hello { shells, .. }) => {
+        Packet::Native(NativeMessage::Hello {
+            shells,
+            elevation_allowed,
+            elevation_available,
+            elevation_reason,
+            ..
+        }) => {
             {
                 let mut s = lock(state);
                 s.native_enhanced = true;
+                s.elevation_allowed = elevation_allowed;
+                s.elevation_available = elevation_available;
+                s.elevation_reason = elevation_reason;
                 s.available_shells = shells.clone();
             }
             while let Some(reply) = pending.shells.pop_front() {
@@ -1588,6 +1606,7 @@ mod tests {
             option: OPTION_CLI_MUX.to_owned(),
             shell: None,
             name: None,
+            elevated: false,
         };
         let encoded = serde_json::to_string(&payload).unwrap();
         assert!(encoded.contains(r#""option":"cli_mux""#), "{encoded}");

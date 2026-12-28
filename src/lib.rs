@@ -77,6 +77,7 @@ pub async fn debug_dual_probe(
         None,
         80,
         24,
+        false,
     )?;
     let info = attach
         .ready

@@ -101,7 +101,10 @@ enum Commands {
     },
     #[cfg(windows)]
     #[command(hide = true)]
-    TerminalDaemon,
+    TerminalDaemon {
+        #[arg(long)]
+        elevated: bool,
+    },
     #[cfg(windows)]
     #[command(hide = true)]
     Component {
@@ -169,6 +172,9 @@ enum Commands {
         /// 重命名指定的远端终端会话编号
         #[arg(long)]
         rename: Option<String>,
+        /// 新建远端终端时请求管理员权限（仅 Windows 被控端支持）
+        #[arg(long)]
+        elevated: bool,
         /// 对端设备名称（必须唯一且完全匹配）
         #[arg(long, conflicts_with = "device_id")]
         device: Option<String>,
@@ -496,7 +502,7 @@ fn main() -> Result<()> {
             openuuyc::application::capture_agent(&pipe, parent)
         }
         #[cfg(windows)]
-        Commands::TerminalDaemon => openuuyc::application::terminal_daemon(),
+        Commands::TerminalDaemon { elevated } => openuuyc::application::terminal_daemon(elevated),
         #[cfg(target_os = "linux")]
         Commands::Service { .. } | Commands::GreeterGrant => {
             openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
@@ -515,6 +521,7 @@ fn main() -> Result<()> {
             shells,
             kill,
             rename,
+            elevated,
             device,
             device_id,
             via_gui,
@@ -529,6 +536,7 @@ fn main() -> Result<()> {
                     shells,
                     kill,
                     rename,
+                    elevated,
                     device,
                     device_id,
                     via_gui,
@@ -712,7 +720,7 @@ fn internal_role(command: &Commands) -> bool {
         | Commands::HostResident { .. }
         | Commands::InputAgent { .. }
         | Commands::CaptureAgent { .. }
-        | Commands::TerminalDaemon => true,
+        | Commands::TerminalDaemon { .. } => true,
         _ => false,
     }
 }

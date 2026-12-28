@@ -377,7 +377,11 @@ async fn handle_connection(stream: TcpStream, resolver: Resolver, token: String)
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| u16::try_from(value).ok())
                 .unwrap_or(24);
-            let attach = handle.attach(session, name, shell, cols, rows)?;
+            let elevated = request
+                .get("elevated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let attach = handle.attach(session, name, shell, cols, rows, elevated)?;
             let Attach {
                 ready,
                 input,

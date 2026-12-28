@@ -78,6 +78,8 @@ pub(crate) enum Request {
         terminal: bool,
         #[serde(default)]
         terminal_local: bool,
+        #[serde(default)]
+        remote_terminal_admin: bool,
         remote_power: bool,
         wol: bool,
         #[serde(default)]
@@ -137,6 +139,8 @@ pub(crate) struct Snapshot {
     pub terminal: bool,
     #[serde(default)]
     pub terminal_local: bool,
+    #[serde(default)]
+    pub remote_terminal_admin: bool,
     #[serde(default)]
     pub remote_power: bool,
     #[serde(default)]

@@ -738,6 +738,7 @@ impl Sessions {
                 shell_label: (!session.shell_label.is_empty())
                     .then(|| session.shell_label.clone()),
                 exit_code: session.exit_code,
+                elevated: false,
             })
             .collect();
         items.sort_by_key(|item| item.session_id);
@@ -1872,7 +1873,13 @@ async fn handle_posix_pb(
                 let shells = crate::platform::terminal::discover_shells();
                 let _ = send_packet_channel(
                     channel,
-                    &Packet::Native(NativeMessage::Hello { version: 1, shells }),
+                    &Packet::Native(NativeMessage::Hello {
+                        version: 1,
+                        shells,
+                        elevation_allowed: false,
+                        elevation_available: false,
+                        elevation_reason: None,
+                    }),
                 )
                 .await;
                 let items = lock_table(table).native_meta(Owner::new(&owner_account, local));
@@ -1965,6 +1972,22 @@ async fn run_windows_channel(
                     hello_sent = false;
                     backend = None;
                     events_rx = None;
+                } else {
+                    let admin_allowed = lease.terminal_admin_allowed();
+                    if let Some(b) = backend.as_ref() {
+                        let _ = b.call(AgentCommand::SetAdminAllowed(admin_allowed)).await;
+                        if terminal_extension && hello_sent {
+                            let _ = send_win_native_hello(&channel, b, admin_allowed).await;
+                        }
+                        if !admin_allowed {
+                            let _ = send_pb_adaptive(
+                                &channel,
+                                &pb_is_string,
+                                &TerminalPb::SessionChanged,
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             event = async {
@@ -2058,9 +2081,10 @@ async fn run_windows_channel(
 fn ensure_win_backend<'a>(
     backend: &'a mut Option<win_agent::Backend>,
     events_rx: &mut Option<mpsc::UnboundedReceiver<win_store::StoreEvent>>,
+    admin_allowed: bool,
 ) -> anyhow::Result<&'a win_agent::Backend> {
     if backend.is_none() {
-        let (b, rx) = win_agent::Backend::start()?;
+        let (b, rx) = win_agent::Backend::start(admin_allowed)?;
         *backend = Some(b);
         *events_rx = Some(rx);
     }
@@ -2093,14 +2117,23 @@ fn win_check_gate(
 async fn send_win_native_hello(
     channel: &Arc<RTCDataChannel>,
     backend: &win_agent::Backend,
+    admin_allowed: bool,
 ) -> anyhow::Result<()> {
     let shells = match backend.call(win_agent::AgentCommand::DiscoverShells).await {
         Ok(win_agent::CommandResult::Shells(shells)) => shells,
         _ => Vec::new(),
     };
+    let (elevation_allowed, elevation_available, elevation_reason) =
+        win_agent::elevation_status(admin_allowed);
     send_packet_channel(
         channel,
-        &Packet::Native(NativeMessage::Hello { version: 1, shells }),
+        &Packet::Native(NativeMessage::Hello {
+            version: 1,
+            shells,
+            elevation_allowed,
+            elevation_available,
+            elevation_reason,
+        }),
     )
     .await?;
     if let Ok(win_agent::CommandResult::NativeMeta(items)) =
@@ -2156,9 +2189,10 @@ async fn handle_windows_packet(
             )
             .await?;
             if code == 0 && terminal_extension && !*hello_sent {
-                if let Ok(b) = ensure_win_backend(backend, events_rx) {
+                let admin_allowed = lease.terminal_admin_allowed();
+                if let Ok(b) = ensure_win_backend(backend, events_rx, admin_allowed) {
                     *hello_sent = true;
-                    let _ = send_win_native_hello(channel, b).await;
+                    let _ = send_win_native_hello(channel, b, admin_allowed).await;
                 }
             }
             Ok(())
@@ -2181,7 +2215,7 @@ async fn handle_windows_packet(
                 )
                 .await;
             }
-            let b = ensure_win_backend(backend, events_rx)?;
+            let b = ensure_win_backend(backend, events_rx, lease.terminal_admin_allowed())?;
             match b
                 .call(AgentCommand::RenameSession {
                     request_id,
@@ -2266,9 +2300,10 @@ async fn handle_windows_packet(
                 )?;
                 send_packet_channel(channel, &Packet::Frame(resp)).await?;
                 if code == 0 && terminal_extension && !*hello_sent {
-                    if let Ok(b) = ensure_win_backend(backend, events_rx) {
+                    let admin_allowed = lease.terminal_admin_allowed();
+                    if let Ok(b) = ensure_win_backend(backend, events_rx, admin_allowed) {
                         *hello_sent = true;
-                        let _ = send_win_native_hello(channel, b).await;
+                        let _ = send_win_native_hello(channel, b, admin_allowed).await;
                     }
                 }
                 Ok(())
@@ -2289,6 +2324,7 @@ async fn handle_windows_packet(
                         option: String::new(),
                         shell: None,
                         name: None,
+                        elevated: false,
                     }
                 } else {
                     match serde_json::from_slice(&frame.payload) {
@@ -2310,7 +2346,11 @@ async fn handle_windows_packet(
                     shell = payload.shell.as_deref().unwrap_or(""),
                     "windows host terminal open"
                 );
-                let b = match ensure_win_backend(backend, events_rx) {
+                let b = match ensure_win_backend(
+                    backend,
+                    events_rx,
+                    lease.terminal_admin_allowed(),
+                ) {
                     Ok(b) => b,
                     Err(error) => {
                         let resp = Frame::json(
@@ -2331,6 +2371,7 @@ async fn handle_windows_packet(
                         shell: payload.shell.unwrap_or_default(),
                         name: payload.name.unwrap_or_default(),
                         native_replay: terminal_extension,
+                        elevated: payload.elevated,
                     })
                     .await
                 {
@@ -2366,7 +2407,7 @@ async fn handle_windows_packet(
                     )?;
                     return send_packet_channel(channel, &Packet::Frame(err)).await;
                 }
-                let b = ensure_win_backend(backend, events_rx)?;
+                let b = ensure_win_backend(backend, events_rx, lease.terminal_admin_allowed())?;
                 if let Ok(CommandResult::FrameError {
                     session_id,
                     code,
@@ -2394,7 +2435,7 @@ async fn handle_windows_packet(
                 let Ok(payload) = serde_json::from_slice::<ResizePayload>(&frame.payload) else {
                     return Ok(());
                 };
-                let b = ensure_win_backend(backend, events_rx)?;
+                let b = ensure_win_backend(backend, events_rx, lease.terminal_admin_allowed())?;
                 let _ = b
                     .call(AgentCommand::Resize {
                         session_id: frame.session,
@@ -2411,7 +2452,7 @@ async fn handle_windows_packet(
                 let Ok(payload) = serde_json::from_slice::<SignalPayload>(&frame.payload) else {
                     return Ok(());
                 };
-                let b = ensure_win_backend(backend, events_rx)?;
+                let b = ensure_win_backend(backend, events_rx, lease.terminal_admin_allowed())?;
                 let _ = b
                     .call(AgentCommand::Signal {
                         session_id: frame.session,
@@ -2439,7 +2480,7 @@ async fn handle_windows_packet(
                     )?;
                     return send_packet_channel(channel, &Packet::Frame(err)).await;
                 }
-                let b = ensure_win_backend(backend, events_rx)?;
+                let b = ensure_win_backend(backend, events_rx, lease.terminal_admin_allowed())?;
                 if let Ok(CommandResult::FrameError {
                     session_id,
                     code,
@@ -2464,7 +2505,11 @@ async fn handle_windows_packet(
                     let resp = Frame::new(FrameType::ListSessionsResp, 0, b"[]".to_vec());
                     return send_packet_channel(channel, &Packet::Frame(resp)).await;
                 }
-                let b = match ensure_win_backend(backend, events_rx) {
+                let b = match ensure_win_backend(
+                    backend,
+                    events_rx,
+                    lease.terminal_admin_allowed(),
+                ) {
                     Ok(b) => b,
                     Err(_) => {
                         let resp = Frame::new(FrameType::ListSessionsResp, 0, b"[]".to_vec());
@@ -2522,7 +2567,7 @@ async fn handle_windows_packet(
                     )?;
                     return send_packet_channel(channel, &Packet::Frame(resp)).await;
                 }
-                let b = ensure_win_backend(backend, events_rx)?;
+                let b = ensure_win_backend(backend, events_rx, lease.terminal_admin_allowed())?;
                 match b
                     .call(AgentCommand::KillSession {
                         session_id: target_id,
@@ -2653,6 +2698,13 @@ async fn handle_frame(
             }
             FrameType::Open => {
                 let parsed = serde_json::from_slice::<OpenPayload>(&frame.payload).ok();
+                if parsed.as_ref().is_some_and(|p| p.elevated) {
+                    outgoing.push((
+                        FrameType::OpenResp,
+                        frame.session,
+                        reply(403, "当前平台不支持远程终端提权", frame.session),
+                    ));
+                } else {
                 // 不按 option 白名单拒绝主控端，兼容不同版本官方客户端。
                 let (cols, rows) = geometry(&frame.payload);
                 let shell = match parsed
@@ -2712,6 +2764,7 @@ async fn handle_frame(
                 ));
                 if !replay.is_empty() {
                     replay_chunk = Some((session, replay));
+                }
                 }
             }
             FrameType::Stdin => {

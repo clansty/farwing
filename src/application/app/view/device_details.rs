@@ -932,6 +932,7 @@ impl DeviceCenterApp {
                 });
                 let mut launch_session = None;
                 let mut manual_new = false;
+                let mut manual_new_elevated = false;
                 let mut retry = false;
                 let mut kill_session = None;
                 let mut rename_submit: Option<(u32, String)> = None;
@@ -1123,6 +1124,13 @@ impl DeviceCenterApp {
                                                 })
                                                 .strong(),
                                             );
+                                            if native.is_some_and(|m| m.elevated) {
+                                                ui.label(
+                                                    egui::RichText::new("管理员")
+                                                        .small()
+                                                        .color(AMBER),
+                                                );
+                                            }
                                             if let Some(exit_code) = native.and_then(|m| m.exit_code) {
                                                 ui.label(
                                                     egui::RichText::new(format!(
@@ -1217,12 +1225,30 @@ impl DeviceCenterApp {
                                         }
                                     });
                                 }
-                                if ui
-                                    .add(crate::ui::controls::secondary("新建终端"))
-                                    .clicked()
-                                {
-                                    manual_new = true;
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(crate::ui::controls::secondary("新建终端"))
+                                        .clicked()
+                                    {
+                                        manual_new = true;
+                                    }
+                                    if state.elevation_allowed {
+                                        let reason = state
+                                            .elevation_reason
+                                            .as_deref()
+                                            .unwrap_or("对端当前不支持管理员终端");
+                                        if ui
+                                            .add_enabled(
+                                                state.elevation_available,
+                                                crate::ui::controls::secondary("管理员终端"),
+                                            )
+                                            .on_disabled_hover_text(reason)
+                                            .clicked()
+                                        {
+                                            manual_new_elevated = true;
+                                        }
+                                    }
+                                });
                             }
                             _ => {
                                 ui.horizontal(|ui| {
@@ -1287,19 +1313,26 @@ impl DeviceCenterApp {
                 let selected_shell = (!self.center_ui.terminal_selected_shell.is_empty())
                     .then(|| self.center_ui.terminal_selected_shell.clone());
                 if manual_new
+                    || manual_new_elevated
                     || (popup_open
                         && empty_ready
                         && !is_auto
                         && self.center_ui.terminal_rename.is_none())
                 {
                     self.center_ui.terminal_auto_target = Some(key.clone());
-                    self.launch_remote_terminal(edition, &id, None, selected_shell.as_deref());
+                    self.launch_remote_terminal(
+                        edition,
+                        &id,
+                        None,
+                        selected_shell.as_deref(),
+                        manual_new_elevated,
+                    );
                 } else if !popup_open && is_auto {
                     self.center_ui.terminal_auto_target = None;
                 }
                 if let Some(session) = launch_session {
                     self.center_ui.terminal_auto_target = Some(key.clone());
-                    self.launch_remote_terminal(edition, &id, Some(session), None);
+                    self.launch_remote_terminal(edition, &id, Some(session), None, false);
                 }
                 terminal_retry |= retry;
                 let rect = egui::Rect::from_min_size(

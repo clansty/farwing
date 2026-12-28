@@ -74,6 +74,10 @@ impl DeviceCenterApp {
         let terminal_supported = terminal_refusal.is_none();
         let mut terminal = host.terminal_allowed();
         let mut terminal_local = host.terminal_local_allowed();
+        #[cfg(windows)]
+        let mut terminal_admin = host.terminal_admin_allowed();
+        #[cfg(not(windows))]
+        let terminal_admin = false;
         let mut clipboard = host.clipboard_settings();
         let before = (
             files,
@@ -83,6 +87,7 @@ impl DeviceCenterApp {
             terminal,
             clipboard,
             terminal_local,
+            terminal_admin,
         );
         let enabled = usize::from(clipboard.enabled)
             + usize::from(clipboard.enabled && clipboard.files)
@@ -96,6 +101,8 @@ impl DeviceCenterApp {
                     wol,
                     terminal && terminal_supported,
                     terminal_local && terminal_supported,
+                    #[cfg(windows)]
+                    (terminal && terminal_supported && terminal_admin),
                 ]
                 .into_iter()
                 .filter(|v| *v)
@@ -104,7 +111,7 @@ impl DeviceCenterApp {
         let total = if guest {
             2
         } else {
-            6 + 2 * usize::from(terminal_supported)
+            6 + usize::from(terminal_supported) * if cfg!(windows) { 3 } else { 2 }
         };
         let generation = self.edition_state(edition).login_generation;
         let id = egui::Id::new(("host-access-settings", edition, generation));
@@ -187,6 +194,24 @@ impl DeviceCenterApp {
                                         .small()
                                         .color(MUTED),
                                     );
+                                    #[cfg(windows)]
+                                    {
+                                        let mut admin_shown = terminal_admin && before.4;
+                                        ui.add_enabled_ui(before.4 && terminal, |ui| {
+                                            crate::ui::controls::switch_row(
+                                                ui,
+                                                "允许管理员权限终端",
+                                                &mut admin_shown,
+                                            )
+                                            .on_hover_text(
+                                                "允许主控端在远程终端中按需开启管理员权限会话（需安装系统服务或以管理员身份运行本程序）",
+                                            )
+                                            .on_disabled_hover_text("请先开启终端权限");
+                                        });
+                                        if before.4 && terminal {
+                                            terminal_admin = admin_shown;
+                                        }
+                                    }
                                 });
                                 let running = crate::features::host::terminal::running();
                                 if running > 0 {
@@ -246,6 +271,10 @@ impl DeviceCenterApp {
         }
         if !terminal {
             terminal_local = false;
+            #[cfg(windows)]
+            {
+                terminal_admin = false;
+            }
         }
         let results = [
             (files != before.0).then(|| host.set_file_transfer_allowed(files)),
@@ -254,6 +283,8 @@ impl DeviceCenterApp {
             (wol != before.3).then(|| host.set_wol_allowed(wol)),
             (terminal != before.4).then(|| host.set_terminal_allowed(terminal)),
             (terminal_local != before.6).then(|| host.set_terminal_local_allowed(terminal_local)),
+            #[cfg(windows)]
+            (terminal_admin != before.7).then(|| host.set_terminal_admin_allowed(terminal_admin)),
             (clipboard != before.5).then(|| host.set_clipboard_settings(clipboard)),
         ];
         let mut changed = false;

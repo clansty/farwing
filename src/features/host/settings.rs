@@ -35,6 +35,8 @@ struct Record {
     #[serde(default)]
     terminal_local: bool,
     #[serde(default)]
+    remote_terminal_admin: bool,
+    #[serde(default)]
     remote_power: bool,
     #[serde(default)]
     wol: bool,
@@ -71,6 +73,7 @@ pub(super) fn login_screen(bytes: &[u8]) -> Result<Vec<u8>> {
     record.port_mapping = false;
     record.terminal = false;
     record.terminal_local = false;
+    record.remote_terminal_admin = false;
     record.remote_power = false;
     record.wol = false;
     Ok(serde_json::to_vec(&record)?)
@@ -116,6 +119,7 @@ impl Store {
         bool,
         bool,
         bool,
+        bool,
         super::policy::DevicePolicies,
     )> {
         let bytes = match self.0.get_secret() {
@@ -130,6 +134,7 @@ impl Store {
                     Default::default(),
                     Default::default(),
                     true,
+                    false,
                     false,
                     false,
                     false,
@@ -159,6 +164,7 @@ impl Store {
             record.file_transfer,
             record.port_mapping,
             record.terminal,
+            record.remote_terminal_admin,
             record.remote_power,
             record.wol,
             record.terminal_local,
@@ -178,6 +184,7 @@ impl Store {
         file_transfer: bool,
         port_mapping: bool,
         terminal: bool,
+        remote_terminal_admin: bool,
         remote_power: bool,
         wol: bool,
         terminal_local: bool,
@@ -202,6 +209,7 @@ impl Store {
                 file_transfer,
                 port_mapping,
                 terminal,
+                remote_terminal_admin,
                 remote_power,
                 wol,
                 terminal_local,
@@ -224,6 +232,7 @@ mod login_screen_tests {
             "port_mapping": true,
             "terminal": true,
             "terminal_local": true,
+            "remote_terminal_admin": true,
             "remote_power": true,
             "wol": true
         });
@@ -237,6 +246,7 @@ mod login_screen_tests {
             "port_mapping",
             "terminal",
             "terminal_local",
+            "remote_terminal_admin",
             "remote_power",
             "wol",
         ] {

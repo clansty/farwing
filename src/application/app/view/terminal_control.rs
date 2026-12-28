@@ -34,6 +34,7 @@ impl super::DeviceCenterApp {
         target: &str,
         session: Option<u32>,
         shell: Option<&str>,
+        elevated: bool,
     ) {
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
@@ -55,6 +56,9 @@ impl super::DeviceCenterApp {
             Some(handle) => args.push(handle.to_string().into()),
             None => {
                 args.push("--new".into());
+                if elevated {
+                    args.push("--elevated".into());
+                }
                 if let Some(shell) = shell.filter(|s| !s.is_empty()) {
                     args.push("--shell".into());
                     args.push(shell.into());

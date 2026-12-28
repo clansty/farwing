@@ -74,6 +74,7 @@ struct SessionEntry {
     shell: String,
     shell_display: String,
     title: Option<String>,
+    elevated: bool,
     created_at_ms: i64,
     last_active_ms: i64,
     state: SessionState,
@@ -112,6 +113,7 @@ impl SessionEntry {
                 SessionState::Running => None,
                 SessionState::Exited(code) => Some(code),
             },
+            elevated: self.elevated,
         }
     }
 
@@ -157,6 +159,7 @@ impl SessionEntry {
 struct Inner {
     sessions: BTreeMap<u32, SessionEntry>,
     clients: HashMap<u64, mpsc::UnboundedSender<StoreEvent>>,
+    elevated: bool,
     next_id: u32,
     next_pty_gen: u64,
 }
@@ -173,17 +176,24 @@ impl Drop for Store {
 }
 
 impl Store {
-    pub(crate) fn global() -> &'static Self {
-        static STORE: OnceLock<Store> = OnceLock::new();
-        STORE.get_or_init(Store::new)
+    pub(crate) fn global_for(elevated: bool) -> &'static Self {
+        static NORMAL_STORE: OnceLock<Store> = OnceLock::new();
+        static ELEVATED_STORE: OnceLock<Store> = OnceLock::new();
+        if elevated {
+            ELEVATED_STORE.get_or_init(|| Store::new_with_mode(true))
+        } else {
+            NORMAL_STORE.get_or_init(|| Store::new_with_mode(false))
+        }
     }
 
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new_with_mode(elevated: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 sessions: BTreeMap::new(),
                 clients: HashMap::new(),
-                next_id: 1,
+                elevated,
+                // 普通会话使用奇数 ID，提权会话使用偶数 ID，方便在桥接路由阶段区分。
+                next_id: if elevated { 2 } else { 1 },
                 next_pty_gen: 1,
             })),
             next_client: AtomicU64::new(1),
@@ -438,6 +448,7 @@ impl Store {
                 Some(norm) => norm,
                 None => unique_default_name(&inner.sessions, id),
             };
+            let elevated = inner.elevated;
             inner.sessions.insert(
                 id,
                 SessionEntry {
@@ -446,6 +457,7 @@ impl Store {
                     shell: shell.to_owned(),
                     shell_display: String::new(),
                     title: None,
+                    elevated,
                     created_at_ms: now_ms,
                     last_active_ms: now_ms,
                     state: SessionState::Running,
@@ -769,10 +781,16 @@ fn handle_exit(shared: &Mutex<Inner>, session_id: u32, pty_gen: u64, exit_code: 
 }
 
 fn allocate_id(inner: &mut Inner) -> Option<u32> {
-    for _ in 0..=MAX_SESSIONS {
+    let parity = if inner.elevated { 0 } else { 1 };
+    for _ in 0..=(MAX_SESSIONS * 2) {
         let id = inner.next_id;
-        inner.next_id = if id >= u32::MAX - 1 { 1 } else { id + 1 };
-        if id > 0 && !inner.sessions.contains_key(&id) {
+        let next = id.saturating_add(2);
+        inner.next_id = if next >= u32::MAX - 2 {
+            if inner.elevated { 2 } else { 1 }
+        } else {
+            next
+        };
+        if id > 0 && id % 2 == parity && !inner.sessions.contains_key(&id) {
             return Some(id);
         }
     }
