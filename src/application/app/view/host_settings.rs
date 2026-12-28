@@ -1,6 +1,142 @@
 use super::*;
 
+#[cfg(windows)]
+pub(super) struct AdminTerminalAuthDialog {
+    edition: Edition,
+    password: String,
+    error: Option<String>,
+    focus: bool,
+}
+
+#[cfg(windows)]
+impl AdminTerminalAuthDialog {
+    fn new(edition: Edition) -> Self {
+        Self {
+            edition,
+            password: String::new(),
+            error: None,
+            focus: true,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AdminTerminalAuthDialog {
+    fn drop(&mut self) {
+        unsafe {
+            for b in self.password.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.password.clear();
+    }
+}
+
 impl DeviceCenterApp {
+    pub(super) fn wol_setup_dialog_blocked_by_admin_auth(&mut self, ctx: &egui::Context) -> bool {
+        #[cfg(windows)]
+        {
+            if self.center_ui.admin_terminal_auth.is_some() {
+                self.admin_terminal_auth_dialog(ctx);
+                return true;
+            }
+        }
+        let _ = ctx;
+        false
+    }
+
+    #[cfg(windows)]
+    fn admin_terminal_auth_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.center_ui.admin_terminal_auth.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("admin-terminal-auth-modal"))
+            .frame(crate::ui::controls::dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.set_max_width(400.0);
+                ui.label(RichText::new("验证 Windows 账户密码").strong().size(15.0));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "当前设备正处于被控会话中。为防止远端静默提权，开启「允许管理员权限终端」需要验证当前 Windows 账户登录密码。",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                let input = ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut dialog.password)
+                        .password(true)
+                        .hint_text("输入当前 Windows 账户密码"),
+                );
+                if dialog.focus {
+                    input.request_focus();
+                    dialog.focus = false;
+                }
+                if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                if let Some(err) = &dialog.error {
+                    ui.add_space(6.0);
+                    ui.colored_label(RED, err);
+                }
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(crate::ui::controls::primary("验证并开启")).clicked() {
+                        submit = true;
+                    }
+                    if ui.add(crate::ui::controls::secondary("取消")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            keep_open = false;
+        } else if submit {
+            if dialog.password.is_empty() {
+                dialog.error = Some("请输入 Windows 账户密码".into());
+                dialog.focus = true;
+            } else {
+                let mut pw = std::mem::take(&mut dialog.password);
+                match crate::features::host::terminal::win_auth::verify_current_user_password(
+                    &mut pw,
+                ) {
+                    crate::features::host::terminal::win_auth::UnlockOutcome::Verified
+                    | crate::features::host::terminal::win_auth::UnlockOutcome::AlreadyUnlocked => {
+                        keep_open = false;
+                        let edition = dialog.edition;
+                        if let Some(host) = self.edition_state(edition).host.clone() {
+                            match host.set_terminal_admin_allowed(true) {
+                                Ok(()) => self.save_host_settings(edition),
+                                Err(error) => {
+                                    self.status = StatusMessage::error(error.to_string());
+                                }
+                            }
+                        }
+                    }
+                    crate::features::host::terminal::win_auth::UnlockOutcome::PasswordError => {
+                        dialog.error = Some("Windows 账户密码错误".into());
+                        dialog.focus = true;
+                    }
+                    crate::features::host::terminal::win_auth::UnlockOutcome::Unavailable(_) => {
+                        dialog.error = Some(
+                            "无法验证当前 Windows 账户密码，请断开被控连接后再开启".into(),
+                        );
+                        dialog.focus = true;
+                    }
+                }
+            }
+        }
+        if keep_open {
+            self.center_ui.admin_terminal_auth = Some(dialog);
+        }
+    }
     pub(super) fn notification_settings(&mut self, ui: &mut egui::Ui) {
         section(ui, "远程访问通知");
         let mut mode = self.notifications.mode;
@@ -78,6 +214,10 @@ impl DeviceCenterApp {
         let mut terminal_admin = host.terminal_admin_allowed();
         #[cfg(not(windows))]
         let terminal_admin = false;
+        #[cfg(windows)]
+        let mut block_self = host.block_remote_self_control();
+        #[cfg(not(windows))]
+        let block_self = false;
         let mut clipboard = host.clipboard_settings();
         let before = (
             files,
@@ -88,9 +228,15 @@ impl DeviceCenterApp {
             clipboard,
             terminal_local,
             terminal_admin,
+            block_self,
         );
         let enabled = usize::from(clipboard.enabled)
             + usize::from(clipboard.enabled && clipboard.files)
+            + if cfg!(windows) {
+                usize::from(block_self)
+            } else {
+                0
+            }
             + if guest {
                 0
             } else {
@@ -109,9 +255,10 @@ impl DeviceCenterApp {
                 .count()
             };
         let total = if guest {
-            2
+            2 + usize::from(cfg!(windows))
         } else {
-            6 + usize::from(terminal_supported) * if cfg!(windows) { 3 } else { 2 }
+            6 + usize::from(cfg!(windows))
+                + usize::from(terminal_supported) * if cfg!(windows) { 3 } else { 2 }
         };
         let generation = self.edition_state(edition).login_generation;
         let id = egui::Id::new(("host-access-settings", edition, generation));
@@ -154,6 +301,15 @@ impl DeviceCenterApp {
                             )
                             .on_disabled_hover_text("请先开启剪贴板同步");
                         });
+                        #[cfg(windows)]
+                        crate::ui::controls::switch_row(
+                            ui,
+                            "禁止远端操作本程序窗口",
+                            &mut block_self,
+                        )
+                        .on_hover_text(
+                            "远程协助及开启敏感窗口保护时始终生效；开启后同账号远程连接也无法通过键鼠操作 OpenUUYC 窗口（本机物理操作不受影响）",
+                        );
                         if !guest {
                             let ui = &mut columns[1];
                             ui.label(RichText::new("系统与网络").strong());
@@ -276,6 +432,17 @@ impl DeviceCenterApp {
                 terminal_admin = false;
             }
         }
+        #[cfg(windows)]
+        let terminal_admin_result = if terminal_admin != before.7 {
+            if terminal_admin && host.status().session_active {
+                self.center_ui.admin_terminal_auth = Some(AdminTerminalAuthDialog::new(edition));
+                None
+            } else {
+                Some(host.set_terminal_admin_allowed(terminal_admin))
+            }
+        } else {
+            None
+        };
         let results = [
             (files != before.0).then(|| host.set_file_transfer_allowed(files)),
             (ports != before.1).then(|| host.set_port_mapping_allowed(ports)),
@@ -284,7 +451,9 @@ impl DeviceCenterApp {
             (terminal != before.4).then(|| host.set_terminal_allowed(terminal)),
             (terminal_local != before.6).then(|| host.set_terminal_local_allowed(terminal_local)),
             #[cfg(windows)]
-            (terminal_admin != before.7).then(|| host.set_terminal_admin_allowed(terminal_admin)),
+            terminal_admin_result,
+            #[cfg(windows)]
+            (block_self != before.8).then(|| host.set_block_remote_self_control(block_self)),
             (clipboard != before.5).then(|| host.set_clipboard_settings(clipboard)),
         ];
         let mut changed = false;

@@ -37,6 +37,8 @@ struct Record {
     #[serde(default)]
     remote_terminal_admin: bool,
     #[serde(default)]
+    block_remote_self_control: bool,
+    #[serde(default)]
     remote_power: bool,
     #[serde(default)]
     wol: bool,
@@ -74,6 +76,7 @@ pub(super) fn login_screen(bytes: &[u8]) -> Result<Vec<u8>> {
     record.terminal = false;
     record.terminal_local = false;
     record.remote_terminal_admin = false;
+    record.block_remote_self_control = false;
     record.remote_power = false;
     record.wol = false;
     Ok(serde_json::to_vec(&record)?)
@@ -120,6 +123,7 @@ impl Store {
         bool,
         bool,
         bool,
+        bool,
         super::policy::DevicePolicies,
     )> {
         let bytes = match self.0.get_secret() {
@@ -134,6 +138,7 @@ impl Store {
                     Default::default(),
                     Default::default(),
                     true,
+                    false,
                     false,
                     false,
                     false,
@@ -165,6 +170,7 @@ impl Store {
             record.port_mapping,
             record.terminal,
             record.remote_terminal_admin,
+            record.block_remote_self_control,
             record.remote_power,
             record.wol,
             record.terminal_local,
@@ -185,6 +191,7 @@ impl Store {
         port_mapping: bool,
         terminal: bool,
         remote_terminal_admin: bool,
+        block_remote_self_control: bool,
         remote_power: bool,
         wol: bool,
         terminal_local: bool,
@@ -210,6 +217,7 @@ impl Store {
                 port_mapping,
                 terminal,
                 remote_terminal_admin,
+                block_remote_self_control,
                 remote_power,
                 wol,
                 terminal_local,
@@ -233,6 +241,7 @@ mod login_screen_tests {
             "terminal": true,
             "terminal_local": true,
             "remote_terminal_admin": true,
+            "block_remote_self_control": true,
             "remote_power": true,
             "wol": true
         });
@@ -247,6 +256,7 @@ mod login_screen_tests {
             "terminal",
             "terminal_local",
             "remote_terminal_admin",
+            "block_remote_self_control",
             "remote_power",
             "wol",
         ] {

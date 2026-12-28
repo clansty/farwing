@@ -67,7 +67,7 @@ pub(crate) mod local;
 #[cfg(windows)]
 pub(crate) mod win_agent;
 #[cfg(windows)]
-mod win_auth;
+pub(crate) mod win_auth;
 #[cfg(windows)]
 mod win_conpty;
 #[cfg(windows)]

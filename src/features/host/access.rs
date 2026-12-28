@@ -154,6 +154,7 @@ struct Ownership {
     terminal: bool,
     terminal_local: bool,
     remote_terminal_admin: bool,
+    block_remote_self_control: bool,
     remote_power: bool,
     wol: bool,
     power_executing: bool,
@@ -239,6 +240,7 @@ impl Default for Handle {
                 terminal: false,
                 terminal_local: false,
                 remote_terminal_admin: false,
+                block_remote_self_control: false,
                 remote_power: false,
                 wol: false,
                 power_executing: false,
@@ -457,6 +459,7 @@ impl Handle {
         // 终端关掉时这项也随之失效，快照里已经归一过，这里再兜一次。
         state.terminal_local = snapshot.terminal && snapshot.terminal_local;
         state.remote_terminal_admin = snapshot.terminal && snapshot.remote_terminal_admin;
+        state.block_remote_self_control = snapshot.block_remote_self_control;
         state.remote_power = snapshot.remote_power;
         state.wol = snapshot.wol;
         state.status = snapshot.status;
@@ -573,6 +576,7 @@ impl Handle {
                 port_mapping,
                 terminal,
                 remote_terminal_admin,
+                block_remote_self_control,
                 remote_power,
                 wol,
                 terminal_local,
@@ -602,6 +606,7 @@ impl Handle {
                 state.terminal = terminal;
                 state.terminal_local = terminal && terminal_local;
                 state.remote_terminal_admin = terminal && remote_terminal_admin;
+                state.block_remote_self_control = block_remote_self_control;
                 state.remote_power = remote_power;
                 state.wol = wol;
                 state.dirty = false;
@@ -826,6 +831,21 @@ impl Handle {
         let allowed = allowed && state.terminal;
         if state.remote_terminal_admin != allowed {
             state.remote_terminal_admin = allowed;
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        Ok(())
+    }
+    pub(crate) fn block_remote_self_control(&self) -> bool {
+        lock(&self.ownership).block_remote_self_control
+    }
+    pub(crate) fn set_block_remote_self_control(&self, blocked: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(state.active, "账号会话已结束");
+        if state.block_remote_self_control != blocked {
+            state.block_remote_self_control = blocked;
             state.settings_revision = state.settings_revision.wrapping_add(1);
             state.dirty = true;
             state.status.saving = true;
@@ -1134,6 +1154,7 @@ impl Handle {
                 terminal,
                 terminal_local,
                 remote_terminal_admin,
+                block_remote_self_control,
                 remote_power,
                 wol,
                 device_policies,
@@ -1156,6 +1177,7 @@ impl Handle {
                     state.terminal,
                     state.terminal_local,
                     state.remote_terminal_admin,
+                    state.block_remote_self_control,
                     state.remote_power,
                     state.wol,
                     state.policies.clone(),
@@ -1178,6 +1200,7 @@ impl Handle {
                         terminal,
                         terminal_local,
                         remote_terminal_admin,
+                        block_remote_self_control,
                         remote_power,
                         wol,
                         device_policies,
@@ -1199,6 +1222,7 @@ impl Handle {
                         port_mapping,
                         terminal,
                         remote_terminal_admin,
+                        block_remote_self_control,
                         remote_power,
                         wol,
                         terminal_local,
@@ -1764,6 +1788,38 @@ impl Lease {
         }
         let policy = self.handle.assistance.window_protection();
         policy.applies_to(self.is_assistance()).then_some(policy)
+    }
+    /// 宿主输入引擎实际生效的窗口拦截策略：在敏感窗口保护之上，远程协助、
+    /// 敏感窗口保护开启或用户开启 `block_remote_self_control` 时，额外拦截
+    /// 对 OpenUUYC 自身窗口的远端键鼠操作以防静默篡改设置。
+    pub(crate) fn input_window_protection(&self) -> Option<super::assist::WindowProtection> {
+        if !self.requested() {
+            return None;
+        }
+        let base = self.window_protection();
+        let block_self = self.is_assistance()
+            || base.is_some()
+            || lock(&self.handle.ownership).block_remote_self_control;
+        if !block_self {
+            return base;
+        }
+        let self_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "openuuyc.exe".to_owned());
+        let mut merged = base.unwrap_or_else(|| super::assist::WindowProtection {
+            enabled: true,
+            apply_to_all_sessions: true,
+            mask_system_previews: false,
+            ..Default::default()
+        });
+        merged.enabled = true;
+        merged.add_process(&self_exe, "OpenUUYC");
+        Some(merged)
     }
     pub(crate) fn port_changes(&self) -> watch::Receiver<u64> {
         self.handle.port_changed.subscribe()

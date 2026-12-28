@@ -148,8 +148,16 @@ pub(crate) fn verify_console_password(password: &mut String) -> UnlockOutcome {
         }
         EnvStatus::DeviceLocked => {}
     }
+    verify_current_user_password(password)
+}
 
+/// 校验 `password` 是否匹配当前控制台登录的 Windows 用户（不论是否锁屏），校验后立即零化缓冲。
+pub(crate) fn verify_current_user_password(password: &mut String) -> UnlockOutcome {
     let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session == 0xFFFF_FFFF {
+        zeroize_string(password);
+        return UnlockOutcome::Unavailable("device_not_logged_in".to_owned());
+    }
     let Some(user) = query_wts_string(session, WTSUserName).filter(|u| !u.trim().is_empty()) else {
         zeroize_string(password);
         return UnlockOutcome::Unavailable("unlock_not_available".to_owned());

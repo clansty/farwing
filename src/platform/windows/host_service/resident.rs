@@ -887,6 +887,9 @@ async fn run_authorized_account(
                                         remote_terminal_admin: current
                                             .host
                                             .terminal_admin_allowed(),
+                                        block_remote_self_control: current
+                                            .host
+                                            .block_remote_self_control(),
                                         remote_power: current.host.power_allowed(),
                                         wol: current.host.wol_allowed(),
                                         device_policies: current.host.device_policies(),
@@ -942,6 +945,7 @@ async fn run_authorized_account(
                                     terminal,
                                     terminal_local,
                                     remote_terminal_admin,
+                                    block_remote_self_control,
                                     remote_power,
                                     wol,
                                     device_policies,
@@ -965,6 +969,9 @@ async fn run_authorized_account(
                                     current
                                         .host
                                         .set_terminal_admin_allowed(remote_terminal_admin)?;
+                                    current
+                                        .host
+                                        .set_block_remote_self_control(block_remote_self_control)?;
                                     current.host.set_power_allowed(remote_power)?;
                                     current.host.set_wol_allowed(wol)?;
                                     current.host.set_device_policies(device_policies)?;
