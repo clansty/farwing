@@ -8,7 +8,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(windows)]
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -37,10 +37,16 @@ mod real {
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
     use std::thread::JoinHandle;
 
+    // Number of follow-up P-frames allowed on a static desktop after an IDR
+    // so high-QP low-delay keyframes (startup, PLI, format switch) refine to
+    // crisp text without keeping static desktops running at 30 fps forever.
+    const POST_IDR_REFINEMENT_FRAMES: u32 = 5;
+
     struct Shared {
         // The last desktop revision admitted to this encoder. Zero requests the latest
         // snapshot again. An older failed job must not invalidate a newer submission.
         submitted: AtomicU64,
+        refine_pending: AtomicU32,
         encoded: AtomicU64,
         encoded_bytes: AtomicU64,
         keyframes: AtomicU64,
@@ -59,6 +65,7 @@ mod real {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 submitted: AtomicU64::new(0),
+                refine_pending: AtomicU32::new(0),
                 encoded: AtomicU64::new(0),
                 encoded_bytes: AtomicU64::new(0),
                 keyframes: AtomicU64::new(0),
@@ -215,12 +222,19 @@ mod real {
             }
         }
 
+        pub(crate) fn needs_refinement(&self) -> bool {
+            self.stats.refine_pending.load(Ordering::Acquire) > 0
+        }
+
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn next_raw(
             &mut self,
             desktop: &mut capture::Desktop,
             timeout: u32,
             pending_revision: Option<u64>,
             quality: i32,
+            cursor_capture: bool,
+            refine_due: bool,
             hdr: bool,
             maximum: (u32, u32),
             mask_policy: Option<&crate::features::host::assist::WindowProtection>,
@@ -229,7 +243,7 @@ mod real {
             let submitted = (self.output.capacity() > 0).then(|| {
                 if let Some(revision) = pending_revision {
                     revision
-                } else if self.keyframe.load(Ordering::Acquire) {
+                } else if self.keyframe.load(Ordering::Acquire) || refine_due {
                     0
                 } else {
                     self.stats.submitted.load(Ordering::Acquire)
@@ -242,6 +256,7 @@ mod real {
                     hdr,
                     maximum,
                 },
+                cursor_capture,
                 submitted,
                 &mut self.ring,
                 mask_policy,
@@ -384,6 +399,7 @@ mod real {
         );
         let context = unsafe { device.GetImmediateContext()? };
         let mut converter = crate::platform::windows::preprocess::Converter::new(&device)?;
+        let mut cursor_cache = crate::platform::windows::cursor::OverlayCache::default();
         let mut metadata = BTreeMap::new();
         let mut consecutive_errors = 0u32;
         while let Ok(mut job) = rx.recv() {
@@ -441,6 +457,7 @@ mod real {
             unsafe {
                 job.capture.lease.texture().GetDesc(&mut desc);
             }
+            let pointer = cursor_cache.resolve(&device, job.capture.pointer.as_ref())?;
             let converted = converter.convert_borrowed(
                 &device,
                 &context,
@@ -450,6 +467,7 @@ mod real {
                 job.capture.white,
                 job.capture.source_hdr,
                 job.capture.request,
+                pointer,
                 job.capture.mask.as_ref(),
             )?;
             let timestamp_100ns =
@@ -548,6 +566,9 @@ mod real {
                     .encoded_bytes
                     .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
                 if frame.keyframe {
+                    stats
+                        .refine_pending
+                        .store(POST_IDR_REFINEMENT_FRAMES, Ordering::Release);
                     stats.keyframes.fetch_add(1, Ordering::Relaxed);
                     stats
                         .keyframe_bytes
@@ -569,6 +590,12 @@ mod real {
                         request_known = requested_keyframe.is_some(),
                         target_bps = job.rate.target,
                         "host keyframe encoded"
+                    );
+                } else {
+                    let _ = stats.refine_pending.fetch_update(
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                        |remaining| remaining.checked_sub(1),
                     );
                 }
                 if let Some((captured, input_started, is_new, hdr, _)) = input {
@@ -636,12 +663,19 @@ impl Pipeline {
         anyhow::bail!("Windows 编码流水线不可用")
     }
 
+    pub(crate) fn needs_refinement(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn next_raw(
         &mut self,
         _desktop: &mut capture::Desktop,
         _timeout: u32,
         _pending_revision: Option<u64>,
         _quality: i32,
+        _cursor_capture: bool,
+        _refine_due: bool,
         _hdr: bool,
         _maximum: (u32, u32),
         _mask_policy: Option<&crate::features::host::assist::WindowProtection>,
@@ -687,10 +721,13 @@ pub(crate) mod linux_pipeline {
     use std::collections::BTreeMap;
     use std::sync::{
         Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc::sync_channel,
     };
     use std::thread::JoinHandle;
+
+    // 关键帧后在静止桌面上最多允许补 5 帧 P 帧精修，避免首帧/PLI 高 QP 文字发糊。
+    const POST_IDR_REFINEMENT_FRAMES: u32 = 5;
 
     pub(crate) struct LinuxJob {
         pub(crate) frame: capture::Frame,
@@ -704,6 +741,7 @@ pub(crate) mod linux_pipeline {
     }
 
     struct Shared {
+        refine_pending: AtomicU32,
         encoded: AtomicU64,
         encoded_bytes: AtomicU64,
         keyframes: AtomicU64,
@@ -721,6 +759,7 @@ pub(crate) mod linux_pipeline {
     impl Shared {
         fn new() -> Arc<Self> {
             Arc::new(Self {
+                refine_pending: AtomicU32::new(0),
                 encoded: AtomicU64::new(0),
                 encoded_bytes: AtomicU64::new(0),
                 keyframes: AtomicU64::new(0),
@@ -872,6 +911,10 @@ pub(crate) mod linux_pipeline {
 
         pub(crate) fn is_finished(&self) -> bool {
             self.finished.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn needs_refinement(&self) -> bool {
+            self.stats.refine_pending.load(Ordering::Acquire) > 0
         }
 
         pub(crate) fn zero_copy_fallback(&self) -> bool {
@@ -1136,6 +1179,7 @@ pub(crate) mod linux_pipeline {
                     .encoded_bytes
                     .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
                 if frame.keyframe {
+                    record_refinement_step(&stats.refine_pending, true);
                     stats.keyframes.fetch_add(1, Ordering::Relaxed);
                     stats
                         .keyframe_bytes
@@ -1151,6 +1195,8 @@ pub(crate) mod linux_pipeline {
                             stats.unknown_keyframes.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                } else {
+                    record_refinement_step(&stats.refine_pending, false);
                 }
                 if let Some((captured, input_started, is_new, hdr_metadata, _)) = input {
                     frame.is_new = is_new;
@@ -1185,5 +1231,42 @@ pub(crate) mod linux_pipeline {
             }
         }
         Ok(())
+    }
+
+    fn record_refinement_step(counter: &AtomicU32, is_keyframe: bool) {
+        if is_keyframe {
+            counter.store(POST_IDR_REFINEMENT_FRAMES, Ordering::Release);
+        } else {
+            let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                remaining.checked_sub(1)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn post_idr_refinement_counts_down_and_resets_on_keyframe() {
+            let pending = AtomicU32::new(0);
+            record_refinement_step(&pending, false);
+            assert_eq!(pending.load(Ordering::Acquire), 0);
+
+            record_refinement_step(&pending, true);
+            assert_eq!(pending.load(Ordering::Acquire), POST_IDR_REFINEMENT_FRAMES);
+
+            for expected in (0..POST_IDR_REFINEMENT_FRAMES).rev() {
+                record_refinement_step(&pending, false);
+                assert_eq!(pending.load(Ordering::Acquire), expected);
+            }
+            record_refinement_step(&pending, false);
+            assert_eq!(pending.load(Ordering::Acquire), 0);
+
+            record_refinement_step(&pending, true);
+            record_refinement_step(&pending, false);
+            record_refinement_step(&pending, true);
+            assert_eq!(pending.load(Ordering::Acquire), POST_IDR_REFINEMENT_FRAMES);
+        }
     }
 }

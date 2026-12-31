@@ -157,7 +157,6 @@ pub(super) fn capture_loop(
     let mut last_frame = None::<Instant>;
     let mut failed = std::collections::HashSet::new();
     let mut encode_errors = 0u32;
-    let mut requested = None;
     let mut tier_requested = None;
     let mut tier_policy = None::<crate::features::host::parameters::TierPolicy>;
     let mut initial_auto = true;
@@ -246,26 +245,21 @@ pub(super) fn capture_loop(
                 desktop.hdr_available(),
             )?;
         }
-        let settings = (
-            wanted.revision,
-            wanted.quality,
-            wanted.auto_quality,
-            wanted.bitrate,
-            wanted.fps,
-        );
+        // Only reset TierPolicy, BitrateRamp, and route-switch loss samples when
+        // quality tier, custom bitrate, or FPS ceiling actually changes; unrelated
+        // CaptureSetting revisions (such as toggling cursor_capture or echoing
+        // auto_frame_quality while already in Auto mode) preserve live state.
         let tier_settings = (
             wanted.quality,
-            wanted.auto_quality,
-            wanted.bitrate,
+            if wanted.quality == 6 {
+                wanted.bitrate
+            } else {
+                0
+            },
             wanted.fps,
         );
-        let changed = requested != Some(settings);
+        let changed = tier_requested != Some(tier_settings);
         if changed {
-            requested = Some(settings);
-        }
-        // Only reset TierPolicy & BitrateRamp when quality/fps/bitrate settings actually change;
-        // unrelated CaptureSetting revisions (e.g. toggling cursor capture) preserve tier state.
-        if tier_requested != Some(tier_settings) {
             tier_policy = (wanted.quality != 6).then(|| {
                 crate::features::host::parameters::TierPolicy::new(
                     wanted.quality,
@@ -541,7 +535,6 @@ pub(super) fn capture_loop(
                     && candidate.capability.backend
                         == crate::features::host::format::Backend::Nvidia
                     && candidate.capability.adapter == screen.adapter
-                    && !wanted.cursor_capture
                     // 零拷贝那条路要的是编码器直接吃显存帧、串行地交出去；流水线
                     // 自己在编码线程里缩放，两者不能同时开。
                     && !want_zero_copy
@@ -636,7 +629,12 @@ pub(super) fn capture_loop(
             keyframe_due,
         );
         let now = Instant::now();
-        let repeat_at = cached.as_ref().map(|_| {
+        let needs_repeat = if let Some(active) = pipeline.as_ref() {
+            active.needs_refinement()
+        } else {
+            cached.is_some()
+        };
+        let repeat_at = needs_repeat.then(|| {
             if keyframe_due {
                 now
             } else {
@@ -646,6 +644,7 @@ pub(super) fn capture_loop(
             }
         });
         let wait_ms = cadence.timeout(now, pending_new || pending_raw.is_some(), repeat_at);
+        let refine_due = pipeline.is_some() && repeat_at.is_some_and(|at| now >= at);
         let capture_started = Instant::now();
         // AcquireNextFrame already blocks until the next desktop present (or
         // this timeout). Sleeping to a separate deadline first makes the loop
@@ -662,6 +661,8 @@ pub(super) fn capture_loop(
                     wait_ms,
                     pending_raw.as_ref().map(|frame| frame.revision),
                     wanted.quality,
+                    wanted.cursor_capture,
+                    refine_due,
                     wanted.color.is_hdr(),
                     wanted.maximum,
                     mask_policy.as_ref(),
@@ -970,8 +971,15 @@ pub(super) fn capture_loop(
             let Some(mut frame) = cached.clone() else {
                 continue;
             };
+            #[cfg(target_os = "linux")]
+            let linux_refining = linux_pipeline
+                .as_ref()
+                .is_some_and(|active| active.needs_refinement());
+            #[cfg(not(target_os = "linux"))]
+            let linux_refining = false;
             if !pending_new
                 && !keyframe.load(Ordering::Acquire)
+                && !linux_refining
                 && last_frame.is_some_and(|at| {
                     at.elapsed() < Duration::from_secs_f64(1.0 / f64::from(wanted.fps.min(30)))
                 })
