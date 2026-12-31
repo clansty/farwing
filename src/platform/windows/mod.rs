@@ -57,3 +57,14 @@ fn lock<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) mod graphics;
 pub(crate) mod swapchain;
 pub(crate) mod video_shader;
+
+/// Pins the process-wide Windows COM Multi-Threaded Apartment (MTA) via
+/// `CoIncrementMTAUsage` so that `windows-rs` static WinRT `FactoryCache`
+/// pointers are never invalidated when individual worker threads call
+/// `CoUninitialize()` or `RoUninitialize()`.
+pub(crate) fn pin_mta() {
+    static PINNED: std::sync::Once = std::sync::Once::new();
+    PINNED.call_once(|| {
+        let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    });
+}
