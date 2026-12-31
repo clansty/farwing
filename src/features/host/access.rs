@@ -1087,13 +1087,13 @@ impl Handle {
         state.status.error = None;
         state.status.settings_error = None;
         state.status.saving = true;
-        state.status.message = if allowed {
+        let online = want_online(&state);
+        state.status.message = if online {
             "正在启用被控…"
         } else {
             "已禁止被控"
         }
         .into();
-        let online = want_online(&state);
         self.desired.send_replace(online.then_some(AccessRequest {
             generation: state.permission,
         }));
@@ -1535,6 +1535,8 @@ impl Lease {
     pub(crate) fn for_assistance(&self) -> anyhow::Result<Self> {
         let mut lease = self.clone();
         lease.assistance = Some(self.handle.assistance.admission()?);
+        // 远程协助已通过自身准入校验，总开关关闭时同样放行。
+        lease.admitted = true;
         Ok(lease)
     }
     pub(crate) fn is_assistance(&self) -> bool {
@@ -1617,15 +1619,34 @@ impl Lease {
             .prepare(screen, gpu_compatibility, move || lease.requested())
             .await
     }
-    fn current(&self, state: &Ownership) -> bool {
-        self.current_owner(state)
-            && !crate::platform::suspend::state().suspended
+    fn runtime_valid(&self) -> bool {
+        !crate::platform::suspend::state().suspended
             && self.power_epoch.is_none_or(crate::platform::suspend::valid)
             && self.stop.as_ref().is_none_or(|stop| !stop.is_cancelled())
             && self
                 .assistance
                 .as_ref()
                 .is_none_or(|stop| !stop.is_cancelled())
+    }
+    fn current(&self, state: &Ownership) -> bool {
+        self.current_owner(state) && self.runtime_valid()
+    }
+    fn status_current(&self, state: &Ownership) -> bool {
+        // 房间级租约在仅靠远程协助或白名单保持在线时，总开关为关闭状态也要允许上报 ready/error。
+        if self.slot.is_none() && !self.admitted {
+            state.active
+                && want_online(state)
+                && self.permission == state.permission
+                && self.runtime_valid()
+        } else {
+            self.current(state)
+        }
+    }
+    fn modify_status(&self, update: impl FnOnce(&mut Ownership)) {
+        let mut state = lock(&self.handle.ownership);
+        if self.status_current(&state) {
+            update(&mut state);
+        }
     }
     fn current_owner(&self, state: &Ownership) -> bool {
         state.active
@@ -1794,17 +1815,17 @@ impl Lease {
     pub(crate) fn requested(&self) -> bool {
         self.current(&lock(&self.handle.ownership))
     }
-    /// 许可代数是否还有效。不看总开关——按设备的判定还没做过。
+    /// 许可代数是否还有效且当前仍需要在线。不看总开关——按设备或协助的判定还没做过。
     pub(crate) fn permitted(&self) -> bool {
         let state = lock(&self.handle.ownership);
-        state.active && self.permission == state.permission
+        state.active && want_online(&state) && self.permission == state.permission
     }
     pub(crate) fn updating(&self) -> bool {
         lock(&self.handle.ownership).updating
     }
     pub(crate) fn update(&self, ready: bool, connected: bool, message: impl Into<String>) {
         let message = message.into();
-        self.modify(|state| {
+        self.modify_status(|state| {
             if self.is_terminal() {
                 state.terminal_connected = connected;
                 state.terminal_message = message.clone();
@@ -2060,7 +2081,7 @@ impl Lease {
     }
     pub(crate) fn fail(&self, error: impl Into<String>) {
         let error = error.into();
-        self.modify(|state| {
+        self.modify_status(|state| {
             tracing::warn!(track = self.track, %error, "host media operation failed");
             if self.is_terminal() && primary_active(state) {
                 return;
@@ -2193,5 +2214,101 @@ mod tests {
         assert!(!status.session_active);
         assert!(status.connection.is_none());
         assert!(status.disconnect_target().is_none());
+    }
+
+    #[test]
+    fn room_lease_updates_ready_when_only_assistance_is_enabled() {
+        let handle = Handle::default();
+        let settings = super::super::assist::Settings {
+            enabled: true,
+            mode: super::super::assist::Mode::Confirmation,
+            ..Default::default()
+        };
+        handle.set_assistance(settings).expect("enable assistance");
+        assert!(!handle.allowed());
+        assert!(handle.requested());
+
+        let permission = lock(&handle.ownership).permission;
+        let lease = handle.lease(&AccessRequest {
+            generation: permission,
+        });
+        assert!(lease.permitted());
+
+        lease.update(true, false, "等待连接");
+        let status = handle.status();
+        assert!(status.ready);
+        assert_eq!(status.message, "等待连接");
+
+        lease.fail("模拟启用失败");
+        assert_eq!(handle.status().error.as_deref(), Some("模拟启用失败"));
+
+        // 未经 admit/for_assistance 放行的房间级租约仍不能直接建立会话。
+        assert!(lease.peer_lease().is_err());
+    }
+
+    #[test]
+    fn assistance_lease_allows_peer_session_when_allow_control_is_disabled() {
+        let handle = Handle::default();
+        let settings = super::super::assist::Settings {
+            enabled: true,
+            mode: super::super::assist::Mode::Confirmation,
+            ..Default::default()
+        };
+        handle
+            .set_assistance(settings.clone())
+            .expect("enable assistance");
+        let mut snapshot = handle.assistance.snapshot();
+        snapshot.ready = true;
+        handle.assistance.replace(snapshot);
+
+        let permission = lock(&handle.ownership).permission;
+        let lease = handle.lease(&AccessRequest {
+            generation: permission,
+        });
+        let primary = lease
+            .for_assistance()
+            .expect("assistance admission")
+            .peer_lease()
+            .expect("assistance peer lease");
+        assert!(primary.requested());
+
+        let mut off = settings;
+        off.enabled = false;
+        handle.set_assistance(off).expect("disable assistance");
+        assert!(!primary.requested());
+        assert!(!lease.permitted());
+    }
+
+    #[test]
+    fn room_lease_updates_ready_when_only_device_whitelist_is_enabled() {
+        let handle = Handle::default();
+        let device = "aa11bb22cc33dd44";
+        handle
+            .set_device_policy(device, super::super::policy::DevicePolicy::Allow)
+            .expect("allow single device");
+        assert!(!handle.allowed());
+        assert!(handle.requested());
+
+        let permission = lock(&handle.ownership).permission;
+        let lease = handle.lease(&AccessRequest {
+            generation: permission,
+        });
+        assert!(lease.permitted());
+
+        lease.update(true, false, "等待连接");
+        assert!(handle.status().ready);
+        assert!(lease.peer_lease().is_err());
+
+        let admitted = lease.admit(device).expect("whitelist admit");
+        let primary = admitted.peer_lease().expect("whitelist peer lease");
+        assert!(primary.requested());
+        drop(primary);
+
+        handle
+            .set_device_policy(device, super::super::policy::DevicePolicy::Follow)
+            .expect("revoke single device");
+        assert!(!lease.permitted());
+        lease.update(false, false, "不应被旧租约覆盖");
+        assert!(handle.status().ready);
     }
 }
