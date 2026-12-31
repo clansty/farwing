@@ -148,8 +148,8 @@ impl Redaction {
         for secret in &self.values {
             text = text.replace(secret, "<redacted>");
         }
-        static FIELDS: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(
+        static FIELDS: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+            regex_lite::Regex::new(
             r#"(?i)([\"']?\b(?:password|passwd|access[-_]?token|refresh[-_]?token|token|client[-_]?secret|private[-_]?key|secret|signature|backup[-_]?sign|x[-_]?param[-_]?sign|sign|verification[-_]?code|verify[-_]?code|connect[-_]?code|auth[-_]?code|sms[-_]?code|captcha|qr[-_]?code[-_]?jump[-_]?url|qr[-_]?code|status[-_]?query[-_]?ticket|credential|ice[-_]?pwd|ice[-_]?ufrag|proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|mobile|phone)[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*(?:\"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;}]+)"#).unwrap()
         });
         FIELDS.replace_all(&text, "$1\"<redacted>\"").into_owned()

@@ -1,15 +1,9 @@
 #[cfg(test)]
 mod prf_test;
 
-use std::convert::TryInto;
 use std::fmt;
 
-use hmac::{Hmac, Mac};
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
-
-type HmacSha256 = Hmac<Sha256>;
-type HmacSha1 = Hmac<Sha1>;
+use ring::{digest, hmac};
 
 use crate::cipher_suite::CipherSuiteHash;
 use crate::content::ContentType;
@@ -86,34 +80,7 @@ fn elliptic_curve_pre_master_secret(
     private_key: &NamedCurvePrivateKey,
     curve: NamedCurve,
 ) -> Result<Vec<u8>> {
-    match curve {
-        NamedCurve::P256 => {
-            let pub_key = p256::EncodedPoint::from_bytes(public_key)?;
-            let public = p256::PublicKey::from_sec1_bytes(pub_key.as_ref())?;
-            if let NamedCurvePrivateKey::EphemeralSecretP256(secret) = private_key {
-                return Ok(secret.diffie_hellman(&public).raw_secret_bytes().to_vec());
-            }
-        }
-        NamedCurve::P384 => {
-            let pub_key = p384::EncodedPoint::from_bytes(public_key)?;
-            let public = p384::PublicKey::from_sec1_bytes(pub_key.as_ref())?;
-            if let NamedCurvePrivateKey::EphemeralSecretP384(secret) = private_key {
-                return Ok(secret.diffie_hellman(&public).raw_secret_bytes().to_vec());
-            }
-        }
-        NamedCurve::X25519 => {
-            if public_key.len() != 32 {
-                return Err(Error::Other("Public key is not 32 len".into()));
-            }
-            let pub_key: [u8; 32] = public_key.try_into().unwrap();
-            let public = x25519_dalek::PublicKey::from(pub_key);
-            if let NamedCurvePrivateKey::StaticSecretX25519(secret) = private_key {
-                return Ok(secret.diffie_hellman(&public).as_bytes().to_vec());
-            }
-        }
-        _ => return Err(Error::ErrInvalidNamedCurve),
-    }
-    Err(Error::ErrNamedCurveAndPrivateKeyMismatch)
+    private_key.agree(curve, public_key)
 }
 
 //  This PRF with the SHA-256 hash function is used for all cipher suites
@@ -140,15 +107,11 @@ fn elliptic_curve_pre_master_secret(
 //
 // https://tools.ietf.org/html/rfc4346w
 fn hmac_sha(h: CipherSuiteHash, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let mut mac = match h {
-        CipherSuiteHash::Sha256 => {
-            HmacSha256::new_from_slice(key).map_err(|e| Error::Other(e.to_string()))?
-        }
+    let alg = match h {
+        CipherSuiteHash::Sha256 => hmac::HMAC_SHA256,
     };
-    mac.update(data);
-    let result = mac.finalize();
-    let code_bytes = result.into_bytes();
-    Ok(code_bytes.to_vec())
+    let mac_key = hmac::Key::new(alg, key);
+    Ok(hmac::sign(&mac_key, data).as_ref().to_vec())
 }
 
 pub(crate) fn prf_p_hash(
@@ -251,13 +214,12 @@ pub(crate) fn prf_verify_data(
     label: &str,
     h: CipherSuiteHash,
 ) -> Result<Vec<u8>> {
-    let mut hasher = match h {
-        CipherSuiteHash::Sha256 => Sha256::new(),
+    let alg = match h {
+        CipherSuiteHash::Sha256 => &digest::SHA256,
     };
-    hasher.update(handshake_bodies);
-    let result = hasher.finalize();
+    let result = digest::digest(alg, handshake_bodies);
     let mut seed = label.as_bytes().to_vec();
-    seed.extend_from_slice(&result);
+    seed.extend_from_slice(result.as_ref());
 
     prf_p_hash(master_secret, &seed, 12, h)
 }
@@ -297,9 +259,10 @@ pub(crate) fn prf_mac(
     payload: &[u8],
     key: &[u8],
 ) -> Result<Vec<u8>> {
-    let mut hmac = HmacSha1::new_from_slice(key).map_err(|e| Error::Other(e.to_string()))?;
+    let mac_key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    let mut ctx = hmac::Context::with_key(&mac_key);
 
-    let mut msg = vec![0u8; 13];
+    let mut msg = [0u8; 13];
     msg[..2].copy_from_slice(&epoch.to_be_bytes());
     msg[2..8].copy_from_slice(&sequence_number.to_be_bytes()[2..]);
     msg[8] = content_type as u8;
@@ -307,9 +270,7 @@ pub(crate) fn prf_mac(
     msg[10] = protocol_version.minor;
     msg[11..].copy_from_slice(&(payload.len() as u16).to_be_bytes());
 
-    hmac.update(&msg);
-    hmac.update(payload);
-    let result = hmac.finalize();
-
-    Ok(result.into_bytes().to_vec())
+    ctx.update(&msg);
+    ctx.update(payload);
+    Ok(ctx.sign().as_ref().to_vec())
 }

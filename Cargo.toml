@@ -78,13 +78,12 @@ base64 = "0.22.1"
 bytes = "1.11.1"
 crossbeam-queue = "0.3.14"
 cpal = "0.18.2"
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # 桌面端独有依赖已移至 [target.'cfg(not(target_os = "android"))'.dependencies]
 flate2 = "1.1.10"
 futures-util = "0.3.34"
 goog_cc = { path = "vendor/goog_cc" }
-hmac = "0.12.1"
 hyper = { version = "1.11.1", default-features = false }
 kcp = { path = "vendor/kcp" }
 opusic-c = "1.6.1"
@@ -106,14 +105,14 @@ tokio-util = { version = "0.7", features = ["rt"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-appender = "0.2.4"
-tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["std", "fmt", "registry", "tracing-log", "env-filter"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4", "v5"] }
 webrtc = { path = "vendor/webrtc" }
 webrtc-srtp = "0.17.2"
 openuuyc-codec = { path = "crates/codec" }
 zip = { version = "8.6.0", default-features = false, features = ["zstd"] }
-regex = "1.13.1"
+regex-lite = "0.1.9"
 
 # The host terminal keeps each session's screen as a terminal model rather
 # than a byte log, so a reattach replays what was on screen instead of
