@@ -7,7 +7,7 @@ pub(crate) mod windows;
 pub(crate) use windows::{
     audio_thread, capture, cursor_shape, decoder, device_profile, display, display_hdr, drag_drop,
     encoder, file_locations, graphics, host_service, input::deadline, loopback, notifications,
-    power_request, surface, swapchain, system_power, terminal, transfer, video_shader,
+    output, power_request, surface, swapchain, system_power, terminal, transfer, video_shader,
     virtual_audio, wol,
 };
 #[cfg(target_os = "linux")]

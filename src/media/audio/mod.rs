@@ -3,9 +3,10 @@ pub(crate) mod dsp;
 pub(crate) mod encoder;
 pub(crate) mod neteq;
 pub(crate) mod sender;
+pub(crate) mod tap;
 pub(crate) mod waveform;
 
-const BLOCK: usize = 480;
+pub(crate) const BLOCK: usize = 480;
 pub(crate) const MAX_VOLUME: u8 = 200;
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AudioSettings {
@@ -24,7 +25,7 @@ pub(crate) struct AudioSnapshot {
 
 #[cfg(not(target_os = "android"))]
 mod desktop_playback {
-    use super::{AudioSettings, AudioSnapshot, BLOCK, MAX_VOLUME, dsp, neteq, waveform};
+    use super::{AudioSettings, AudioSnapshot, BLOCK, MAX_VOLUME, dsp, neteq, tap, waveform};
     use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -141,6 +142,7 @@ struct Shared {
     callbacks: AtomicU64,
     peak: AtomicU32,
     waveform: Arc<waveform::Waveform>,
+    tap: Arc<tap::AudioTap>,
     input_level: StereoLevel,
     output_level: StereoLevel,
     preference_updates: tokio::sync::watch::Sender<Option<AudioSettings>>,
@@ -155,6 +157,7 @@ impl Shared {
 
     fn clear_levels(&self) {
         self.waveform.clear();
+        self.tap.clear();
         self.input_level.clear();
         self.output_level.clear();
     }
@@ -242,6 +245,7 @@ impl AudioPlayback {
                 callbacks: AtomicU64::new(0),
                 peak: AtomicU32::new(0),
                 waveform: waveform::Waveform::new(),
+                tap: tap::AudioTap::new(),
                 input_level: StereoLevel::new(),
                 output_level: StereoLevel::new(),
                 preference_updates: tokio::sync::watch::channel(None).0,
@@ -284,6 +288,11 @@ impl AudioPlayback {
     /// This is a current display peak, not the lifetime diagnostic `peak`.
     pub(crate) fn waveform(&self) -> waveform::Reader {
         self.0.shared.waveform.subscribe()
+    }
+
+    /// Lock-free 48 kHz stereo PCM tap for external outputs (e.g. NDI).
+    pub(crate) fn subscribe_pcm_tap(&self) -> tap::AudioTapReader {
+        self.0.shared.tap.subscribe()
     }
 
     pub fn input_levels(&self) -> [f32; 2] {
@@ -553,6 +562,7 @@ impl Engine {
         self.shared
             .waveform
             .record(output, self.blocks, waveform_epoch);
+        self.shared.tap.publish(output);
         let produced = self
             .stats
             .output_samples
