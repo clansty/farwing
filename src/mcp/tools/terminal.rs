@@ -107,15 +107,18 @@ pub fn definitions() -> Vec<RegisteredTool> {
         RegisteredTool {
             definition: ToolDefinition {
                 name: "terminal_exec".into(),
-                description: "Execute a shell command on the remote device and return clean captured stdout and exit code. Zero video bandwidth; preferred over GUI clicking for system/file/build/service tasks. Setting elevated=true requires admin profile.".into(),
+                description: "Execute a command or process on the remote device and return clean stdout/stderr and exit code. On OpenUUYC-to-OpenUUYC peers, automatically uses native structured process execution (zero ConPTY scraping, supports program+args[], separate stderr, and peer-approved temporary diagnostic execution in Remote Assistance). Setting elevated=true requires admin profile.".into(),
                 input_schema: json!({
                     "type": "object",
-                    "required": ["device_id", "command"],
+                    "required": ["device_id"],
                     "properties": {
                         "device_id": { "type": "string" },
-                        "command": { "type": "string", "description": "Command line to execute" },
+                        "command": { "type": "string", "description": "Shell command line to execute (required unless `program` is provided)" },
+                        "program": { "type": "string", "description": "Direct executable path/name to spawn without shell escaping (OpenUUYC-to-OpenUUYC)" },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Argument array when using `program`" },
+                        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional extra environment variables (OpenUUYC-to-OpenUUYC)" },
                         "shell": { "type": "string", "description": "Optional shell id/name from terminal_status (e.g. pwsh, powershell, cmd, bash)" },
-                        "cwd": { "type": "string", "description": "Optional working directory to cd into before running the command" },
+                        "cwd": { "type": "string", "description": "Optional working directory" },
                         "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "default": 60 },
                         "elevated": { "type": "boolean", "default": false, "description": "Run in elevated administrator daemon (requires admin profile and host permission)" }
                     },
@@ -563,7 +566,30 @@ pub async fn dispatch(
         }
         "terminal_exec" => {
             let device_id = req_str(args, "device_id")?;
-            let command = req_str(args, "command")?;
+            let command_opt = opt_str(args, "command").filter(|s| !s.trim().is_empty());
+            let program_opt = opt_str(args, "program").filter(|s| !s.trim().is_empty());
+            ensure!(
+                command_opt.is_some() || program_opt.is_some(),
+                "请提供 `command` 或 `program` 参数"
+            );
+            let prog_args: Vec<String> = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env_map: std::collections::BTreeMap<String, String> = args
+                .get("env")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
             let shell = opt_str(args, "shell")
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
@@ -578,6 +604,54 @@ pub async fn dispatch(
             }
             let sess = super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                 .await?;
+
+            // 双端 OpenUUYC 优先走原生结构化 ExecProcess（无 ConPTY 抓取噪声，支持独立 stderr）。
+            if !elevated
+                && let Some(caps) = sess.probe_peer_ext(sess.is_assistance, &ctx.cancel).await
+            {
+                if caps.terminal_allowed {
+                    let resp = sess
+                        .peer_ext()
+                        .call(
+                            crate::mcp::peer_ext::McpPeerRequest::ExecProcess {
+                                program: program_opt.map(str::to_owned),
+                                args: prog_args,
+                                command: command_opt.map(str::to_owned),
+                                shell: shell.clone(),
+                                cwd: cwd.map(str::to_owned),
+                                env: env_map,
+                                timeout_secs,
+                                elevated: false,
+                                max_output_bytes: 512 * 1024,
+                            },
+                            Duration::from_secs(timeout_secs + 10),
+                            &ctx.cancel,
+                        )
+                        .await?;
+                    if let crate::mcp::peer_ext::McpPeerResponse::Exec(res) = resp {
+                        return Ok(Some(CallToolResult::json(json!({
+                            "device_id": device_id,
+                            "backend": "openuuyc_native_exec",
+                            "program": res.program,
+                            "exit_code": res.exit_code,
+                            "timed_out": res.timed_out,
+                            "truncated": res.truncated,
+                            "elapsed_ms": res.elapsed_ms,
+                            "stdout": res.stdout,
+                            "stderr": res.stderr,
+                            "output": res.stdout,
+                        }))));
+                    }
+                } else if sess.is_assistance {
+                    bail!(
+                        "远程协助对端（OpenUUYC）尚未开启本次「临时诊断命令」授权；可请对方在控制中心「远程协助」页临时开启，或通过桌面交互排查"
+                    );
+                }
+            }
+
+            let command = command_opt.ok_or_else(|| {
+                anyhow!("直启 `program` + `args` 需要双端 OpenUUYC（OUMCP01）；请改用 `command` 参数")
+            })?;
             let handle = ensure_terminal_ready(ctx, &sess).await?;
             let is_windows = sess.platform == 1;
             let marker = format!("__OU_MCP_DONE_{}__", uuid::Uuid::new_v4().simple());

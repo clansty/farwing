@@ -87,7 +87,7 @@ fn build_control_frames_with_id(
     if selected_capabilities.is_empty() {
         bail!("cannot build control request without a UU-compatible video decoder");
     }
-    let streamer_data = serde_json::to_string(&json!({
+    let mut streamer_payload = json!({
         "control_id": app_control_id,
         "openuuyc_audio_only": purpose == ControlPurpose::Audio,
         "openuuyc_audio_control": 1,
@@ -97,7 +97,14 @@ fn build_control_frames_with_id(
         "openuuyc_drag_drop": 1,
         "openuuyc_terminal": 1,
         "device_capability": decoder_support
-    }))?;
+    });
+    // Android 端不包含 MCP OUMCP01 扩展，避免对端向其发送扩展帧。
+    if !cfg!(target_os = "android")
+        && let Some(obj) = streamer_payload.as_object_mut()
+    {
+        obj.insert("openuuyc_mcp".into(), json!(1));
+    }
+    let streamer_data = serde_json::to_string(&streamer_payload)?;
     let event = json!([
         "control",
         {

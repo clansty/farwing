@@ -42,14 +42,15 @@ pub fn definitions() -> Vec<RegisteredTool> {
         RegisteredTool {
             definition: ToolDefinition {
                 name: "display_virtual_create".into(),
-                description: "Create a new dedicated OpenUUYC/UU virtual display on the remote Windows host (ideal for non-intrusive background GUI tasks). Returns the updated screen list with the new virtual screen_id.".into(),
+                description: "Create a new dedicated OpenUUYC/UU virtual display on the remote Windows host (ideal for non-intrusive background GUI tasks). On OpenUUYC-to-OpenUUYC peers, ephemeral=true (default) creates a session-bound virtual display with zero video streaming and automatic reclamation if MCP disconnects.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["device_id"],
                     "properties": {
                         "device_id": { "type": "string" },
                         "width": { "type": "integer", "minimum": 800, "maximum": 3840, "default": 1920 },
-                        "height": { "type": "integer", "minimum": 600, "maximum": 2160, "default": 1080 }
+                        "height": { "type": "integer", "minimum": 600, "maximum": 2160, "default": 1080 },
+                        "ephemeral": { "type": "boolean", "default": true, "description": "Bind virtual display lifetime to this MCP session on OpenUUYC peers (auto-removed on disconnect)" }
                     },
                     "additionalProperties": false
                 }),
@@ -232,14 +233,47 @@ pub async fn dispatch(
             let device_id = req_str(args, "device_id")?;
             let width = opt_u64(args, "width").unwrap_or(1920).clamp(800, 3840) as u32;
             let height = opt_u64(args, "height").unwrap_or(1080).clamp(600, 2160) as u32;
+            let ephemeral = opt_bool(args, "ephemeral").unwrap_or(true);
 
             let sess =
-                super::session::open_via_context(ctx, device_id, SessionTier::Snapshot, false)
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
             ensure!(
                 !sess.is_assistance,
                 "当前会话为远程协助连接，协议与安全边界不开放虚拟显示器扩展"
             );
+
+            if ephemeral
+                && let Some(caps) = sess.probe_peer_ext(false, &ctx.cancel).await
+                && caps.display_virtual_allowed
+            {
+                let resp = sess
+                    .peer_ext()
+                    .call(
+                        crate::mcp::peer_ext::McpPeerRequest::CreateEphemeralVirtualDisplay {
+                            width,
+                            height,
+                        },
+                        Duration::from_secs(20),
+                        &ctx.cancel,
+                    )
+                    .await?;
+                if let crate::mcp::peer_ext::McpPeerResponse::Ok { data } = resp {
+                    if let Some(sid) = data.get("screen_id").and_then(Value::as_i64) {
+                        sess.created_virtual_screens
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(sid as i32);
+                    }
+                    ctx.engine
+                        .notify_resource_updated(format!("uuyc://sessions/{device_id}/screens"));
+                    return Ok(Some(CallToolResult::json(data)));
+                }
+            }
+
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::Snapshot, false)
+                    .await?;
             let control = sess.stream_control();
             let before_ids: std::collections::HashSet<i32> = control
                 .snapshot()
@@ -294,6 +328,29 @@ pub async fn dispatch(
             let device_id = req_str(args, "device_id")?;
             let screen_id = opt_i64(args, "screen_id")
                 .ok_or_else(|| anyhow!("缺少 screen_id"))? as i32;
+            let sess =
+                super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
+                    .await?;
+            if sess.probe_peer_ext(false, &ctx.cancel).await.is_some()
+                && let Ok(crate::mcp::peer_ext::McpPeerResponse::Ok { data }) = sess
+                    .peer_ext()
+                    .call(
+                        crate::mcp::peer_ext::McpPeerRequest::RemoveEphemeralVirtualDisplay {
+                            screen_id,
+                        },
+                        Duration::from_secs(15),
+                        &ctx.cancel,
+                    )
+                    .await
+            {
+                sess.created_virtual_screens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|id| *id != screen_id);
+                ctx.engine
+                    .notify_resource_updated(format!("uuyc://sessions/{device_id}/screens"));
+                return Ok(Some(CallToolResult::json(data)));
+            }
             let sess =
                 super::session::open_via_context(ctx, device_id, SessionTier::Snapshot, false)
                     .await?;
@@ -417,20 +474,7 @@ pub async fn dispatch(
                 super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
             let control = sess.stream_control();
-            // Align with official 4.51 SimpleAction opcodes verified in status.md
-            let (code, value) = match action {
-                "lock_screen" => (10, None),
-                "task_manager" => (2, None),
-                "show_desktop" => (3, None),
-                "file_explorer" => (13, None),
-                "mute_session" => (14, Some(1)),
-                "unmute_session" => (14, Some(0)),
-                "mute_permanent_on" => (16, Some(1)),
-                "mute_permanent_off" => (17, Some(0)),
-                "auto_lock_on" => (18, Some(1)),
-                "auto_lock_off" => (19, Some(0)),
-                other => bail!("未知系统快捷动作 `{other}`"),
-            };
+            let (code, value) = system_action_opcode(action)?;
             control.send_simple_action(code, value)?;
             Ok(Some(CallToolResult::json(json!({
                 "ok": true,
@@ -551,5 +595,46 @@ pub async fn dispatch(
             }))))
         }
         _ => Ok(None),
+    }
+}
+
+/// Official 4.51 `gv_pb.SimpleAction.ActionType` enum values:
+/// 2=SHOW_DESKTOP, 3=SHOW_WINDOWS (Task View), 10=LOCK_SYSTEM,
+/// 13=SHOW_TASKMGR, 14=MUTE_SYSTEM, 16=MUTE_RESTORE,
+/// 17=MUTE_PERMANENT, 18=MUTE_TEMPORARY, 19=SET_AUTO_LOCK (2=on, 1=off).
+fn system_action_opcode(action: &str) -> Result<(i32, Option<u32>)> {
+    Ok(match action {
+        "show_desktop" => (2, None),
+        "task_view" | "show_windows" => (3, None),
+        "lock_screen" => (10, None),
+        "task_manager" => (13, None),
+        "mute_session" => (14, None),
+        "unmute_session" => (16, None),
+        "mute_permanent_on" => (17, None),
+        "mute_permanent_off" => (18, None),
+        "auto_lock_on" => (19, Some(2)),
+        "auto_lock_off" => (19, Some(1)),
+        other => bail!("未知系统快捷动作 `{other}`"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::system_action_opcode;
+
+    #[test]
+    fn remote_system_action_opcodes_match_official_enum() {
+        assert_eq!(system_action_opcode("show_desktop").unwrap(), (2, None));
+        assert_eq!(system_action_opcode("task_view").unwrap(), (3, None));
+        assert_eq!(system_action_opcode("show_windows").unwrap(), (3, None));
+        assert_eq!(system_action_opcode("lock_screen").unwrap(), (10, None));
+        assert_eq!(system_action_opcode("task_manager").unwrap(), (13, None));
+        assert_eq!(system_action_opcode("mute_session").unwrap(), (14, None));
+        assert_eq!(system_action_opcode("unmute_session").unwrap(), (16, None));
+        assert_eq!(system_action_opcode("mute_permanent_on").unwrap(), (17, None));
+        assert_eq!(system_action_opcode("mute_permanent_off").unwrap(), (18, None));
+        assert_eq!(system_action_opcode("auto_lock_on").unwrap(), (19, Some(2)));
+        assert_eq!(system_action_opcode("auto_lock_off").unwrap(), (19, Some(1)));
+        assert!(system_action_opcode("file_explorer").is_err());
     }
 }

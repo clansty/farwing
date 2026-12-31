@@ -98,6 +98,15 @@ pub(crate) enum Request {
         edition: Edition,
         account: String,
     },
+    AssistTempPermissions {
+        #[serde(default)]
+        edition: Edition,
+        account: String,
+        #[serde(default)]
+        exec: Option<bool>,
+        #[serde(default)]
+        files: Option<bool>,
+    },
     Retry {
         #[serde(default)]
         edition: Edition,

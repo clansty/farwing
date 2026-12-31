@@ -138,6 +138,7 @@ impl Peer {
         diagnostics_extension: bool,
         drag_extension: bool,
         terminal_extension: bool,
+        mcp_extension: bool,
         controlling_features: Option<crate::account::feature_ability::FeatureCatalog>,
         clipboard_platform: crate::protocol::peer_platform::PeerPlatform,
         clipboard_level: i32,
@@ -742,6 +743,8 @@ impl Peer {
             viewing_active,
             handle.display_scope().to_owned(),
         );
+        #[cfg(not(target_os = "android"))]
+        let mcp_displays = Arc::clone(&displays);
         let privacy_screen = super::privacy_screen::PrivacyScreen::new(
             handle.is_assistance(),
             viewing_active,
@@ -814,6 +817,9 @@ impl Peer {
         let channel_control = control_receiver.clone();
         let channel_text = text_receiver;
         let diagnostics_binding: Arc<Mutex<Option<CancellationToken>>> = Default::default();
+        #[cfg(not(target_os = "android"))]
+        let mcp_binding: Arc<Mutex<Option<crate::mcp::peer_ext::HostBinding>>> =
+            Default::default();
         let diagnostics_lease = handle.clone();
         let diagnostics_connected = connected.clone();
         connection.on_data_channel(Box::new(move |channel| {
@@ -843,6 +849,24 @@ impl Peer {
                     }
                     binding
                 });
+                #[cfg(not(target_os = "android"))]
+                let mcp_ext = if mcp_extension {
+                    let binding = crate::mcp::peer_ext::bind_host(
+                        Arc::clone(&channel),
+                        diagnostics_lease.clone(),
+                        diagnostics_connected.clone(),
+                        Arc::clone(&mcp_displays),
+                        channel_cancel.clone(),
+                    );
+                    if let Some(previous) = lock(&mcp_binding).replace(binding.clone()) {
+                        previous.cancel();
+                    }
+                    Some(binding)
+                } else {
+                    None
+                };
+                #[cfg(target_os = "android")]
+                let _ = mcp_extension;
                 let host_terminal = if terminal {
                     crate::features::host::terminal::attach_dedicated(
                         &channel,
@@ -860,26 +884,43 @@ impl Peer {
                 };
                 let message_terminal = host_terminal.clone();
                 let message_diagnostics = diagnostics.clone();
+                #[cfg(not(target_os = "android"))]
+                let message_mcp = mcp_ext.clone();
                 channel.on_message(Box::new(move |message| {
                     let data = message.data.clone();
                     let is_string = message.is_string;
                     let terminal = message_terminal.clone();
                     let diagnostics = message_diagnostics.clone();
+                    #[cfg(not(target_os = "android"))]
+                    let mcp_ext = message_mcp.clone();
                     Box::pin(async move {
                         if data.starts_with(crate::diagnostics::remote::MAGIC) {
                             if let Some(diagnostics) = &diagnostics {
                                 diagnostics.handle_message(&data);
                             }
                         } else {
+                            #[cfg(not(target_os = "android"))]
+                            if crate::mcp::peer_ext::is_packet(&data) {
+                                if let Some(binding) = &mcp_ext {
+                                    binding.receive(&data);
+                                }
+                                return;
+                            }
                             terminal.handle_message(&data, is_string).await;
                         }
                     })
                 }));
                 let close_terminal = host_terminal;
                 let close_diagnostics = diagnostics;
+                #[cfg(not(target_os = "android"))]
+                let close_mcp = mcp_ext;
                 channel.on_close(Box::new(move || {
                     if let Some(diagnostics) = &close_diagnostics {
                         diagnostics.token().cancel();
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    if let Some(binding) = &close_mcp {
+                        binding.cancel();
                     }
                     close_terminal.close();
                     Box::pin(async {})

@@ -95,6 +95,10 @@ impl Transport {
         if data.starts_with(crate::diagnostics::remote::MAGIC) {
             return;
         }
+        #[cfg(not(target_os = "android"))]
+        if crate::mcp::peer_ext::is_packet(data) {
+            return;
+        }
         if data.len() > WIRE_LIMIT {
             tracing::warn!(bytes = data.len(), "dropping oversized terminal packet");
             return;

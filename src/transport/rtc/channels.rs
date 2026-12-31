@@ -30,6 +30,8 @@ pub const DATA_CHANNEL_LABELS: [&str; 5] = [
 pub(super) struct DataChannels {
     pub(super) port_mapping: Arc<crate::features::port_mapping::Transport>,
     pub(super) terminal: Arc<crate::features::terminal::client::Transport>,
+    #[cfg(not(target_os = "android"))]
+    pub(super) mcp_ext: Arc<crate::mcp::peer_ext::Controller>,
     pub(super) _local_channels: Arc<Vec<Arc<RTCDataChannel>>>,
     pub(super) incoming_channels: Arc<std::sync::Mutex<Vec<Arc<RTCDataChannel>>>>,
     pub(super) performance: PerformanceMonitor,
@@ -54,14 +56,20 @@ impl DataChannels {
             StreamControlHandle::new(profile, performance.clone());
         let port_mapping = Arc::new(crate::features::port_mapping::Transport::default());
         let terminal_transport = Arc::new(crate::features::terminal::client::Transport::default());
+        #[cfg(not(target_os = "android"))]
+        let mcp_ext = Arc::new(crate::mcp::peer_ext::Controller::default());
         for channel in &local_channels {
             if channel.label() == crate::diagnostics::remote::CHANNEL {
                 // Local channels start with id == 0 before SCTP assigns stream IDs.
                 // Bind the real stream ID on open so stream 0 (CONTROL_DATA_CHANNEL)
                 // is never poisoned as Rejected during pre-open mixed-KCP buffering.
                 terminal_transport.attach_channel(channel);
+                #[cfg(not(target_os = "android"))]
+                mcp_ext.bind(channel);
                 let binary = Arc::clone(channel);
                 let term_low = Arc::clone(&terminal_transport);
+                #[cfg(not(target_os = "android"))]
+                let mcp_low = Arc::clone(&mcp_ext);
                 workers.spawn(async move {
                     binary
                         .set_buffered_amount_low_threshold(4 * 1024 * 1024)
@@ -69,6 +77,8 @@ impl DataChannels {
                     binary
                         .on_buffered_amount_low(Box::new(move || {
                             term_low.wake();
+                            #[cfg(not(target_os = "android"))]
+                            mcp_low.wake();
                             Box::pin(async {})
                         }))
                         .await;
@@ -76,8 +86,12 @@ impl DataChannels {
                 let weak_channel = Arc::downgrade(channel);
                 let kcp = uu_kcp.clone();
                 let term_open = Arc::clone(&terminal_transport);
+                #[cfg(not(target_os = "android"))]
+                let mcp_open = Arc::clone(&mcp_ext);
                 channel.on_open(Box::new(move || {
                     term_open.wake();
+                    #[cfg(not(target_os = "android"))]
+                    mcp_open.wake();
                     if let Some(ch) = weak_channel.upgrade() {
                         kcp.bind_stream(ch.id(), false);
                     }
@@ -86,20 +100,31 @@ impl DataChannels {
                 let diagnostics_sink = stream_control.diagnostics().attach(channel);
                 let message_terminal = Arc::clone(&terminal_transport);
                 let message_diagnostics = diagnostics_sink.clone();
+                #[cfg(not(target_os = "android"))]
+                let message_mcp = Arc::clone(&mcp_ext);
                 channel.on_message(Box::new(move |message| {
-                    // OUDIAG01 与 TERM / protobuf / OUTERM01 头部互斥，可安全复用同一条 BINARY 通道。
+                    // OUDIAG01 / OUMCP01 与 TERM / protobuf / OUTERM01 头部互斥，可安全复用同一条 BINARY 通道。
                     if message.data.starts_with(crate::diagnostics::remote::MAGIC) {
                         message_diagnostics.handle_message(&message.data);
                     } else {
+                        #[cfg(not(target_os = "android"))]
+                        if crate::mcp::peer_ext::is_packet(&message.data) {
+                            message_mcp.receive(&message.data);
+                            return Box::pin(async {});
+                        }
                         message_terminal.handle_message(&message.data);
                     }
                     Box::pin(async {})
                 }));
                 let close_terminal = Arc::clone(&terminal_transport);
                 let close_diagnostics = diagnostics_sink;
+                #[cfg(not(target_os = "android"))]
+                let close_mcp = Arc::clone(&mcp_ext);
                 channel.on_close(Box::new(move || {
                     close_diagnostics.handle_close();
                     close_terminal.handle_close();
+                    #[cfg(not(target_os = "android"))]
+                    close_mcp.close();
                     Box::pin(async {})
                 }));
                 continue;
@@ -168,6 +193,8 @@ impl DataChannels {
             _local_channels: Arc::new(local_channels),
             port_mapping,
             terminal: terminal_transport,
+            #[cfg(not(target_os = "android"))]
+            mcp_ext,
             incoming_channels: Arc::new(std::sync::Mutex::new(Vec::new())),
             performance,
             streamer_sender_started,

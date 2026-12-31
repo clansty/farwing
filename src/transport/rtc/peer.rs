@@ -81,6 +81,10 @@ impl NativePeer {
     pub(crate) fn port_mapping(&self) -> Arc<crate::features::port_mapping::Transport> {
         Arc::clone(&self.data_channels.port_mapping)
     }
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn mcp_ext(&self) -> Arc<crate::mcp::peer_ext::Controller> {
+        Arc::clone(&self.data_channels.mcp_ext)
+    }
     pub async fn new(ice_servers: Vec<IceServer>, transport: TransportChoice) -> Result<Self> {
         let profile = crate::media::ConnectionMediaOptions::default()
             .resolve(crate::media::LocalDisplayInfo::FALLBACK)?;

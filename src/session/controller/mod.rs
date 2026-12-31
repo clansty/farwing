@@ -465,6 +465,10 @@ impl ControllerConnection {
     pub(crate) fn port_mapping_transport(&self) -> Arc<crate::features::port_mapping::Transport> {
         self.peer.port_mapping()
     }
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn mcp_ext(&self) -> Arc<crate::mcp::peer_ext::Controller> {
+        self.peer.mcp_ext()
+    }
     pub(crate) fn terminal_transport(
         &self,
     ) -> Arc<crate::features::terminal::client::Transport> {
