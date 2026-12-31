@@ -140,7 +140,6 @@ openuuyc-plugin-api = { path = "plugins/sdk" }
 object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
 libloading = "0.8.9"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
-yuv = "0.8.17"
 dunce = "1.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -248,6 +247,7 @@ cros-libva = { path = "vendor/cros-libva" }
 # The H.264 syntax and its error kinds for the VA-API slice parameters; the
 # software session itself goes through openuuyc-codec like on Windows.
 openuuyc-h264 = { path = "crates/codec/kernels/h264" }
+yuv = "0.8.17"
 egui-wgpu = { version = "0.36.1", default-features = false }
 wgpu = { version = "30.0", default-features = false, features = ["vulkan", "gles", "wgsl"] }
 egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links", "x11", "wayland"] }
@@ -299,41 +299,72 @@ webrtc-srtp = { path = "vendor/webrtc-srtp" }
 webrtc-util = { path = "vendor/webrtc-util" }
 
 [profile.release]
-# Keep playback dependencies, including decoder and SIMD kernels, at their original
-# speed settings. Cross-crate LTO changed hot-code layout in decoder comparisons.
-opt-level = 3
-lto = false
-# One unit avoids repeated async state machines and their unwind metadata.
+# 非热路径依赖和应用胶水默认按体积优化；音视频编解码、加密、传输与 SIMD 热路径在下方固定 opt-level = 3。
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
-strip = "debuginfo"
-# Decoder workers rely on unwinding to contain failures and release resources.
-panic = "unwind"
+strip = "symbols"
+panic = "abort"
 
-# 本地迭代用：继承 release 的优化设置，但开启并行代码生成与增量编译，
-# 产物输出到 target/fast/；正式发包仍走 release。
+# 本地迭代用：继承 release 设置，但关闭 LTO、启用并行代码生成与增量编译，
+# 保留 unwind 方便单元测试与本地排障；产物在 target/fast/，正式发包仍走 release。
 [profile.fast]
 inherits = "release"
+lto = false
 codegen-units = 256
 incremental = true
+panic = "unwind"
 
-[profile.release.package.openuuyc]
-# Optimize application glue for size without changing decoder/DSP dependencies.
-opt-level = "s"
+# 保持视频/音频/SIMD/加密/传输热路径的优化与代码生成设置。
+[profile.release.package.openuuyc-codec]
+opt-level = 3
 
-# Preserve the validated code generation of the video/SIMD kernels.
 [profile.release.package.openuuyc-h264]
+opt-level = 3
 codegen-units = 16
+
+[profile.release.package.openuuyc-av1]
+opt-level = 3
+
+[profile.release.package.openuuyc-h265-syntax]
+opt-level = 3
 
 [profile.release.package.yuv]
+opt-level = 3
 codegen-units = 16
 
-# Startup, HTTP management and certificate parsing are outside the media path.
-# Keep the real-time transport, crypto, rendering and codecs at level 3.
-[profile.release.package.reqwest]
-opt-level = "s"
+[profile.release.package.opusic-c]
+opt-level = 3
 
-[profile.release.package.clap_builder]
-opt-level = "s"
+[profile.release.package.opusic-sys]
+opt-level = 3
 
-[profile.release.package.x509-parser]
-opt-level = "s"
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.webrtc-srtp]
+opt-level = 3
+
+[profile.release.package.webrtc-sctp]
+opt-level = 3
+
+[profile.release.package.rtp]
+opt-level = 3
+
+[profile.release.package.rtcp]
+opt-level = 3
+
+[profile.release.package.kcp]
+opt-level = 3
+
+[profile.release.package.goog_cc]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
