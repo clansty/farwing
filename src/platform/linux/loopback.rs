@@ -607,11 +607,9 @@ impl Capture {
             }
             let now = Instant::now();
             // The oldest queued fragment started this long before now.
-            let at = now
-                .checked_sub(Duration::from_secs_f64(
-                    readable as f64 / (2. * 4. * f64::from(RATE)),
-                ))
-                .unwrap_or(now);
+            // 钳制回溯时长至 80 ms，防止 PulseAudio/PipeWire 偶发堆积将帧时间戳推过
+            // media::audio::sender 的 100 ms stale 门限导致整批音频被丢弃。
+            let at = capture_packet_time(now, readable);
             if data.is_null() {
                 // A hole in the monitor: restart the block clock after it.
                 self.blocks.reset();
@@ -703,10 +701,31 @@ impl Blocks {
     }
 }
 
+/// 将 PulseAudio 可读缓冲字节数折算为帧起始时间，上限钳制在 `MAX_CAPTURE_BACKOFF` 内，
+/// 避免服务偶发积压导致时间戳早于 `media::audio::sender` 的 100 ms 过期丢弃阈值。
+const MAX_CAPTURE_BACKOFF: Duration = Duration::from_millis(80);
+
+fn capture_packet_time(now: Instant, readable_bytes: usize) -> Instant {
+    let offset =
+        Duration::from_secs_f64(readable_bytes as f64 / (2. * 4. * f64::from(RATE)))
+            .min(MAX_CAPTURE_BACKOFF);
+    now.checked_sub(offset).unwrap_or(now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn capture_packet_time_clamps_large_backlog() {
+        let now = Instant::now();
+        let small = capture_packet_time(now, 2 * 4 * (RATE as usize / 100)); // 10ms
+        assert_eq!(now.duration_since(small), Duration::from_millis(10));
+
+        let large = capture_packet_time(now, 2 * 4 * RATE as usize); // 1s
+        assert_eq!(now.duration_since(large), MAX_CAPTURE_BACKOFF);
+    }
 
     /// Needs a sound server: `cargo test -- --ignored records_the_default`.
     #[test]
