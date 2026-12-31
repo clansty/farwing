@@ -56,7 +56,8 @@ enum Planes {
 
 struct Frame {
     planes: Planes,
-    bind_group: wgpu::BindGroup,
+    bind_group_linear: wgpu::BindGroup,
+    bind_group_nearest: wgpu::BindGroup,
     width: u32,
     height: u32,
     /// 采样矩形，见 `Uniform::source`。
@@ -81,6 +82,7 @@ pub(crate) struct VideoLayer {
     rgba: Program,
     nv12: Program,
     sampler: wgpu::Sampler,
+    nearest_sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
     frame: Option<Frame>,
 }
@@ -111,10 +113,17 @@ impl VideoLayer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("openuuyc-video-nearest"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
         Self {
             rgba,
             nv12,
             sampler,
+            nearest_sampler,
             uniform,
             frame: None,
         }
@@ -148,7 +157,7 @@ impl VideoLayer {
         if !reuse {
             let texture = plane(device, width, height, wgpu::TextureFormat::Rgba8Unorm);
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bind_group_linear = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("openuuyc-video-rgba"),
                 layout: &self.rgba.layout,
                 entries: &[
@@ -166,9 +175,28 @@ impl VideoLayer {
                     },
                 ],
             });
+            let bind_group_nearest = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openuuyc-video-rgba-nearest"),
+                layout: &self.rgba.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                    },
+                ],
+            });
             self.frame = Some(Frame {
                 planes: Planes::Rgba(texture),
-                bind_group,
+                bind_group_linear,
+                bind_group_nearest,
                 width,
                 height,
                 source: FULL_SOURCE,
@@ -225,7 +253,7 @@ impl VideoLayer {
             );
             let luma_view = luma.create_view(&wgpu::TextureViewDescriptor::default());
             let chroma_view = chroma.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bind_group_linear = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("openuuyc-video-nv12"),
                 layout: &self.nv12.layout,
                 entries: &[
@@ -247,9 +275,32 @@ impl VideoLayer {
                     },
                 ],
             });
+            let bind_group_nearest = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("openuuyc-video-nv12-nearest"),
+                layout: &self.nv12.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&luma_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&chroma_view),
+                    },
+                ],
+            });
             self.frame = Some(Frame {
                 planes: Planes::Nv12 { luma, chroma },
-                bind_group,
+                bind_group_linear,
+                bind_group_nearest,
                 width,
                 height,
                 source: FULL_SOURCE,
@@ -346,7 +397,7 @@ impl VideoLayer {
         let chroma = plane(1, wgpu::TextureFormat::Rg8Unorm)?;
         let luma_view = luma.create_view(&wgpu::TextureViewDescriptor::default());
         let chroma_view = chroma.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group_linear = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("openuuyc-video-nv12"),
             layout: &self.nv12.layout,
             entries: &[
@@ -368,9 +419,32 @@ impl VideoLayer {
                 },
             ],
         });
+        let bind_group_nearest = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("openuuyc-video-nv12-nearest"),
+            layout: &self.nv12.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&luma_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&chroma_view),
+                },
+            ],
+        });
         self.frame = Some(Frame {
             planes: Planes::Nv12 { luma, chroma },
-            bind_group,
+            bind_group_linear,
+            bind_group_nearest,
             width: frame.width,
             height: frame.height,
             source: [
@@ -420,7 +494,18 @@ impl VideoLayer {
             &self.rgba
         };
         pass.set_pipeline(&program.pipeline);
-        pass.set_bind_group(0, &frame.bind_group, &[]);
+        let use_nearest = is_one_to_one_placement(
+            frame.width,
+            frame.height,
+            frame.source,
+            placement,
+        );
+        let bind_group = if use_nearest {
+            &frame.bind_group_nearest
+        } else {
+            &frame.bind_group_linear
+        };
+        pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..4, 0..1);
     }
 }
@@ -1145,5 +1230,61 @@ impl AtlasWindowRenderer {
                 draw_one(uniform, bg, ov_placement, ov_uv, corner_radius_px, pass);
             }
         }
+    }
+}
+
+/// 当渲染目标物理像素尺寸与旋转后的可见源画面尺寸各边差值不超过 1 px 时，
+/// 使用点采样（Nearest）避免线性插值把 1:1 桌面文字抹糊。
+fn is_one_to_one_placement(
+    width: u32,
+    height: u32,
+    _source: [f32; 4],
+    placement: VideoPlacement,
+) -> bool {
+    let (src_w, src_h) = if matches!(placement.rotation, 90 | 270) {
+        (height as f32, width as f32)
+    } else {
+        (width as f32, height as f32)
+    };
+    (src_w - placement.width).abs() <= 1.0 && (src_h - placement.height).abs() <= 1.0
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn nearest_sampling_matches_one_to_one_including_rotation() {
+        let exact = VideoPlacement {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            rotation: 0,
+        };
+        assert!(is_one_to_one_placement(1920, 1080, FULL_SOURCE, exact));
+
+        let within_one = VideoPlacement {
+            width: 1920.8,
+            height: 1079.2,
+            ..exact
+        };
+        assert!(is_one_to_one_placement(1920, 1080, FULL_SOURCE, within_one));
+
+        let scaled = VideoPlacement {
+            width: 1600.0,
+            height: 900.0,
+            ..exact
+        };
+        assert!(!is_one_to_one_placement(1920, 1080, FULL_SOURCE, scaled));
+
+        let rotated = VideoPlacement {
+            width: 1080.0,
+            height: 1920.0,
+            rotation: 90,
+            ..exact
+        };
+        assert!(is_one_to_one_placement(1920, 1080, FULL_SOURCE, rotated));
+        assert!(!is_one_to_one_placement(1920, 1080, FULL_SOURCE, VideoPlacement { rotation: 0, ..rotated }));
     }
 }

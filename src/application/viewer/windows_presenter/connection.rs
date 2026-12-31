@@ -408,6 +408,7 @@ impl ConnectingWindowsRunner {
             audio_only: false,
             audio_restore_geometry: None,
             attributes: WindowAttributes::default()
+                .with_class_name("OpenUUYC.Viewer")
                 .with_drag_and_drop(false)
                 .with_visible(false)
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
@@ -626,6 +627,7 @@ impl ConnectingWindowsRunner {
         let alias = input.alias.clone();
         let saved_size = stored.saved_window_size();
         let mut attributes = WindowAttributes::default()
+            .with_class_name("OpenUUYC.Viewer")
             .with_drag_and_drop(false)
             .with_visible(false)
             .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias))
@@ -716,6 +718,7 @@ impl ConnectingWindowsRunner {
             screens: Some(screens),
             close_requested: false,
             attributes: WindowAttributes::default()
+                .with_class_name("OpenUUYC.Viewer")
                 .with_drag_and_drop(false)
                 .with_visible(false)
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, alias))
