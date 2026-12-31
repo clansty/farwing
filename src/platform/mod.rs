@@ -16,8 +16,8 @@ pub(crate) mod linux;
 pub(crate) use linux::{
     audio_thread, capture, cursor_shape, deadline, decoder, device_profile, display, display_hdr,
     drag_drop, encoder, file_locations, graphics, host_service, loopback, notifications,
-    power_request, privacy_screen, surface, system_power, terminal, transfer, virtual_audio,
-    virtual_display, wol,
+    output, power_request, privacy_screen, surface, system_power, terminal, transfer,
+    virtual_audio, virtual_display, wol,
 };
 #[cfg(target_os = "android")]
 pub(crate) mod android;

@@ -23,6 +23,7 @@ pub(crate) mod input;
 pub(crate) mod loopback;
 pub(crate) mod notifications;
 pub(crate) mod nvenc;
+pub(crate) mod output;
 pub(crate) mod power_request;
 pub(crate) mod privacy_screen;
 mod software_encoder;

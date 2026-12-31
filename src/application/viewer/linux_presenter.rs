@@ -2538,6 +2538,8 @@ struct Player {
     gamepad: super::linux_gamepad::GamepadCapture,
     stream_control_ui: StreamControlUi,
     privacy_panel: PrivacyPanelUi,
+    output: crate::platform::output::OutputController,
+    output_pipeline: crate::platform::output::pipeline::OutputPipeline,
     performance_mode: PerformancePanelMode,
     intercept_shortcuts: bool,
     fullscreen_toolbar: bool,
@@ -2631,6 +2633,12 @@ impl Player {
         let linked = crate::platform::linux::drag_drop::linked::Linked::attach(window).ok();
         let drag =
             super::linux_drag::WindowDrag::new(owner, &session.stream_control, linked.clone());
+        let output = crate::platform::output::OutputController::new(
+            alias.clone(),
+            Some(session.stream_control.audio()),
+        );
+        let output_pipeline =
+            crate::platform::output::pipeline::OutputPipeline::new(output.clone());
         let gamepad = super::linux_gamepad::GamepadCapture::new(
             session.stream_control.mouse().clone(),
             owner,
@@ -2656,6 +2664,8 @@ impl Player {
             gamepad,
             stream_control_ui: StreamControlUi::default(),
             privacy_panel: PrivacyPanelUi::default(),
+            output,
+            output_pipeline,
             performance_mode: PerformancePanelMode::Compact,
             intercept_shortcuts: true,
             fullscreen_toolbar: true,
@@ -2864,7 +2874,11 @@ impl Player {
                 self.window_id,
             )?);
         }
+        self.session.output_active_flag().store(false, std::sync::atomic::Ordering::Release);
         self.session = session;
+        self.session
+            .output_active_flag()
+            .store(self.output.any_active(), std::sync::atomic::Ordering::Release);
         self.session_failed = false;
         self.frame_paused = false;
         self.pending = None;
@@ -3394,11 +3408,19 @@ impl Player {
             &self.session.stream_control,
             &mut self.stream_control_ui,
             &mut view,
+            &self.output,
             screen_id,
             local_size,
             // 全屏时把菜单向左让到浮条之外，和 Windows 的 `menu_inset` 一样。
             egui::vec2(-114.0 - self.fullscreen_chrome.menu_inset(ui.ctx()), 52.0),
         );
+        let share_active = self.output.any_active();
+        self.session
+            .output_active_flag()
+            .store(share_active, std::sync::atomic::Ordering::Release);
+        if share_active {
+            self.output_pipeline.wake();
+        }
         show_privacy_panel_window(
             ui.ctx(),
             &self.session.stream_control,
@@ -4780,6 +4802,10 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        self.session
+            .output_active_flag()
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.output.shutdown();
         self.gamepad.pause();
         // 顺序和 Windows 的 `ScreenWindows::drop` 一致：先丢掉正在打开的那块屏
         // （abort 掉 open 任务），再关掉每条解码会话、取消这个窗口的任务域，别的屏的
@@ -5143,6 +5169,39 @@ fn upload_player_frame(
         return Ok(());
     };
     let upload = Instant::now();
+    if player.output.any_active() {
+        let fps = player
+            .session
+            .performance
+            .snapshot()
+            .receive_fps
+            .round()
+            .clamp(1.0, 240.0) as u32;
+        match &frame.surface {
+            RenderSurface::DmaBuf {
+                frame: Some(dmabuf),
+                color,
+            } => {
+                player
+                    .output_pipeline
+                    .submit_dmabuf(dmabuf, fps, *color);
+            }
+            RenderSurface::CpuNv12 { data, color } => {
+                player
+                    .output_pipeline
+                    .submit_nv12(frame.width, frame.height, fps, data, *color);
+            }
+            RenderSurface::CpuRgba8(pixels) => {
+                player.output_pipeline.submit_rgba(
+                    frame.width,
+                    frame.height,
+                    fps,
+                    bytemuck::cast_slice(pixels),
+                );
+            }
+            _ => {}
+        }
+    }
     if drawing {
         let uploaded = match &mut frame.surface {
             // 零拷贝：整个 dma-buf（连同解码 surface 的租约）交给视频层持有，
