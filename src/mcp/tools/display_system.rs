@@ -440,7 +440,7 @@ pub async fn dispatch(
                 super::session::open_via_context(ctx, device_id, SessionTier::DataOnly, false)
                     .await?;
             ensure!(
-                !sess.is_assistance,
+                !sess.is_assistance || mode == PrivacyScreenMode::Off,
                 "当前会话为远程协助连接，协议与安全边界不开放隐私屏/息屏"
             );
             let control = sess.stream_control();

@@ -318,7 +318,9 @@ impl StreamControlHandle {
     pub fn set_privacy_mode(&self, mode: PrivacyScreenMode, setting_source: &str) -> Result<()> {
         let mut state = lock(&self.shared);
         ensure_business_ready(&state)?;
-        if state.assistance {
+        // 远程协助连接官方客户端时，对端可能因自身默认/持久化状态自动开启隐私屏；
+        // 仅拦截开启请求，放行关闭请求（与被控端 req_type != PS_NOT_SET 策略一致）。
+        if state.assistance && mode != PrivacyScreenMode::Off {
             bail!("远程协助会话不支持隐私屏");
         }
         if state.privacy.pending.is_some() {
@@ -520,5 +522,98 @@ mod tests {
         ));
         assert_eq!(st.error.as_deref(), Some("隐私屏设置响应超时"));
         assert!(st.notice.is_none());
+    }
+
+    fn test_handle() -> (
+        StreamControlHandle,
+        tokio::sync::mpsc::UnboundedReceiver<OutgoingControlMessage>,
+    ) {
+        let profile = crate::media::ConnectionMediaProfile {
+            audio_only: false,
+            window_atlas_only: false,
+            muted: false,
+            local_display: crate::media::LocalDisplayInfo::FALLBACK,
+            stream_fps: 60,
+            decoder_fps_cap: 60,
+            codec: Default::default(),
+            decoder: Default::default(),
+        };
+        let (handle, rx, _echo_rx) = StreamControlHandle::new(
+            profile,
+            crate::diagnostics::performance::PerformanceMonitor::new("test"),
+        );
+        (handle, rx)
+    }
+
+    fn decode_privacy_request(msg: OutgoingControlMessage) -> PbPrivateScreenSettingRequest {
+        let envelope = wire::PbControlMessage::decode(msg.payload.as_slice()).unwrap();
+        let Some(PbPayload::RpcRequest(rpc_bytes)) = envelope.payload else {
+            panic!("expected RpcRequest payload");
+        };
+        let rpc = PbRpcRequest::decode(rpc_bytes.as_slice()).unwrap();
+        let Some(PbRpcRequestPayload::PrivateScreenSetting(req)) = rpc.payload else {
+            panic!("expected PrivateScreenSetting payload");
+        };
+        req
+    }
+
+    #[test]
+    fn assistance_blocks_enable_but_allows_disable_privacy_screen() {
+        let (handle, mut rx) = test_handle();
+        {
+            let mut state = lock(&handle.shared);
+            state.control_channel_open = true;
+            state.text_channel_open = true;
+            state.pb_connected = true;
+            state.peer_capture_setting =
+                crate::protocol::official_version::CAPTURE_SETTING_RPC_MIN_LEVEL;
+            state.assistance = true;
+            state.peer_private_screen = 2;
+            state.privacy.mode = PrivacyScreenMode::Normal;
+        }
+
+        let normal_err = handle
+            .set_privacy_mode(PrivacyScreenMode::Normal, "privacy_status_panel")
+            .unwrap_err();
+        assert!(normal_err.to_string().contains("远程协助会话不支持隐私屏"));
+
+        let enhanced_err = handle
+            .set_privacy_mode(PrivacyScreenMode::Enhanced, "privacy_status_panel")
+            .unwrap_err();
+        assert!(enhanced_err.to_string().contains("远程协助会话不支持隐私屏"));
+        assert!(rx.try_recv().is_err());
+
+        handle
+            .set_privacy_mode(PrivacyScreenMode::Off, "privacy_status_panel")
+            .unwrap();
+        assert_eq!(
+            handle.snapshot().privacy.pending,
+            Some(PrivacyScreenMode::Off)
+        );
+        let req = decode_privacy_request(rx.try_recv().unwrap());
+        assert!(!req.enable);
+        assert_eq!(req.privacy_type, 1);
+        assert_eq!(req.setting_source, "privacy_status_panel");
+
+        // peer_private_screen 为 0 且远端已开启隐私屏时，仍应放行关闭请求且 privacy_type 置为 0
+        let (legacy_handle, mut legacy_rx) = test_handle();
+        {
+            let mut state = lock(&legacy_handle.shared);
+            state.control_channel_open = true;
+            state.text_channel_open = true;
+            state.pb_connected = true;
+            state.peer_capture_setting =
+                crate::protocol::official_version::CAPTURE_SETTING_RPC_MIN_LEVEL;
+            state.assistance = true;
+            state.peer_private_screen = 0;
+            state.privacy.mode = PrivacyScreenMode::Normal;
+        }
+        legacy_handle
+            .set_privacy_mode(PrivacyScreenMode::Off, "privacy_status_panel")
+            .unwrap();
+        let legacy_req = decode_privacy_request(legacy_rx.try_recv().unwrap());
+        assert!(!legacy_req.enable);
+        assert_eq!(legacy_req.privacy_type, 0);
+        assert_eq!(legacy_req.setting_source, "privacy_status_panel");
     }
 }
