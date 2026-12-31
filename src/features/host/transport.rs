@@ -30,6 +30,8 @@ use webrtc::{
 type Result<T> = std::result::Result<T, Error>;
 type Writer = Arc<dyn RTPWriter + Send + Sync>;
 const FORMAT_EPOCH_ATTRIBUTE: usize = 0x5555_484f_5354_4550;
+// 低于该长度的包（如 SPS/PPS/VPS）不适合作为 RTX 探测载荷。
+const MIN_PROBE_PACKET_BYTES: usize = 200;
 
 #[cfg(not(target_os = "windows"))]
 mod timer {
@@ -254,6 +256,7 @@ struct History {
     rtx_sequence: u16,
     frame: Option<FrameMeta>,
     fec: Option<Bound>,
+    probe_ready_notified: bool,
 }
 struct Pacer {
     at: Instant,
@@ -453,6 +456,7 @@ impl Transport {
                 rtx_sequence: rand::random(),
                 frame: None,
                 fec: None,
+                probe_ready_notified: false,
             }),
             repair_rate: AtomicU64::new(u64::from(rate) * 7 / 10),
             send_rate: Mutex::new(SendRate {
@@ -565,6 +569,7 @@ impl Transport {
             h.packets.clear();
             h.order.clear();
             h.bytes = 0;
+            h.probe_ready_notified = false;
         }
         {
             let mut repairs = lock(&self.0.repairs);
@@ -627,6 +632,7 @@ impl Transport {
             })
             .collect();
         *lock(&self.0.rtx_types) = types;
+        self.0.probe_wake.notify_one();
     }
     pub(crate) fn selected_route(
         &self,
@@ -834,6 +840,7 @@ impl Transport {
             history.packets.clear();
             history.order.clear();
             history.bytes = 0;
+            history.probe_ready_notified = false;
         }
         history.frame = Some(FrameMeta {
             timestamp,
@@ -1363,22 +1370,44 @@ impl Transport {
             }
         }
     }
+    fn has_probe_packet(&self) -> bool {
+        // 锁顺序须与 probe_packet 一致：先 history 后 rtx_types。
+        let history = lock(&self.0.history);
+        if history.rtx.is_none() {
+            return false;
+        }
+        let rtx_types = lock(&self.0.rtx_types);
+        history.order.iter().rev().any(|(seq, serial)| {
+            history.packets.get(seq).is_some_and(|p| {
+                p.serial == *serial
+                    && p.packet.marshal_size() >= MIN_PROBE_PACKET_BYTES
+                    && rtx_types.contains_key(&p.packet.header.payload_type)
+            })
+        })
+    }
     fn probe_packet(&self) -> Option<(Bound, Packet, u64)> {
         let mut history = lock(&self.0.history);
         let bound = history.rtx.clone()?;
-        let mut packet = history.order.iter().rev().find_map(|(seq, serial)| {
+        let rtx_types = lock(&self.0.rtx_types);
+        let (mut packet, rtx_payload_type) = history.order.iter().rev().find_map(|(seq, serial)| {
             history
                 .packets
                 .get(seq)
-                .filter(|p| p.serial == *serial && p.packet.marshal_size() >= 200)
-                .map(|p| p.packet.clone())
+                .filter(|p| p.serial == *serial && p.packet.marshal_size() >= MIN_PROBE_PACKET_BYTES)
+                .and_then(|p| {
+                    rtx_types
+                        .get(&p.packet.header.payload_type)
+                        .copied()
+                        .map(|pt| (p.packet.clone(), pt))
+                })
         })?;
+        drop(rtx_types);
         let mut payload = Vec::with_capacity(packet.payload.len() + 2);
         payload.extend_from_slice(&packet.header.sequence_number.to_be_bytes());
         payload.extend_from_slice(&packet.payload);
         packet.payload = payload.into();
         packet.header.ssrc = bound.info.ssrc;
-        packet.header.payload_type = *lock(&self.0.rtx_types).get(&packet.header.payload_type)?;
+        packet.header.payload_type = rtx_payload_type;
         packet.header.sequence_number = history.rtx_sequence;
         history.rtx_sequence = history.rtx_sequence.wrapping_add(1);
         Some((bound, packet, self.0.format_epoch.load(Ordering::Acquire)))
@@ -1400,7 +1429,7 @@ impl Transport {
             let has_owner = self.streams().into_iter().any(|stream| {
                 stream.0.tcc_id.load(Ordering::Relaxed) != 0
                     && lock(&self.0.allocations).contains_key(&stream.0.index)
-                    && !lock(&stream.0.history).packets.is_empty()
+                    && stream.has_probe_packet()
             });
             if let Some(deadline) = deadline {
                 tokio::select! {
@@ -1431,7 +1460,7 @@ impl Transport {
             let owner = self.streams().into_iter().find(|stream| {
                 stream.0.tcc_id.load(Ordering::Relaxed) != 0
                     && lock(&self.0.allocations).contains_key(&stream.0.index)
-                    && !lock(&stream.0.history).packets.is_empty()
+                    && stream.has_probe_packet()
             });
             let Some(owner) = owner else {
                 active = retire_probe(active.take(), "no stream with a usable payload");
@@ -1540,7 +1569,11 @@ impl Transport {
             return;
         }
         let mut history = lock(&self.0.history);
-        let was_empty = history.packets.is_empty();
+        let notify_probe =
+            packet.marshal_size() >= MIN_PROBE_PACKET_BYTES && !history.probe_ready_notified;
+        if notify_probe {
+            history.probe_ready_notified = true;
+        }
         history.next_serial = history.next_serial.wrapping_add(1);
         let serial = history.next_serial;
         let seq = packet.header.sequence_number;
@@ -1573,7 +1606,7 @@ impl Transport {
         history.order.push_back((seq, serial));
         self.prune_history(&mut history);
         drop(history);
-        if was_empty {
+        if notify_probe {
             self.0.probe_wake.notify_one();
         }
     }
@@ -1606,6 +1639,9 @@ impl Transport {
             if let Some(packet) = history.packets.remove(&seq) {
                 history.bytes -= packet.packet.marshal_size();
             }
+        }
+        if history.packets.is_empty() {
+            history.probe_ready_notified = false;
         }
     }
     pub(crate) fn nack(&self, nack: &TransportLayerNack) {
@@ -1935,6 +1971,7 @@ impl Transport {
                     info: info.clone(),
                     writer: writer.clone(),
                 });
+                self.0.probe_wake.notify_one();
             }
             return writer;
         }
@@ -1954,6 +1991,7 @@ impl Transport {
             history.packets.clear();
             history.order.clear();
             history.bytes = 0;
+            history.probe_ready_notified = false;
         }
         if history
             .rtx
@@ -1985,6 +2023,7 @@ impl Transport {
         history.packets.clear();
         history.order.clear();
         history.bytes = 0;
+        history.probe_ready_notified = false;
     }
 }
 
@@ -2041,5 +2080,94 @@ impl RTPWriter for AudioWriter {
             }
         }
         Ok(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::host::access::Handle;
+    use webrtc::rtp::header::Header;
+    use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters};
+
+    struct DummyWriter;
+
+    #[async_trait]
+    impl RTPWriter for DummyWriter {
+        async fn write(&self, packet: &Packet, _: &Attributes) -> Result<usize> {
+            Ok(packet.marshal_size())
+        }
+    }
+
+    fn make_transport() -> Transport {
+        Transport::new(
+            Handle::test_lease(),
+            CancellationToken::new(),
+            crate::features::host::parameters::Bounds {
+                reservation: 300_000,
+                maximum: 32_000_000,
+                initial: 8_000_000,
+                probe: 32_000_000,
+            },
+            crate::features::host::network::Policy::default(),
+        )
+    }
+
+    fn make_packet(payload_type: u8, seq: u16, payload_len: usize) -> Packet {
+        Packet {
+            header: Header {
+                version: 2,
+                payload_type,
+                sequence_number: seq,
+                timestamp: 90_000,
+                ssrc: 1001,
+                ..Default::default()
+            },
+            payload: Bytes::from(vec![0x55u8; payload_len]),
+        }
+    }
+
+    #[test]
+    fn has_probe_packet_matches_probe_packet_readiness() {
+        let transport = make_transport();
+        assert!(!transport.has_probe_packet());
+        assert!(transport.probe_packet().is_none());
+
+        // 仅写入小包（< 200 字节，如 SPS/VPS）且未绑定 RTX 时，不视为探测就绪。
+        transport.remember(&make_packet(96, 1, 32));
+        assert!(!transport.has_probe_packet());
+        assert!(transport.probe_packet().is_none());
+
+        // 绑定 RTX 与 payload type 映射，但仍只有小包时依然不可探测。
+        transport.negotiated_codecs(&[RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: "video/rtx".to_owned(),
+                sdp_fmtp_line: "apt=96".to_owned(),
+                ..Default::default()
+            },
+            payload_type: 97,
+            ..Default::default()
+        }]);
+        lock(&transport.0.history).rtx = Some(Bound {
+            info: StreamInfo {
+                ssrc: 2002,
+                mime_type: "video/rtx".to_owned(),
+                ..Default::default()
+            },
+            writer: Arc::new(DummyWriter),
+        });
+        assert!(!transport.has_probe_packet());
+        assert!(transport.probe_packet().is_none());
+
+        // 写入足够大的视频包后，has_probe_packet 与 probe_packet 同时就绪。
+        transport.remember(&make_packet(96, 2, MIN_PROBE_PACKET_BYTES));
+        assert!(transport.has_probe_packet());
+        assert!(transport.probe_packet().is_some());
+
+        // 清空历史后需重置 probe_ready_notified。
+        transport.invalidate();
+        assert!(!transport.has_probe_packet());
+        assert!(transport.probe_packet().is_none());
+        assert!(!lock(&transport.0.history).probe_ready_notified);
     }
 }

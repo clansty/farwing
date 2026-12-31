@@ -1433,6 +1433,17 @@ impl Handle {
             arbiter: None,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn test_lease() -> Lease {
+        let handle = Self::default();
+        {
+            let mut state = lock(&handle.ownership);
+            state.active = true;
+            state.allowed = true;
+            state.permission = 1;
+        }
+        handle.lease(&AccessRequest { generation: 1 })
+    }
     pub(crate) fn last_controlled_interval(&self) -> i64 {
         lock(&self.ownership)
             .last_controlled

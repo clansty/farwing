@@ -94,6 +94,9 @@ pub struct GoogCcNetworkController {
     starting_rate: Option<DataRate>,
 
     first_packet_sent: bool,
+    // 区分纯音频 TWCC 与已收到非音频（视频）反馈：建连初期视频未出帧前，
+    // 音频吞吐不能压低路由切换起播码率，也不能抢先耗尽一次性开局探测。
+    has_non_audio_feedback: bool,
 
     estimate: Option<NetworkStateEstimate>,
 
@@ -198,6 +201,7 @@ impl GoogCcNetworkController {
             max_data_rate: DataRate::plus_infinity(),
             starting_rate: config.constraints.starting_rate,
             first_packet_sent: false,
+            has_non_audio_feedback: false,
             estimate: None,
             next_loss_update: Timestamp::minus_infinity(),
             lost_packets_since_last_loss_update: 0,
@@ -507,7 +511,9 @@ impl NetworkControllerInterface for GoogCcNetworkController {
     }
 
     fn on_network_route_change(&mut self, mut msg: NetworkRouteChange) -> NetworkControlUpdate {
-        if self.safe_reset_on_route_change {
+        // 建连初期 ICE 候选对升级前若只有音频包，用音频吞吐压低 starting_rate
+        // 会把视频起播打回 300 kbps 下限；已有视频反馈后再保留 safe_reset。
+        if self.safe_reset_on_route_change && self.has_non_audio_feedback {
             let mut estimated_bitrate: Option<DataRate>;
             if self.safe_reset_acknowledged_rate {
                 estimated_bitrate = self.acknowledged_bitrate_estimator.bitrate();
@@ -536,6 +542,7 @@ impl NetworkControllerInterface for GoogCcNetworkController {
         self.lost_packets_since_last_loss_update = 0;
         self.expected_packets_since_last_loss_update = 0;
         self.first_packet_sent = false;
+        self.has_non_audio_feedback = false;
         if let Some(ref mut cwnd) = self.congestion_window_pushback_controller {
             *cwnd = CongestionWindowPushbackController::new(&self.field_trials);
         }
@@ -753,6 +760,12 @@ impl NetworkControllerInterface for GoogCcNetworkController {
             // against building very large network queues.
             return NetworkControlUpdate::default();
         }
+        let received_non_audio = report
+            .received_with_send_info()
+            .any(|p| !p.sent_packet.audio);
+        if received_non_audio {
+            self.has_non_audio_feedback = true;
+        }
 
         if let Some(congestion_window_pushback_controller) =
             &mut self.congestion_window_pushback_controller
@@ -931,8 +944,11 @@ impl NetworkControllerInterface for GoogCcNetworkController {
             self.maybe_trigger_on_network_changed(&mut update, report.feedback_time);
         }
 
-        let mut startup_probes = self.probe_controller.on_first_feedback(report.feedback_time);
-        update.probe_cluster_configs.append(&mut startup_probes);
+        // 仅在收到视频等非音频包反馈后触发一次性开局探测，避免纯音频 TWCC 抢先消费。
+        if self.has_non_audio_feedback {
+            let mut startup_probes = self.probe_controller.on_first_feedback(report.feedback_time);
+            update.probe_cluster_configs.append(&mut startup_probes);
+        }
 
         let recovered_from_overuse = result.recovered_from_overuse;
 
@@ -2277,5 +2293,160 @@ mod test {
         assert!(controller.feedback_max_rtts.is_empty());
         assert!(controller.current_data_window.is_none());
         assert!(!controller.first_packet_sent);
+    }
+
+    #[test]
+    fn audio_only_feedback_does_not_cap_route_change_or_consume_startup_probe() {
+        let mut field_trials = FieldTrials::default();
+        field_trials.safe_reset_on_route_change.enabled = true;
+        field_trials.safe_reset_on_route_change.ack = true;
+        field_trials.probing_configuration.skip_initial_probing = true;
+        field_trials.probing_configuration.skip_mid_call_probing = true;
+        field_trials.probing_configuration.probe_initial_allocation = true;
+
+        let mut now = Timestamp::from_seconds(1);
+        let constraints = TargetRateConstraints {
+            at_time: now,
+            min_data_rate: Some(DataRate::from_kilobits_per_sec(300)),
+            max_data_rate: Some(DataRate::from_kilobits_per_sec(32_000)),
+            starting_rate: Some(DataRate::from_kilobits_per_sec(8_000)),
+        };
+        let mut controller = GoogCcNetworkController::new(
+            NetworkControllerConfig {
+                field_trials,
+                constraints,
+                stream_based_config: StreamsConfig {
+                    at_time: now,
+                    max_total_allocated_bitrate: Some(DataRate::from_kilobits_per_sec(32_000)),
+                    ..Default::default()
+                },
+            },
+            GoogCcConfig {
+                feedback_only: true,
+            },
+        );
+        let _ = controller.on_network_availability(NetworkAvailability {
+            network_available: true,
+            at_time: now,
+        });
+        let _ = controller.on_process_interval(ProcessInterval {
+            at_time: now,
+            ..Default::default()
+        });
+        let _ = controller.on_streams_config(StreamsConfig {
+            at_time: now,
+            max_total_allocated_bitrate: Some(DataRate::from_kilobits_per_sec(32_000)),
+            ..Default::default()
+        });
+
+        // 模拟纯音频小包低吞吐（~72 kbps）TWCC 反馈，不能消费开局探测。
+        let mut seq = 1i64;
+        for step in 0..10 {
+            let send_time = now + TimeDelta::from_millis(step * 20);
+            let sent = SentPacket {
+                audio: true,
+                send_time,
+                size: DataSize::from_bytes(180),
+                sequence_number: seq,
+                ..Default::default()
+            };
+            seq += 1;
+            let _ = controller.on_sent_packet(sent);
+            let fb_update = controller.on_transport_packets_feedback(TransportPacketsFeedback {
+                feedback_time: send_time + TimeDelta::from_millis(20),
+                packet_feedbacks: vec![PacketResult {
+                    sent_packet: sent,
+                    receive_time: send_time + TimeDelta::from_millis(10),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            assert!(
+                fb_update.probe_cluster_configs.is_empty(),
+                "audio-only feedback must not trigger startup allocation probe"
+            );
+        }
+
+        // 此时发生 ICE 候选对切换（仍无视频反馈）：不能被音频吞吐压低到 300 kbps。
+        now += TimeDelta::from_millis(250);
+        let route_update = controller.on_network_route_change(NetworkRouteChange {
+            at_time: now,
+            constraints: TargetRateConstraints {
+                at_time: now,
+                min_data_rate: Some(DataRate::from_kilobits_per_sec(300)),
+                max_data_rate: Some(DataRate::from_kilobits_per_sec(32_000)),
+                starting_rate: Some(DataRate::from_kilobits_per_sec(8_000)),
+            },
+        });
+        assert_eq!(
+            route_update.target_rate.unwrap().target_rate,
+            DataRate::from_kilobits_per_sec(8_000),
+            "route change before any non-audio feedback must keep startup bitrate"
+        );
+
+        // 收到视频包反馈后，一次性开局探测正常触发（3x 8M = 24M）。
+        let video_send = now + TimeDelta::from_millis(20);
+        let video_sent = SentPacket {
+            audio: false,
+            send_time: video_send,
+            size: DataSize::from_bytes(1200),
+            sequence_number: seq,
+            ..Default::default()
+        };
+        let _ = controller.on_sent_packet(video_sent);
+        let video_fb = controller.on_transport_packets_feedback(TransportPacketsFeedback {
+            feedback_time: video_send + TimeDelta::from_millis(20),
+            packet_feedbacks: vec![PacketResult {
+                sent_packet: video_sent,
+                receive_time: video_send + TimeDelta::from_millis(10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(video_fb.probe_cluster_configs.len(), 1);
+        assert!(
+            video_fb.probe_cluster_configs[0].target_data_rate
+                >= DataRate::from_kilobits_per_sec(24_000),
+            "expected startup probe >= 24 Mbps, got {:?}",
+            video_fb.probe_cluster_configs[0].target_data_rate
+        );
+
+        // 已有视频反馈后再送几帧低吞吐视频包，随后的真实路由切换仍保留 safe_reset。
+        let mut t = video_send + TimeDelta::from_millis(40);
+        for _ in 0..25 {
+            seq += 1;
+            let sent = SentPacket {
+                audio: false,
+                send_time: t,
+                size: DataSize::from_bytes(1200),
+                sequence_number: seq,
+                ..Default::default()
+            };
+            let _ = controller.on_sent_packet(sent);
+            let _ = controller.on_transport_packets_feedback(TransportPacketsFeedback {
+                feedback_time: t + TimeDelta::from_millis(20),
+                packet_feedbacks: vec![PacketResult {
+                    sent_packet: sent,
+                    receive_time: t + TimeDelta::from_millis(10),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            t += TimeDelta::from_millis(20);
+        }
+        let route_after_video = controller.on_network_route_change(NetworkRouteChange {
+            at_time: t + TimeDelta::from_millis(20),
+            constraints: TargetRateConstraints {
+                at_time: t + TimeDelta::from_millis(20),
+                min_data_rate: Some(DataRate::from_kilobits_per_sec(300)),
+                max_data_rate: Some(DataRate::from_kilobits_per_sec(32_000)),
+                starting_rate: Some(DataRate::from_kilobits_per_sec(8_000)),
+            },
+        });
+        assert!(
+            route_after_video.target_rate.unwrap().target_rate
+                < DataRate::from_kilobits_per_sec(8_000),
+            "safe_reset_on_route_change must still cap starting_rate after video feedback"
+        );
     }
 }

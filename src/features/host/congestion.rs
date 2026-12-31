@@ -880,4 +880,84 @@ mod tests {
             ctrl.reference.unwrap() * 64_000 + ctrl.remote_offset.unwrap() + 5_000_000;
         assert!(received_at >= 0);
     }
+
+    #[test]
+    fn audio_only_route_change_keeps_startup_rate_and_defers_startup_probe() {
+        use webrtc::rtcp::transport_feedbacks::transport_layer_cc::{
+            RecvDelta, RunLengthChunk, StatusChunkTypeTcc,
+        };
+        let mut ctrl = Controller::new(super::super::parameters::Bounds {
+            reservation: 300_000,
+            maximum: 32_000_000,
+            initial: 8_000_000,
+            probe: 32_000_000,
+        });
+        ctrl.network(true);
+        ctrl.tick(0);
+
+        let mut fb_count = 1u8;
+        for _ in 0..5 {
+            let seq = ctrl.next_sequence();
+            ctrl.sent(seq, 180, PacedPacketInfo::default(), None, true);
+            let fb = TransportLayerCc {
+                sender_ssrc: 1,
+                media_ssrc: 2,
+                base_sequence_number: seq as u16,
+                packet_status_count: 1,
+                reference_time: 100 + u32::from(fb_count),
+                fb_pkt_count: fb_count,
+                packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                    type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+                    packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
+                    run_length: 1,
+                })],
+                recv_deltas: vec![RecvDelta {
+                    type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
+                    delta: 250,
+                }],
+            };
+            fb_count = fb_count.wrapping_add(1);
+            ctrl.feedback(&fb);
+            assert!(
+                ctrl.probes.is_empty(),
+                "audio-only feedback must not emit startup probe"
+            );
+        }
+
+        ctrl.route_changed();
+        assert_eq!(
+            ctrl.target, 8_000_000,
+            "audio-only route change must preserve initial startup bitrate"
+        );
+
+        let video_seq = ctrl.next_sequence();
+        ctrl.sent(video_seq, 1200, PacedPacketInfo::default(), None, false);
+        let fb = TransportLayerCc {
+            sender_ssrc: 1,
+            media_ssrc: 2,
+            base_sequence_number: video_seq as u16,
+            packet_status_count: 1,
+            reference_time: 120,
+            fb_pkt_count: fb_count,
+            packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+                packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
+                run_length: 1,
+            })],
+            recv_deltas: vec![RecvDelta {
+                type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
+                delta: 250,
+            }],
+        };
+        ctrl.feedback(&fb);
+        assert!(
+            !ctrl.probes.is_empty(),
+            "first non-audio feedback must emit startup allocation probe"
+        );
+        assert!(
+            ctrl.probes[0].target_data_rate.bps_or(0) >= 24_000_000,
+            "expected startup probe >= 24 Mbps, got {:?}",
+            ctrl.probes[0].target_data_rate
+        );
+    }
 }
