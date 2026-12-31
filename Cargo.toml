@@ -127,6 +127,7 @@ epaint_default_fonts = "=0.36.1"
 flate2 = "1.1.10"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+hyper = { version = "1.11.1", default-features = false, features = ["server", "http1"] }
 cpal = "0.18.2"
 egui = { version = "0.36.1", default-features = false, features = ["bytemuck"] }
 egui-winit = { version = "0.36.1", default-features = false, features = ["clipboard", "links"] }

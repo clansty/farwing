@@ -11,6 +11,8 @@ pub mod application;
 pub mod diagnostics;
 pub mod features;
 mod lifecycle;
+#[cfg(not(target_os = "android"))]
+pub mod mcp;
 pub mod media;
 pub mod protocol;
 pub mod session;

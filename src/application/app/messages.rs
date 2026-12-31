@@ -25,6 +25,7 @@ pub(super) enum GuiCommand {
         edition: Edition,
         generation: u64,
     },
+    UpdateMcpSettings(crate::mcp::policy::LocalMcpSettings),
     View {
         edition: Edition,
         generation: u64,

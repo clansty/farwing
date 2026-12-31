@@ -81,6 +81,10 @@ impl Task {
     pub fn start(input: Input, ctx: egui::Context) -> Result<Self> {
         Self::spawn(input, Some(ctx), false)
     }
+    #[cfg(not(target_os = "android"))]
+    pub fn start_headless(input: Input) -> Result<Self> {
+        Self::spawn(input, None, false)
+    }
     #[cfg(target_os = "android")]
     pub fn remote(_input: Input) -> Result<Self> {
         anyhow::bail!("Android 模块暂不支持远程诊断包导出")

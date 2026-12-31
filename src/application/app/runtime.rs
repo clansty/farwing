@@ -244,6 +244,7 @@ impl EditionWorker {
     async fn handle_command(&mut self, command: GuiCommand) {
         let edition = self.edition;
         match command {
+            GuiCommand::UpdateMcpSettings(_) => {}
             GuiCommand::HostAssist {
                 generation, action, ..
             } => {
@@ -1448,6 +1449,7 @@ fn command_edition(command: &GuiCommand) -> Option<Edition> {
         GuiCommand::Refresh(edition) => *edition,
         GuiCommand::SelectInitialEdition(_)
         | GuiCommand::SetEditions(_)
+        | GuiCommand::UpdateMcpSettings(_)
         | GuiCommand::PrepareExit
         | GuiCommand::Shutdown => None,
     }
@@ -1471,6 +1473,72 @@ pub(super) async fn gui_worker_loop(
     }
 
     let mut workers: [Option<EditionWorker>; 2] = [None, None];
+    let mut mcp_settings = crate::mcp::policy::load_local_settings();
+    if mcp_settings.http_enabled && mcp_settings.ensure_http_token() {
+        let _ = crate::mcp::policy::save_local_settings(&mcp_settings);
+    }
+    let mcp_engine = crate::mcp::engine::McpEngine::new_gui_hosted_with_policy(
+        crate::media::preferences::load().unwrap_or_default(),
+        mcp_settings.to_policy_config(),
+    );
+    let mcp_bridge = match crate::mcp::transport::bridge::BridgeServer::start(
+        Arc::clone(&mcp_engine),
+        tokio::runtime::Handle::current(),
+        mcp_settings.gui_bridge_enabled,
+    ) {
+        Ok(bridge) => Some(bridge),
+        Err(error) => {
+            tracing::warn!(%error, "MCP GUI bridge server could not start");
+            None
+        }
+    };
+    let spawn_mcp_http = |engine: &Arc<crate::mcp::engine::McpEngine>,
+                          settings: &crate::mcp::policy::LocalMcpSettings|
+     -> Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)> {
+        if !settings.http_enabled {
+            crate::mcp::engine::update_gui_runtime_status(|s| {
+                s.http_running = false;
+                s.http_url = None;
+                s.http_error = None;
+            });
+            return None;
+        }
+        let bind: std::net::SocketAddr =
+            std::net::SocketAddr::from(([127, 0, 0, 1], settings.http_port));
+        let url = format!("http://127.0.0.1:{}/mcp", settings.http_port);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stop_child = stop.clone();
+        let disp: Arc<dyn crate::mcp::engine::RequestDispatcher> =
+            Arc::clone(engine) as Arc<dyn crate::mcp::engine::RequestDispatcher>;
+        let cfg = crate::mcp::transport::http::HttpConfig {
+            bind,
+            bearer_token: settings.http_token.clone(),
+            policy: settings.to_policy_config(),
+        };
+        crate::mcp::engine::update_gui_runtime_status(|s| {
+            s.http_running = true;
+            s.http_url = Some(url.clone());
+            s.http_error = None;
+        });
+        let task = tokio::spawn(async move {
+            if let Err(err) = crate::mcp::transport::http::run_http(disp, cfg, stop_child).await {
+                tracing::warn!(%err, "GUI-hosted MCP HTTP server exited with error");
+                crate::mcp::engine::update_gui_runtime_status(|s| {
+                    s.http_running = false;
+                    s.http_url = None;
+                    s.http_error = Some(format!("{err:#}"));
+                });
+            } else {
+                crate::mcp::engine::update_gui_runtime_status(|s| {
+                    s.http_running = false;
+                    s.http_url = None;
+                });
+            }
+        });
+        Some((stop, task))
+    };
+    let mut mcp_http = spawn_mcp_http(&mcp_engine, &mcp_settings);
+    let mut mcp_synced_generation: Option<String> = None;
     let mut edition_settings = match EditionSettings::resolve_initial() {
         Ok(settings) => settings,
         Err(error) => {
@@ -1596,6 +1664,30 @@ pub(super) async fn gui_worker_loop(
                         }
                     }
                 }
+                GuiCommand::UpdateMcpSettings(mut next) => {
+                    if next.http_enabled {
+                        next.ensure_http_token();
+                    }
+                    let http_changed = next.http_enabled != mcp_settings.http_enabled
+                        || next.http_port != mcp_settings.http_port
+                        || next.http_token != mcp_settings.http_token
+                        || next.default_profile != mcp_settings.default_profile
+                        || next.allow_devices != mcp_settings.allow_devices
+                        || next.deny_devices != mcp_settings.deny_devices;
+                    if let Some(bridge) = &mcp_bridge {
+                        bridge.set_enabled(next.gui_bridge_enabled);
+                    }
+                    mcp_engine.update_base_policy(next.to_policy_config());
+                    if http_changed {
+                        if let Some((stop, task)) = mcp_http.take() {
+                            stop.cancel();
+                            let _ = task.await;
+                        }
+                        mcp_http = spawn_mcp_http(&mcp_engine, &next);
+                    }
+                    let _ = crate::mcp::policy::save_local_settings(&next);
+                    mcp_settings = next;
+                }
                 GuiCommand::Refresh(None) => {
                     for worker in workers.iter_mut().flatten() {
                         worker.device_sync.manual_refresh();
@@ -1616,8 +1708,33 @@ pub(super) async fn gui_worker_loop(
         for worker in workers.iter_mut().flatten() {
             worker.tick(refresh_active).await;
         }
+        // 将首个已登录 Edition 的客户端同步给进程级 MCP 引擎。
+        let active_client = workers
+            .iter()
+            .flatten()
+            .find_map(|w| w.client.as_ref().cloned());
+        let current_gen = active_client
+            .as_ref()
+            .map(|c| format!("{}:{}", c.edition().code(), c.account_generation()));
+        if current_gen != mcp_synced_generation {
+            mcp_engine.set_gui_account(
+                active_client.clone(),
+                active_client.as_ref().map(|c| c.host.clone()),
+            );
+            mcp_synced_generation = current_gen;
+        }
+        crate::mcp::engine::update_gui_runtime_status(|s| {
+            s.bridge_enabled = mcp_bridge.as_ref().is_some_and(|b| b.is_enabled());
+            s.bridge_clients = mcp_bridge.as_ref().map_or(0, |b| b.active_clients());
+        });
     }
 
+    if let Some((stop, task)) = mcp_http.take() {
+        stop.cancel();
+        let _ = task.await;
+    }
+    drop(mcp_bridge);
+    mcp_engine.shutdown().await;
     crate::session::controller::windows::shutdown().await;
     for item in workers {
         if let Some(worker) = item {

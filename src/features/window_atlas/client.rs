@@ -607,6 +607,7 @@ impl AtlasClient {
             codec,
             decoder: profile.decoder,
             title: "OpenUUYC Window Atlas".to_owned(),
+            target_device_id: None,
             initial_width: layout.atlas_width.max(64),
             initial_height: layout.atlas_height.max(64),
             frame_rate: profile.stream_fps,

@@ -386,6 +386,7 @@ struct DeviceCenterApp {
     media_inventory: media_preferences::Inventory,
     notifications: notifications::Center,
     status: StatusMessage,
+    mcp_settings: crate::mcp::policy::LocalMcpSettings,
     /// FUSE 挂载/卸载正在进行中；主界面据此显示「正在挂载…」而不是结束按钮。
     #[cfg(target_os = "linux")]
     fuse_busy: bool,
@@ -438,6 +439,7 @@ impl DeviceCenterApp {
                 || StatusMessage::info("正在读取设备并建立本机在线状态"),
                 StatusMessage::warning,
             ),
+            mcp_settings: crate::mcp::policy::load_local_settings(),
             #[cfg(target_os = "linux")]
             fuse_busy: false,
             exit_requested: false,
@@ -2047,6 +2049,71 @@ impl DeviceCenterApp {
     fn stop_viewer(&mut self) {
         self.viewers.stop_all();
     }
+
+    fn open_or_focus_mcp_viewer(&mut self, device_id: &str) {
+        for edition in self.enabled_editions() {
+            let key = DeviceKey::new(edition, device_id.to_owned());
+            if let Some(session) = self.viewer_for_device(&key) {
+                if !session.closing {
+                    session.handle.focus();
+                }
+                return;
+            }
+        }
+        let mut target_edition = self
+            .enabled_editions()
+            .into_iter()
+            .next()
+            .unwrap_or(Edition::Domestic);
+        let mut found_alias = None;
+        for edition in self.enabled_editions() {
+            if let Some(dev) = self.edition_state(edition).devices.as_ref().and_then(|list| {
+                list.my_binded_devices
+                    .iter()
+                    .find(|d| d.device_id == device_id)
+            }) {
+                target_edition = edition;
+                found_alias = Some(display_alias(dev).to_owned());
+                break;
+            }
+        }
+        let alias = found_alias
+            .or_else(|| {
+                crate::mcp::input_guard::active_supervised_devices()
+                    .into_iter()
+                    .find(|s| s.device_id == device_id)
+                    .map(|s| s.alias)
+            })
+            .unwrap_or_else(|| device_id.to_owned());
+        self.spawn_viewer_with_takeover(
+            target_edition,
+            alias,
+            Some(device_id.to_owned()),
+            None,
+            None,
+            LaunchMode::Desktop,
+        );
+    }
+
+    fn stop_mcp_device_viewers(&mut self, device_id: &str) {
+        let keys: Vec<_> = self
+            .enabled_editions()
+            .into_iter()
+            .map(|edition| DeviceKey::new(edition, device_id.to_owned()))
+            .collect();
+        for key in keys {
+            self.stop_device_viewers(&key);
+        }
+    }
+
+    fn tick_mcp_requests(&mut self) {
+        for device_id in crate::mcp::input_guard::take_gui_close_viewer_requests() {
+            self.stop_mcp_device_viewers(&device_id);
+        }
+        for device_id in crate::mcp::input_guard::take_gui_show_viewer_requests() {
+            self.open_or_focus_mcp_viewer(&device_id);
+        }
+    }
 }
 
 impl crate::ui::App for DeviceCenterApp {
@@ -2097,6 +2164,7 @@ impl crate::ui::App for DeviceCenterApp {
         self.tick_assist_link();
         self.tick_notifications();
         self.tick_power();
+        self.tick_mcp_requests();
         self.draw_center(ui);
         self.draw_dialogs(&ctx);
         #[cfg(windows)]
